@@ -8,6 +8,7 @@ defmodule Electric.Replication.AckAfterJournalTest do
   use Repatch.ExUnit, assert_expectations: true
 
   alias Electric.LsnTracker
+  alias Electric.Postgres.Inspector
   alias Electric.Postgres.Lsn
   alias Electric.Replication.Changes
   alias Electric.Replication.LogOffset
@@ -472,6 +473,229 @@ defmodule Electric.Replication.AckAfterJournalTest do
     refute_receive {TransactionConsumer, _, _}, 200
   end
 
+  describe "replay while Postgres is unreachable" do
+    # Introspection answers :connection_not_available once `healthy_calls` calls have gone
+    # through, and keeps answering it until the returned function brings Postgres back.
+    defp postgres_drops_after(function, healthy_calls) do
+      calls = :counters.new(1, [])
+      down = :atomics.new(1, [])
+      :atomics.put(down, 1, 1)
+
+      unreachable? = fn ->
+        :counters.add(calls, 1, 1)
+        :atomics.get(down, 1) == 1 and :counters.get(calls, 1) > healthy_calls
+      end
+
+      case function do
+        :load_relation_info ->
+          Repatch.patch(Inspector, :load_relation_info, [mode: :shared], fn oid, inspector ->
+            if unreachable?.(),
+              do: {:error, :connection_not_available},
+              else: Repatch.super(Inspector.load_relation_info(oid, inspector))
+          end)
+
+        :load_column_info ->
+          Repatch.patch(Inspector, :load_column_info, [mode: :shared], fn oid, inspector ->
+            if unreachable?.(),
+              do: {:error, :connection_not_available},
+              else: Repatch.super(Inspector.load_column_info(oid, inspector))
+          end)
+      end
+
+      %{
+        failed_attempts: fn -> max(:counters.get(calls, 1) - healthy_calls, 0) end,
+        reconnect: fn -> :atomics.put(down, 1, 0) end
+      }
+    end
+
+    defp assert_waits_for_postgres(ctx, collector, postgres) do
+      assert Support.TestUtils.wait_until(fn -> postgres.failed_attempts.() >= 2 end)
+      assert Process.alive?(collector)
+      assert GenServer.whereis(ShapeLogCollector.name(ctx.stack_id)) == collector
+
+      lsn = Lsn.from_integer(90)
+      live = complete_txn_fragment(190, lsn, [new_record(lsn, 0)])
+      assert {:error, :not_ready} = ShapeLogCollector.handle_event(live, ctx.stack_id)
+      refute_received :shape_log_collector_ready
+    end
+
+    test "a relation it cannot introspect waits for Postgres instead of stopping the collector",
+         ctx do
+      lsn = Lsn.from_integer(30)
+      relation = %Changes.Relation{id: 1234, schema: "public", table: "test_table", columns: []}
+      txn = complete_txn_fragment(107, lsn, [new_record(lsn, 0)])
+      write_journal!(ctx, [relation, txn])
+      LsnTracker.set_last_processed_lsn(ctx.stack_id, lsn)
+
+      start_collector!(ctx)
+      consumer = start_consumer!(ctx, 1)
+      await_shape_registered(ctx)
+      register_as_replication_client(ctx.stack_id)
+      collector = GenServer.whereis(ShapeLogCollector.name(ctx.stack_id))
+
+      postgres = postgres_drops_after(:load_relation_info, 0)
+      :ok = ShapeLogCollector.mark_as_ready(ctx.stack_id)
+
+      assert_waits_for_postgres(ctx, collector, postgres)
+
+      postgres.reconnect.()
+
+      assert_receive :shape_log_collector_ready
+      assert_receive {TransactionConsumer, ^consumer, [%Changes.Relation{id: 1234}]}
+      assert_receive {TransactionConsumer, ^consumer, [%{xid: 107}]}
+    end
+
+    test "a transaction it cannot introspect resumes after the ones it delivered, once each",
+         ctx do
+      lsn1 = Lsn.from_integer(30)
+      lsn2 = Lsn.from_integer(40)
+      txn1 = complete_txn_fragment(108, lsn1, [new_record(lsn1, 0)])
+      txn2 = complete_txn_fragment(109, lsn2, [new_record(lsn2, 0)])
+      write_journal!(ctx, [txn1, txn2])
+      LsnTracker.set_last_processed_lsn(ctx.stack_id, lsn2)
+
+      start_collector!(ctx)
+      consumer = start_consumer!(ctx, 1)
+      await_shape_registered(ctx)
+      register_as_replication_client(ctx.stack_id)
+      collector = GenServer.whereis(ShapeLogCollector.name(ctx.stack_id))
+
+      # the first transaction reads its keys, the second finds Postgres gone
+      postgres = postgres_drops_after(:load_column_info, 1)
+      :ok = ShapeLogCollector.mark_as_ready(ctx.stack_id)
+
+      assert_receive {TransactionConsumer, ^consumer, [%{xid: 108}]}
+      assert_waits_for_postgres(ctx, collector, postgres)
+
+      postgres.reconnect.()
+
+      assert_receive :shape_log_collector_ready
+      assert_receive {TransactionConsumer, ^consumer, [%{xid: 109}]}
+      refute_received {TransactionConsumer, ^consumer, [%{xid: 108}]}
+
+      ShapeLogCollector.notify_flushed(ctx.stack_id, @shape_handle, LogOffset.new(lsn2, 0))
+      assert_receive {:journal_consumer_boundary, 40}
+    end
+
+    # While the replay waits the collector takes flush notifications, so the writer's GC runs
+    # against generations the replay has passed or not reached yet.
+    test "generations the writer reclaims while the replay waits do not stop it", ctx do
+      lsn1 = Lsn.from_integer(30)
+      lsn2 = Lsn.from_integer(40)
+      write_journal!(ctx, [complete_txn_fragment(110, lsn1, [new_record(lsn1, 0)])])
+      write_journal!(ctx, [complete_txn_fragment(111, lsn2, [new_record(lsn2, 0)])])
+      # a boot that stopped before Postgres sent anything leaves an empty generation
+      _crashed_boot = TxnJournal.open_writer!(ctx.journal_base)
+      assert [first_gen, second_gen, empty_gen] = TxnJournal.list_generations(ctx.journal_base)
+      LsnTracker.set_last_processed_lsn(ctx.stack_id, lsn2)
+
+      start_collector!(ctx)
+      consumer = start_consumer!(ctx, 1)
+      await_shape_registered(ctx)
+      register_as_replication_client(ctx.stack_id)
+      collector = GenServer.whereis(ShapeLogCollector.name(ctx.stack_id))
+
+      writer =
+        TxnJournal.open_writer!(ctx.journal_base)
+        |> TxnJournal.adopt_generations!(ctx.journal_base)
+
+      postgres = postgres_drops_after(:load_column_info, 1)
+      :ok = ShapeLogCollector.mark_as_ready(ctx.stack_id)
+
+      assert_receive {TransactionConsumer, ^consumer, [%{xid: 110}]}
+      assert_waits_for_postgres(ctx, collector, postgres)
+
+      ShapeLogCollector.notify_flushed(ctx.stack_id, @shape_handle, LogOffset.new(lsn1, 0))
+      assert_receive {:journal_consumer_boundary, 30}
+      _writer = TxnJournal.gc!(writer, 30)
+      refute first_gen in TxnJournal.list_generations(ctx.journal_base)
+      refute empty_gen in TxnJournal.list_generations(ctx.journal_base)
+
+      postgres.reconnect.()
+
+      assert_receive :shape_log_collector_ready
+      assert_receive {TransactionConsumer, ^consumer, [%{xid: 111}]}
+      refute_received {TransactionConsumer, ^consumer, [%{xid: 110}]}
+      assert Process.alive?(collector)
+      assert second_gen in TxnJournal.list_generations(ctx.journal_base)
+    end
+
+    # No reclaim covers the lost generation, so its transactions are gone from the journal while
+    # the slot is acked past them, and Postgres never sends them again.
+    test "a generation lost while the replay waits stops the collector", ctx do
+      lsn1 = Lsn.from_integer(30)
+      lsn2 = Lsn.from_integer(40)
+      lsn3 = Lsn.from_integer(50)
+      write_journal!(ctx, [complete_txn_fragment(112, lsn1, [new_record(lsn1, 0)])])
+      write_journal!(ctx, [complete_txn_fragment(113, lsn2, [new_record(lsn2, 0)])])
+      write_journal!(ctx, [complete_txn_fragment(114, lsn3, [new_record(lsn3, 0)])])
+      assert [_first_gen, _second_gen, third_gen] = TxnJournal.list_generations(ctx.journal_base)
+      LsnTracker.set_last_processed_lsn(ctx.stack_id, lsn3)
+
+      start_collector!(ctx)
+      consumer = start_consumer!(ctx, 1)
+      await_shape_registered(ctx)
+      register_as_replication_client(ctx.stack_id)
+      collector = GenServer.whereis(ShapeLogCollector.name(ctx.stack_id))
+      monitor = Process.monitor(collector)
+
+      postgres = postgres_drops_after(:load_column_info, 1)
+      :ok = ShapeLogCollector.mark_as_ready(ctx.stack_id)
+
+      assert_receive {TransactionConsumer, ^consumer, [%{xid: 112}]}
+      assert_waits_for_postgres(ctx, collector, postgres)
+
+      File.rm!(Path.join([ctx.journal_base, "txn-journal", "#{third_gen}.bin"]))
+      postgres.reconnect.()
+
+      assert_receive {TransactionConsumer, ^consumer, [%{xid: 113}]}
+      assert_receive {:DOWN, ^monitor, :process, ^collector, {%File.Error{reason: :enoent}, _}}
+      refute_received :shape_log_collector_ready
+      refute_received {TransactionConsumer, ^consumer, [%{xid: 114}]}
+    end
+
+    # The replay completes on the second call, and the retry the wait had scheduled fires after
+    # live transactions: completing again would seed the processed offset back to the replay's
+    # end, so Postgres resending those transactions would reach the fan-out twice.
+    test "a second readiness call while the replay waits leaves the live offset in place", ctx do
+      lsn1 = Lsn.from_integer(30)
+      lsn2 = Lsn.from_integer(40)
+      txn1 = complete_txn_fragment(115, lsn1, [new_record(lsn1, 0)])
+      txn2 = complete_txn_fragment(116, lsn2, [new_record(lsn2, 0)])
+      write_journal!(ctx, [txn1, txn2])
+      LsnTracker.set_last_processed_lsn(ctx.stack_id, lsn2)
+
+      start_collector!(ctx)
+      consumer = start_consumer!(ctx, 1)
+      await_shape_registered(ctx)
+      register_as_replication_client(ctx.stack_id)
+      collector = GenServer.whereis(ShapeLogCollector.name(ctx.stack_id))
+
+      postgres = postgres_drops_after(:load_column_info, 1)
+      :ok = ShapeLogCollector.mark_as_ready(ctx.stack_id)
+
+      assert_receive {TransactionConsumer, ^consumer, [%{xid: 115}]}
+      assert_waits_for_postgres(ctx, collector, postgres)
+
+      postgres.reconnect.()
+      :ok = ShapeLogCollector.mark_as_ready(ctx.stack_id)
+
+      assert_receive :shape_log_collector_ready
+      assert_receive {TransactionConsumer, ^consumer, [%{xid: 116}]}
+
+      lsn3 = Lsn.from_integer(50)
+      live = complete_txn_fragment(117, lsn3, [new_record(lsn3, 0)])
+      assert :ok = ShapeLogCollector.handle_event(live, ctx.stack_id)
+      assert_receive {TransactionConsumer, ^consumer, [%{xid: 117}]}
+
+      # the retry the wait scheduled comes due within a second
+      Process.sleep(1_500)
+      assert {:ok, offset} = ShapeLogCollector.last_processed_offset(ctx.stack_id)
+      assert offset == live.last_log_offset
+      refute_received :shape_log_collector_ready
+    end
+  end
+
   test "refuses to boot when the slot was acknowledged past the journal", ctx do
     lsn = Lsn.from_integer(30)
     txn = complete_txn_fragment(104, lsn, [new_record(lsn, 0)])
@@ -564,5 +788,56 @@ defmodule Electric.Replication.AckAfterJournalTest do
                    5_000
 
     assert message =~ "reads back no boundary"
+  end
+
+  test "boot replay scans sealed generations only once (for replay) and unsealed generations at most twice",
+       ctx do
+    Electric.StackConfig.put(ctx.stack_id, :feature_flags, ["full_xid_source_positions"])
+    lsn1 = Lsn.from_integer(30)
+    lsn2 = Lsn.from_integer(40)
+    txn1 = %{complete_txn_fragment(102, lsn1, [new_record(lsn1, 0)]) | full_xid: 102}
+    txn2 = %{complete_txn_fragment(103, lsn2, [new_record(lsn2, 0)]) | full_xid: 103}
+
+    writer = TxnJournal.open_writer!(ctx.journal_base, roll_bytes: 1)
+    writer = writer |> TxnJournal.append_event!(txn1) |> TxnJournal.sync!(30)
+
+    _writer =
+      writer
+      |> TxnJournal.append_event!(txn2)
+      |> TxnJournal.sync!(40, allow_roll?: false)
+
+    assert [sealed_gen, unsealed_gen] = TxnJournal.list_generations(ctx.journal_base)
+    sealed_path = Path.join([ctx.journal_base, "txn-journal", "#{sealed_gen}.bin"])
+    unsealed_path = Path.join([ctx.journal_base, "txn-journal", "#{unsealed_gen}.bin"])
+    LsnTracker.set_last_processed_lsn(ctx.stack_id, lsn2)
+
+    sealed_opens = :counters.new(1, [])
+    unsealed_opens = :counters.new(1, [])
+
+    Repatch.patch(File, :open!, [mode: :shared], fn path, modes ->
+      cond do
+        path == sealed_path -> :counters.add(sealed_opens, 1, 1)
+        path == unsealed_path -> :counters.add(unsealed_opens, 1, 1)
+        true -> :ok
+      end
+
+      Repatch.real(File.open!(path, modes))
+    end)
+
+    start_collector!(ctx)
+    consumer = start_consumer!(ctx, 1)
+    await_shape_registered(ctx)
+    register_as_replication_client(ctx.stack_id)
+
+    :ok = ShapeLogCollector.mark_as_ready(ctx.stack_id)
+    assert_receive :shape_log_collector_ready
+    assert_receive {TransactionConsumer, ^consumer, [_]}
+    assert_receive {TransactionConsumer, ^consumer, [_]}
+    :sys.get_state(ShapeLogCollector.name(ctx.stack_id))
+
+    # Sealed gen: opened only ONCE (for replay), never for summary/provenance/reclaim.
+    assert :counters.get(sealed_opens, 1) == 1
+    # Unsealed tail gen: opened ONCE for single-pass summary + ONCE for replay (not 4 times).
+    assert :counters.get(unsealed_opens, 1) == 2
   end
 end

@@ -552,7 +552,6 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.WriteBuffer do
          entries,
          %{
            ops_table: ops_table,
-           shapes_table: shapes_table,
            stack_id: stack_id,
            checkout_timeout: checkout_timeout
          } = state
@@ -564,40 +563,7 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.WriteBuffer do
       fn ->
         case do_batch_write(stack_id, entries, checkout_timeout) do
           :ok ->
-            if Enum.any?(entries, &match?({_ts, {:remove, _handle}, _attempts}, &1)) do
-              :ets.update_counter(shapes_table, :committed_removals, 1, {:committed_removals, 0})
-            end
-
-            Enum.each(entries, fn {ts, op, _attempts} ->
-              case op do
-                {:add, handle, _shape, comparable, _hash, _relations} ->
-                  :ets.delete(shapes_table, {:shape, handle})
-
-                  # A removal frees the comparable, so another handle can claim it while this add is
-                  # still queued. Deleting the entry by key would take that handle's index with it,
-                  # and the lookups that then miss create a second handle for the same shape — two
-                  # queued adds for one comparable, which the unique index rejects, and the batch
-                  # carrying them can never drain.
-                  :ets.select_delete(shapes_table, [
-                    {{{:comparable, comparable}, handle}, [], [true]}
-                  ])
-
-                  :ets.update_counter(shapes_table, :count_add, {2, -1, 0, 0})
-                  {:add, handle}
-
-                {:remove, handle} ->
-                  :ets.delete(shapes_table, {:tombstone, handle})
-                  :ets.update_counter(shapes_table, :count_remove, {2, -1, 0, 0})
-                  op
-
-                _ ->
-                  op
-              end
-              |> tap(&Logger.debug(fn -> ["ShapeDb: committed ", inspect(&1)] end))
-
-              :ets.delete(ops_table, ts)
-            end)
-
+            commit_entries_in_ets(entries, state)
             flush_until_empty(state)
 
           # Nothing ran: the connection stayed busy past the checkout deadline. Readers share
@@ -605,15 +571,7 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.WriteBuffer do
           # cleanup can hold it for seconds. The batch waits for the next poll without
           # spending an attempt, so contention never dead-letters a write.
           {:error, :checkout_timeout} = error ->
-            Logger.warning(
-              "ShapeDb.WriteBuffer did not get the write connection within #{checkout_timeout}ms; " <>
-                "#{length(entries)} operations stay queued for the next flush"
-            )
-
-            Enum.each(entries, fn {ts, _op, _attempts} ->
-              :ets.update_element(ops_table, ts, {3, false})
-            end)
-
+            rearm_after_checkout_timeout(entries, ops_table, checkout_timeout)
             error
 
           # Rolled back: another process held the file past the busy timeout. With shared
@@ -621,31 +579,129 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.WriteBuffer do
           # and in rollback-journal mode no commit lands until it ends. Like a busy connection,
           # that is contention, so it spends no attempt and never dead-letters a write.
           {:error, :lock_contention} = error ->
-            Logger.warning(
-              "ShapeDb.WriteBuffer could not commit while another process held the database " <>
-                "lock; #{length(entries)} operations stay queued for the next flush"
-            )
-
-            Enum.each(entries, fn {ts, _op, _attempts} ->
-              :ets.update_element(ops_table, ts, {3, false})
-            end)
-
+            rearm_after_lock_contention(entries, ops_table)
             error
 
-          {:error, reason} = error ->
-            Enum.each(entries, fn {ts, op, attempts} ->
-              if attempts + 1 >= @max_flush_attempts do
-                dead_letter(state, ts, op, reason)
-              else
-                # Re-arm for retry: clear the flushing flag and bump the attempt counter.
-                :ets.update_element(ops_table, ts, [{3, false}, {4, attempts + 1}])
-              end
-            end)
+          {:error, reason} when length(entries) > 1 ->
+            handle_isolated_batch_write(entries, reason, state)
 
+          {:error, reason} = error ->
+            fail_entries(entries, reason, state)
             error
         end
       end
     )
+  end
+
+  defp handle_isolated_batch_write(
+         entries,
+         batch_reason,
+         %{ops_table: ops_table, stack_id: stack_id, checkout_timeout: checkout_timeout} = state
+       ) do
+    case do_isolated_batch_write(stack_id, entries, checkout_timeout) do
+      {:ok, committed, failed, deferred} ->
+        if committed != [] do
+          commit_entries_in_ets(committed, state)
+        end
+
+        Enum.each(deferred, fn {ts, _op, _attempts} ->
+          :ets.update_element(ops_table, ts, {3, false})
+        end)
+
+        Enum.each(failed, fn {{ts, op, attempts}, reason} ->
+          if attempts + 1 >= @max_flush_attempts do
+            dead_letter(state, ts, op, reason)
+          else
+            :ets.update_element(ops_table, ts, [{3, false}, {4, attempts + 1}])
+          end
+        end)
+
+        case failed do
+          [] -> flush_until_empty(state)
+          [{_entry, reason} | _] -> {:error, reason}
+        end
+
+      {:error, :checkout_timeout} = error ->
+        rearm_after_checkout_timeout(entries, ops_table, checkout_timeout)
+        error
+
+      {:error, :lock_contention} = error ->
+        rearm_after_lock_contention(entries, ops_table)
+        error
+
+      {:error, _reason} ->
+        fail_entries(entries, batch_reason, state)
+        {:error, batch_reason}
+    end
+  end
+
+  defp commit_entries_in_ets(entries, %{ops_table: ops_table, shapes_table: shapes_table}) do
+    if Enum.any?(entries, &match?({_ts, {:remove, _handle}, _attempts}, &1)) do
+      :ets.update_counter(shapes_table, :committed_removals, 1, {:committed_removals, 0})
+    end
+
+    Enum.each(entries, fn {ts, op, _attempts} ->
+      case op do
+        {:add, handle, _shape, comparable, _hash, _relations} ->
+          :ets.delete(shapes_table, {:shape, handle})
+
+          # A removal frees the comparable, so another handle can claim it while this add is
+          # still queued. Deleting the entry by key would take that handle's index with it,
+          # and the lookups that then miss create a second handle for the same shape — two
+          # queued adds for one comparable, which the unique index rejects, and the batch
+          # carrying them can never drain.
+          :ets.select_delete(shapes_table, [
+            {{{:comparable, comparable}, handle}, [], [true]}
+          ])
+
+          :ets.update_counter(shapes_table, :count_add, {2, -1, 0, 0})
+          {:add, handle}
+
+        {:remove, handle} ->
+          :ets.delete(shapes_table, {:tombstone, handle})
+          :ets.update_counter(shapes_table, :count_remove, {2, -1, 0, 0})
+          op
+
+        _ ->
+          op
+      end
+      |> tap(&Logger.debug(fn -> ["ShapeDb: committed ", inspect(&1)] end))
+
+      :ets.delete(ops_table, ts)
+    end)
+  end
+
+  defp rearm_after_checkout_timeout(entries, ops_table, checkout_timeout) do
+    Logger.warning(
+      "ShapeDb.WriteBuffer did not get the write connection within #{checkout_timeout}ms; " <>
+        "#{length(entries)} operations stay queued for the next flush"
+    )
+
+    Enum.each(entries, fn {ts, _op, _attempts} ->
+      :ets.update_element(ops_table, ts, {3, false})
+    end)
+  end
+
+  defp rearm_after_lock_contention(entries, ops_table) do
+    Logger.warning(
+      "ShapeDb.WriteBuffer could not commit while another process held the database " <>
+        "lock; #{length(entries)} operations stay queued for the next flush"
+    )
+
+    Enum.each(entries, fn {ts, _op, _attempts} ->
+      :ets.update_element(ops_table, ts, {3, false})
+    end)
+  end
+
+  defp fail_entries(entries, reason, %{ops_table: ops_table} = state) do
+    Enum.each(entries, fn {ts, op, attempts} ->
+      if attempts + 1 >= @max_flush_attempts do
+        dead_letter(state, ts, op, reason)
+      else
+        # Re-arm for retry: clear the flushing flag and bump the attempt counter.
+        :ets.update_element(ops_table, ts, [{3, false}, {4, attempts + 1}])
+      end
+    end)
   end
 
   # Terminal state for a persistently-failing entry. Dropping it — and the optimistic
@@ -702,36 +758,7 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.WriteBuffer do
       stack_id,
       :batch_write,
       fn conn ->
-        Enum.each(entries, fn
-          {_ts, {:add, handle, shape, comparable, hash, relations}, _attempts} ->
-            :ok = Query.add_shape(conn, handle, shape, comparable, hash, relations)
-
-          {_ts, {:remove, handle}, _attempts} ->
-            case Query.remove_shape(conn, handle) do
-              {:error, {:enoshape, ^handle}} ->
-                # tried to delete a shape that doesn't exist, in which case the
-                # failure is ok, it's already deleted
-                Logger.warning("Attempt to delete non-existent shape #{inspect(handle)}")
-
-              :ok ->
-                :ok
-
-              error ->
-                raise "Failed to remove shape: #{inspect(error)}"
-            end
-
-          {_ts, {:snapshot_complete, handle}, _attempts} ->
-            # A failed update, such as one that meets another connection's lock, fails the batch
-            # here, as a failed add does above, instead of being committed as done.
-            :ok =
-              with :error <- Query.mark_snapshot_complete(conn, handle) do
-                # `Query.mark_snapshot_complete` only returns `:error` if the query
-                # modified 0 rows, i.e. the shape does not exist. Rather than crash
-                # just warn as we can continue in this scenario.
-                Logger.warning("Unable to mark snapshot complete: #{handle} does not exist")
-              end
-        end)
-
+        Enum.each(entries, fn {_ts, op, _attempts} -> apply_entry!(conn, op) end)
         :ok
       end,
       checkout_timeout
@@ -751,4 +778,106 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.WriteBuffer do
     :exit, {:timeout, {NimblePool, :checkout, _args}} ->
       {:error, :checkout_timeout}
   end
+
+  defp do_isolated_batch_write(stack_id, entries, checkout_timeout) do
+    Connection.checkout_write!(
+      stack_id,
+      :isolated_batch_write,
+      fn conn ->
+        {committed, failed, deferred, _failed_handles} =
+          Enum.reduce(entries, {[], [], [], MapSet.new()}, fn {_ts, op, _attempts} = entry,
+                                                              {committed, failed, deferred,
+                                                               failed_handles} ->
+            handle = op_handle(op)
+
+            if handle != nil and MapSet.member?(failed_handles, handle) do
+              {committed, failed, [entry | deferred], failed_handles}
+            else
+              :ok = Connection.execute(conn.conn, "SAVEPOINT wb_entry")
+
+              try do
+                apply_entry!(conn, op)
+                :ok = Connection.execute(conn.conn, "RELEASE SAVEPOINT wb_entry")
+                {[entry | committed], failed, deferred, failed_handles}
+              rescue
+                e ->
+                  if Connection.lock_contention?(e) do
+                    reraise e, __STACKTRACE__
+                  end
+
+                  :ok = Connection.execute(conn.conn, "ROLLBACK TO SAVEPOINT wb_entry")
+                  :ok = Connection.execute(conn.conn, "RELEASE SAVEPOINT wb_entry")
+
+                  Logger.error(
+                    "WriteBuffer isolated entry write failed for #{inspect(op)}: #{Exception.message(e)}"
+                  )
+
+                  failed_handles =
+                    if handle != nil,
+                      do: MapSet.put(failed_handles, handle),
+                      else: failed_handles
+
+                  {committed, [{entry, Exception.message(e)} | failed], deferred, failed_handles}
+              end
+            end
+          end)
+
+        {:ok, {Enum.reverse(committed), Enum.reverse(failed), Enum.reverse(deferred)}}
+      end,
+      checkout_timeout
+    )
+    |> case do
+      {:ok, {committed, failed, deferred}} -> {:ok, committed, failed, deferred}
+    end
+  rescue
+    e ->
+      if Connection.lock_contention?(e) do
+        {:error, :lock_contention}
+      else
+        Logger.error(
+          "WriteBuffer isolated batch write failed: #{Exception.format(:error, e, __STACKTRACE__)}"
+        )
+
+        {:error, Exception.message(e)}
+      end
+  catch
+    :exit, {:timeout, {NimblePool, :checkout, _args}} ->
+      {:error, :checkout_timeout}
+  end
+
+  defp apply_entry!(conn, {:add, handle, shape, comparable, hash, relations}) do
+    :ok = Query.add_shape(conn, handle, shape, comparable, hash, relations)
+  end
+
+  defp apply_entry!(conn, {:remove, handle}) do
+    case Query.remove_shape(conn, handle) do
+      {:error, {:enoshape, ^handle}} ->
+        # tried to delete a shape that doesn't exist, in which case the
+        # failure is ok, it's already deleted
+        Logger.warning("Attempt to delete non-existent shape #{inspect(handle)}")
+
+      :ok ->
+        :ok
+
+      error ->
+        raise "Failed to remove shape: #{inspect(error)}"
+    end
+  end
+
+  defp apply_entry!(conn, {:snapshot_complete, handle}) do
+    # A failed update, such as one that meets another connection's lock, fails the batch
+    # here, as a failed add does above, instead of being committed as done.
+    :ok =
+      with :error <- Query.mark_snapshot_complete(conn, handle) do
+        # `Query.mark_snapshot_complete` only returns `:error` if the query
+        # modified 0 rows, i.e. the shape does not exist. Rather than crash
+        # just warn as we can continue in this scenario.
+        Logger.warning("Unable to mark snapshot complete: #{handle} does not exist")
+      end
+  end
+
+  defp op_handle({:add, handle, _shape, _comparable, _hash, _relations}), do: handle
+  defp op_handle({:remove, handle}), do: handle
+  defp op_handle({:snapshot_complete, handle}), do: handle
+  defp op_handle(_op), do: nil
 end

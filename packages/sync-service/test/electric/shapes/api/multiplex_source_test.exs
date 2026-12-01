@@ -1,13 +1,16 @@
 defmodule Electric.Shapes.Api.Multiplex.SourceTest do
   use ExUnit.Case, async: false
+  use Repatch.ExUnit
 
   import Support.ComponentSetup
   import Support.DbSetup
   import Support.DbStructureSetup
 
+  alias Electric.ShapeCache.ShapeStatus
   alias Electric.Shapes
   alias Electric.Shapes.Api
   alias Electric.Shapes.Api.Multiplex.Source
+  alias Electric.Shapes.Api.Multiplex.WebSocket
 
   @moduletag :tmp_dir
 
@@ -98,6 +101,58 @@ defmodule Electric.Shapes.Api.Multiplex.SourceTest do
       assert Source.validate_shape(ctx.api, ctx.handle_a, "0_0", definition, nil) == :ok,
              inspect(definition)
     end
+  end
+
+  test "deadline expiry reuses validated shape without fetching from ShapeStatus", ctx do
+    {:ok, latest_offset} = Source.lookup(ctx.api, ctx.handle_a, nil)
+
+    assert {:ok, state} =
+             WebSocket.init(%{
+               api: ctx.api,
+               multiplex_status_check_interval: 60_000
+             })
+
+    frame =
+      Jason.encode!(%{
+        type: "watch",
+        id: "req-1",
+        handle: ctx.handle_a,
+        offset: to_string(latest_offset),
+        cursor: nil,
+        shape: @shape_a
+      })
+
+    assert {:push, {:text, ready}, state} = WebSocket.handle_in({frame, opcode: :text}, state)
+    assert %{"type" => "ready", "id" => "req-1"} = Jason.decode!(ready)
+
+    test_pid = self()
+
+    Repatch.patch(ShapeStatus, :fetch_shape_by_handle, fn stack_id, handle ->
+      send(test_pid, {:fetch_shape_by_handle, handle})
+      Repatch.real(ShapeStatus.fetch_shape_by_handle(stack_id, handle))
+    end)
+
+    if state.deadline_timer_ref, do: Process.cancel_timer(state.deadline_timer_ref)
+    expired_at = System.monotonic_time(:millisecond) - 1
+    watch = %{Map.fetch!(state.watches, "req-1") | deadline: expired_at}
+    token = make_ref()
+
+    state = %{
+      state
+      | watches: %{"req-1" => watch},
+        deadlines: :gb_trees.insert({expired_at, "req-1"}, true, :gb_trees.empty()),
+        deadline_timer_at: expired_at,
+        deadline_timer_ref: nil,
+        deadline_timer_token: token
+    }
+
+    assert {:push, [{:text, payload}], _state} =
+             WebSocket.handle_info({:multiplex_deadline, token}, state)
+
+    assert %{"type" => "no_change", "id" => "req-1", "response" => %{"status" => 200}} =
+             Jason.decode!(payload)
+
+    refute_received {:fetch_shape_by_handle, _}
   end
 
   defp create_shape(api, stack_id, definition) do

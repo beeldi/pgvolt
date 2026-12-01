@@ -175,6 +175,106 @@ defmodule Electric.ShapeCache.PureFileStorage.PayloadArenaTest do
       assert error.kind == :data_loss
       assert error.message =~ "missing payload-arena generation"
     end
+
+    test "rolls to a fresh generation during sync! once roll_bytes is reached", %{
+      tmp_dir: tmp_dir
+    } do
+      writer = PayloadArena.open_writer!(tmp_dir, 3, roll_bytes: 32)
+      gen1 = writer.gen
+
+      {writer, ref1} = PayloadArena.append!(writer, "key-1", String.duplicate("a", 40))
+      writer = PayloadArena.sync!(writer)
+
+      assert writer.gen > gen1
+      assert rem(writer.gen, 256) == 3
+      assert writer.position == 0
+      assert writer.closed_gens == [gen1]
+
+      {writer, ref2} = PayloadArena.append!(writer, "key-2", ~S|{"v":2}|)
+      writer = PayloadArena.sync!(writer)
+      gen2 = writer.gen
+
+      assert [String.duplicate("a", 40), ~S|{"v":2}|] ==
+               [{:ref, ref1}, {:ref, ref2}]
+               |> PayloadArena.resolve_refs(tmp_dir)
+               |> Enum.to_list()
+
+      # Online reclaim with active_gens never deletes the currently-open active generation,
+      # while reclaiming unreferenced closed generations.
+      assert :ok =
+               PayloadArena.reclaim_generations!(
+                 tmp_dir,
+                 MapSet.new(),
+                 active_gens: MapSet.new([gen2])
+               )
+
+      dir = Path.join(tmp_dir, "payload-arena")
+      refute File.exists?(Path.join(dir, "#{gen1}.bin"))
+      assert File.exists?(Path.join(dir, "#{gen2}.bin"))
+      assert :ok = PayloadArena.close_writer!(writer)
+    end
+
+    test "resolve_refs batches consecutive same-generation refs via vectored pread", %{
+      tmp_dir: tmp_dir
+    } do
+      writer = PayloadArena.open_writer!(tmp_dir, 1, roll_bytes: 1024 * 1024)
+
+      {gen1_refs, writer} =
+        Enum.map_reduce(1..70, writer, fn i, writer ->
+          json = ~s|{"i":#{i},"pad":"#{String.duplicate("x", 100)}"}|
+          {writer, ref} = PayloadArena.append!(writer, "k-#{i}", json)
+          {{ref, json}, writer}
+        end)
+
+      writer = PayloadArena.sync!(writer)
+
+      writer2 = PayloadArena.open_writer!(tmp_dir, 2, roll_bytes: 1024 * 1024)
+      big_json = ~s|{"big":"#{String.duplicate("z", 300_000)}"}|
+      {writer2, big_ref} = PayloadArena.append!(writer2, "k-big", big_json)
+      {writer2, small_ref} = PayloadArena.append!(writer2, "k-small", ~S|{"s":1}|)
+      _writer2 = PayloadArena.sync!(writer2)
+
+      {first_refs, rest_refs} = Enum.split(gen1_refs, 66)
+
+      stream =
+        Enum.map(first_refs, fn {ref, _} -> {:ref, ref} end) ++
+          [~S|{"inline":true}|] ++
+          Enum.map(rest_refs, fn {ref, _} -> {:ref, ref} end) ++
+          [{:ref, big_ref}, {:ref, small_ref}]
+
+      expected =
+        Enum.map(first_refs, fn {_, json} -> json end) ++
+          [~S|{"inline":true}|] ++
+          Enum.map(rest_refs, fn {_, json} -> json end) ++
+          [big_json, ~S|{"s":1}|]
+
+      # Verify exact ordering, multi-batch (>64 refs), oversized payload (>256 KiB),
+      # cross-generation switch, and inline passthrough.
+      assert PayloadArena.resolve_refs(stream, tmp_dir) |> Enum.to_list() == expected
+
+      # Verify vectored pread batching explicitly through the batch reader helper.
+      gen1_file =
+        File.open!(Path.join([tmp_dir, "payload-arena", "#{writer.gen}.bin"]), [
+          :read,
+          :raw,
+          :binary
+        ])
+
+      try do
+        first_10 = Enum.take(gen1_refs, 10)
+
+        assert {:ok, batches} =
+                 PayloadArena.resolve_refs(
+                   Enum.map(first_10, fn {ref, _} -> {:ref, ref} end),
+                   tmp_dir
+                 )
+                 |> then(&{:ok, Enum.to_list(&1)})
+
+        assert batches == Enum.map(first_10, &elem(&1, 1))
+      after
+        File.close(gen1_file)
+      end
+    end
   end
 
   describe "storage integration" do

@@ -19,7 +19,9 @@ defmodule Electric.Postgres.Inspector do
           not_null: boolean(),
           deterministic_collation: boolean() | nil,
           array_type: String.t(),
-          array_element_kind: type_kind() | nil
+          array_element_kind: type_kind() | nil,
+          collation_byte_order: boolean() | nil,
+          default_collation_byte_order: boolean()
         }
 
   @type relation_info :: %{
@@ -121,7 +123,9 @@ defmodule Electric.Postgres.Inspector do
   """
   @spec clean(relation_id(), inspector()) :: :ok
   def clean(relation_id, {module, opts}) when is_relation_id(relation_id) do
-    module.clean(relation_id, opts)
+    result = module.clean(relation_id, opts)
+    invalidate_params_cache_schema(opts)
+    result
   end
 
   @doc """
@@ -176,8 +180,22 @@ defmodule Electric.Postgres.Inspector do
   """
   @spec reset(inspector()) :: :ok | {:error, term()}
   def reset({module, opts}) do
-    module.reset(opts)
+    result = module.reset(opts)
+    invalidate_params_cache_schema(opts)
+    result
   end
+
+  defp invalidate_params_cache_schema(opts) when is_list(opts) or is_map(opts) do
+    case Access.get(opts, :stack_id) do
+      stack_id when is_binary(stack_id) ->
+        Electric.Shapes.Api.Params.invalidate_schema(stack_id)
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp invalidate_params_cache_schema(_opts), do: :ok
 
   defp as_atom(type) when is_binary(type), do: String.to_atom(type)
   defp as_atom(type) when is_atom(type), do: type

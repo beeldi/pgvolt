@@ -42,35 +42,86 @@ defmodule Electric.Shapes.Consumer.StateTest do
       offset2 = LogOffset.new(200, 3)
       boundary2 = LogOffset.new(200, 8)
 
-      state = %{state | txn_offset_mapping: [{offset1, boundary1}, {offset2, boundary2}]}
+      state = %{
+        state
+        | txn_offset_mapping: :queue.from_list([{offset1, boundary1}, {offset2, boundary2}])
+      }
 
       {state, result} = State.align_offset_to_txn_boundary(state, offset1)
       assert result == boundary1
       # Should remove the matched entry
-      assert state.txn_offset_mapping == [{offset2, boundary2}]
+      assert :queue.to_list(state.txn_offset_mapping) == [{offset2, boundary2}]
     end
 
     test "returns original offset when no match and cleans up earlier entries", %{state: state} do
       offset1 = LogOffset.new(100, 5)
       boundary1 = LogOffset.new(100, 10)
 
-      state = %{state | txn_offset_mapping: [{offset1, boundary1}]}
+      state = %{state | txn_offset_mapping: :queue.from_list([{offset1, boundary1}])}
 
       # Query for an offset not in the mapping but after offset1
       query_offset = LogOffset.new(150, 0)
       {state, result} = State.align_offset_to_txn_boundary(state, query_offset)
 
       assert result == query_offset
-      assert state.txn_offset_mapping == []
+      assert :queue.is_empty(state.txn_offset_mapping)
     end
 
     test "handles empty mapping", %{state: state} do
-      state = %{state | txn_offset_mapping: []}
+      state = %{state | txn_offset_mapping: :queue.new()}
       offset = LogOffset.new(100, 5)
 
       {state, result} = State.align_offset_to_txn_boundary(state, offset)
       assert result == offset
-      assert state.txn_offset_mapping == []
+      assert :queue.is_empty(state.txn_offset_mapping)
+    end
+  end
+
+  describe "txn_offset_mapping queue operations" do
+    setup [:with_stack_id_from_test]
+
+    setup %{stack_id: stack_id} do
+      shape = %Electric.Shapes.Shape{root_table: {"public", "items"}, root_table_id: 1}
+      %{state: State.new(stack_id, "test-handle", shape)}
+    end
+
+    test "stores mapping as an Erlang :queue and supports push, relabel, and align", %{
+      state: state
+    } do
+      assert :queue.is_queue(state.txn_offset_mapping)
+      assert State.txn_offset_mapping_empty?(state)
+
+      w1 = LogOffset.new(100, 1)
+      b1 = LogOffset.new(100, 5)
+      w2 = LogOffset.new(200, 1)
+      b2 = LogOffset.new(200, 5)
+      b3 = LogOffset.new(250, 9)
+
+      state =
+        state
+        |> State.push_txn_offset(w1, b1)
+        |> State.push_txn_offset(w2, b2)
+
+      refute State.txn_offset_mapping_empty?(state)
+
+      # Relabel tail (fast path)
+      state = State.relabel_txn_offset_boundary(state, b3)
+      assert :queue.to_list(state.txn_offset_mapping) == [{w1, b1}, {w2, b3}]
+
+      # Relabel middle entry (fallback path)
+      mid = LogOffset.new(150, 2)
+      state = State.relabel_txn_offset_boundary(state, mid)
+      assert :queue.to_list(state.txn_offset_mapping) == [{w1, mid}, {w2, b3}]
+
+      # Below-head relabel is a no-op
+      state = State.relabel_txn_offset_boundary(state, LogOffset.new(50, 0))
+      assert :queue.to_list(state.txn_offset_mapping) == [{w1, mid}, {w2, b3}]
+
+      {state, aligned1} = State.align_offset_to_txn_boundary(state, w1)
+      assert aligned1 == mid
+      {state, aligned2} = State.align_offset_to_txn_boundary(state, w2)
+      assert aligned2 == b3
+      assert State.txn_offset_mapping_empty?(state)
     end
   end
 

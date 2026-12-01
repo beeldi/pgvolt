@@ -264,7 +264,7 @@ defmodule Electric.Postgres.ReplicationClientTest do
       frame = <<?w, 0::64, 300::64, 0::64, ?B, 200::64, 0::64, 150::32>>
       assert {:noreply, result} = ReplicationClient.handle_data(frame, state)
       assert result.message_converter.txn_fragment.full_xid == 150
-      assert result.provenance_task == nil
+      assert result.provenance_fetch == nil
       assert result.pending_provenance == nil
       refute_receive {:fetch_provenance_anchor, _}
     end
@@ -306,15 +306,13 @@ defmodule Electric.Postgres.ReplicationClientTest do
             fence_lsn: 300
           })
 
-        ref = make_ref()
-
-        pending = %{
-          pending
-          | provenance_task: %Task{ref: ref, pid: self(), owner: self(), mfa: nil}
-        }
+        pending = %{pending | provenance_fetch: {self(), make_ref()}}
 
         assert {:noreply_and_resume, [], resolved} =
-                 ReplicationClient.handle_info({ref, anchor}, pending)
+                 ReplicationClient.handle_info(
+                   {:provenance_anchor, pending.provenance_request, anchor},
+                   pending
+                 )
 
         refute resolved.socket_paused?
         assert resolved.message_converter.txn_fragment.full_xid == 150
@@ -325,13 +323,7 @@ defmodule Electric.Postgres.ReplicationClientTest do
     test "resolved provenance leaves a collapsed pipeline paused", %{state: state} do
       frame = <<?w, 0::64, 300::64, 0::64, ?B, 200::64, 0::64, 150::32>>
       assert {:noreply_and_pause, [], pending} = ReplicationClient.handle_data(frame, state)
-      ref = make_ref()
-
-      pending = %{
-        pending
-        | replay: :queue.new(),
-          provenance_task: %Task{ref: ref, pid: self(), owner: self(), mfa: nil}
-      }
+      pending = %{pending | replay: :queue.new(), provenance_fetch: {self(), make_ref()}}
 
       anchor =
         Electric.Postgres.FullTransactionId.anchor!(%{
@@ -341,7 +333,12 @@ defmodule Electric.Postgres.ReplicationClientTest do
           fence_lsn: 300
         })
 
-      assert {:noreply, [], resolved} = ReplicationClient.handle_info({ref, anchor}, pending)
+      assert {:noreply, [], resolved} =
+               ReplicationClient.handle_info(
+                 {:provenance_anchor, pending.provenance_request, anchor},
+                 pending
+               )
+
       assert resolved.socket_paused?
       assert resolved.message_converter.txn_fragment.full_xid == 150
       assert_receive {:fetch_provenance_anchor, _}
@@ -371,8 +368,7 @@ defmodule Electric.Postgres.ReplicationClientTest do
                 state} =
                  ReplicationClient.handle_info({:flush_boundary_updated, 100}, state)
 
-        ref = make_ref()
-        state = %{state | provenance_task: %Task{ref: ref, pid: self(), owner: self(), mfa: nil}}
+        state = %{state | provenance_fetch: {self(), make_ref()}}
 
         anchor =
           Electric.Postgres.FullTransactionId.anchor!(%{
@@ -383,7 +379,10 @@ defmodule Electric.Postgres.ReplicationClientTest do
           })
 
         assert {:noreply_and_resume, [], result} =
-                 ReplicationClient.handle_info({ref, anchor}, state)
+                 ReplicationClient.handle_info(
+                   {:provenance_anchor, state.provenance_request, anchor},
+                   state
+                 )
 
         assert result.message_converter.txn_fragment.full_xid == 150
         assert_receive {:fetch_provenance_anchor, _}
@@ -396,8 +395,7 @@ defmodule Electric.Postgres.ReplicationClientTest do
       frame = <<?w, 0::64, 300::64, 0::64, ?B, 200::64, 0::64, 150::32>>
       assert {:noreply_and_pause, [], state} = ReplicationClient.handle_data(frame, state)
       assert_receive {:fetch_provenance_anchor, _}
-      ref = make_ref()
-      state = %{state | provenance_task: %Task{ref: ref, pid: self(), owner: self(), mfa: nil}}
+      state = %{state | provenance_fetch: {self(), make_ref()}}
 
       anchor =
         Electric.Postgres.FullTransactionId.anchor!(%{
@@ -407,42 +405,108 @@ defmodule Electric.Postgres.ReplicationClientTest do
           fence_lsn: 300
         })
 
-      assert {:noreply, [], result} = ReplicationClient.handle_info({ref, anchor}, state)
+      assert {:noreply, [], result} =
+               ReplicationClient.handle_info(
+                 {:provenance_anchor, state.provenance_request, anchor},
+                 state
+               )
+
       assert result.pending_provenance.xid == 150
       assert result.message_converter.txn_fragment == nil
       assert_receive {:fetch_provenance_anchor, _}
     end
 
-    test "disconnect cancels in-flight provenance and ignores old coalescing messages", %{
+    test "disconnect cancels in-flight provenance and ignores its late messages", %{
       state: state
     } do
       request = make_ref()
 
-      task =
-        Task.async(fn ->
+      fetch =
+        spawn_monitor(fn ->
           receive do
             :finish -> :ok
           end
         end)
 
+      {pid, _monitor} = fetch
+      watch = Process.monitor(pid)
+
       state = %{
         state
-        | provenance_task: task,
+        | provenance_fetch: fetch,
           provenance_request: request,
           pending_provenance: {:first_message, "old source"},
           provenance_deadline: 123
       }
 
       assert {:noreply, disconnected} = ReplicationClient.handle_disconnect(state)
-      refute Process.alive?(task.pid)
-      assert disconnected.provenance_task == nil
+      assert_receive {:DOWN, ^watch, :process, ^pid, :killed}
+      assert disconnected.provenance_fetch == nil
       assert disconnected.pending_provenance == nil
       assert disconnected.provenance_deadline == nil
 
       assert {:noreply, ^disconnected} =
                ReplicationClient.handle_info({:fetch_provenance_anchor, request}, disconnected)
 
+      assert {:noreply, ^disconnected} =
+               ReplicationClient.handle_info(
+                 {:provenance_anchor, request, :late_anchor},
+                 disconnected
+               )
+
       refute Electric.StackConfig.lookup(state.stack_id, :full_xid_source_positions_ready)
+    end
+
+    test "an anchor fetch that dies before answering is fetched again within the deadline", %{
+      state: state
+    } do
+      frame = <<?w, 0::64, 300::64, 0::64, ?B, 200::64, 0::64, 150::32>>
+      assert {:noreply_and_pause, [], pending} = ReplicationClient.handle_data(frame, state)
+      assert_receive {:fetch_provenance_anchor, request}
+
+      # No admin pool runs here, so the fetch exits without an anchor.
+      {{fetching, down, result}, _log} =
+        with_log(fn ->
+          assert {:noreply, %{provenance_fetch: {_pid, monitor}} = fetching} =
+                   ReplicationClient.handle_info({:fetch_provenance_anchor, request}, pending)
+
+          assert_receive {:DOWN, ^monitor, :process, _pid, _reason} = down
+          {fetching, down, ReplicationClient.handle_info(down, fetching)}
+        end)
+
+      assert {:noreply,
+              %{
+                provenance_fetch: nil,
+                socket_paused?: true,
+                pending_provenance: %{xid: 150},
+                provenance_deadline: deadline,
+                provenance_request: next_request
+              }} = result
+
+      assert deadline == fetching.provenance_deadline
+      refute next_request == request
+      refute elem(down, 4) == :normal
+      assert_receive {:fetch_provenance_anchor, ^next_request}
+    end
+
+    test "an anchor fetch that dies after the deadline stops replication with its reason", %{
+      state: state
+    } do
+      frame = <<?w, 0::64, 300::64, 0::64, ?B, 200::64, 0::64, 150::32>>
+      assert {:noreply_and_pause, [], pending} = ReplicationClient.handle_data(frame, state)
+      assert_receive {:fetch_provenance_anchor, _request}
+      ref = make_ref()
+
+      pending = %{
+        pending
+        | provenance_fetch: {self(), ref},
+          provenance_deadline: System.monotonic_time(:millisecond) - 1
+      }
+
+      assert {:disconnect, {:full_transaction_provenance_unavailable, :noproc}} =
+               ReplicationClient.handle_info({:DOWN, ref, :process, self(), :noproc}, pending)
+
+      refute_receive {:fetch_provenance_anchor, _}
     end
   end
 
@@ -484,6 +548,30 @@ defmodule Electric.Postgres.ReplicationClientTest do
       txn = receive_transaction_entity()
       assert txn.full_xid == xid
       assert txn.xid == Integer.mod(xid, 0x100000000)
+    end
+
+    test "an anchor fetch outlives a stop of the stack's task supervisor",
+         %{db_conn: conn} = ctx do
+      # Arrange
+      start_client(ctx)
+      assert Electric.StackConfig.lookup(ctx.stack_id, :full_xid_source_positions_ready)
+
+      {:via, _registry, task_supervisor} =
+        Electric.ProcessRegistry.name(ctx.stack_id, Electric.StackTaskSupervisor)
+
+      :ok = stop_supervised(task_supervisor)
+
+      # Act: the transaction starts past the anchor fetched at connection, so its Begin needs a
+      # new one.
+      {:ok, xid} =
+        Postgrex.transaction(conn, fn connection ->
+          %{rows: [[xid]]} = Postgrex.query!(connection, "SELECT pg_current_xact_id()::text", [])
+          insert_item(connection, "after the task supervisor stopped")
+          String.to_integer(xid)
+        end)
+
+      # Assert
+      assert receive_transaction_entity().full_xid == xid
     end
 
     @tag :tmp_dir

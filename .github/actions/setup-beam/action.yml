@@ -1,0 +1,58 @@
+name: Setup BEAM
+description: Puts the Erlang/OTP and Elixir that .tool-versions names on the PATH, from the runner image when it bakes exactly those releases and with erlef/setup-beam otherwise.
+
+inputs:
+  version-file:
+    description: The .tool-versions file naming the erlang and elixir releases, relative to the workspace.
+    default: .tool-versions
+  require-runner-image:
+    description: Fail instead of downloading when the runner image does not bake those releases.
+    default: 'false'
+
+outputs:
+  otp-version:
+    description: The Erlang/OTP release, spelled as erlef/setup-beam spells it (OTP-29.1.2).
+    value: ${{ steps.baked.outputs.otp-version || steps.download.outputs.otp-version }}
+  elixir-version:
+    description: The Elixir build, spelled as erlef/setup-beam spells it (v1.20.4-otp-29).
+    value: ${{ steps.baked.outputs.elixir-version || steps.download.outputs.elixir-version }}
+
+runs:
+  using: composite
+  steps:
+    - id: baked
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        VERSION_FILE: ${{ inputs.version-file }}
+        REQUIRE_RUNNER_IMAGE: ${{ inputs.require-runner-image }}
+      run: |
+        set -euo pipefail
+        release() { sed -nE "s/^$1[[:space:]]+([^[:space:]#]+).*/\1/p" "$VERSION_FILE" | tail -n 1; }
+        otp="$(release erlang)"
+        elixir="$(release elixir)"
+        otp_home="${RUNNER_TOOL_CACHE:-}/beam/otp-$otp"
+        elixir_home="${RUNNER_TOOL_CACHE:-}/beam/elixir-$elixir-otp-${otp%%.*}"
+        if [[ -z "$otp" || -z "$elixir" || ! -x "$otp_home/bin/erl" || ! -x "$elixir_home/bin/elixir" ]]; then
+          if [[ "$REQUIRE_RUNNER_IMAGE" == true ]]; then
+            echo "::error::The runner image bakes no Erlang/OTP '$otp' with Elixir '$elixir'. Update the runner image to include these releases or run without require-runner-image."
+            exit 1
+          fi
+          echo "::notice::The runner image bakes no Erlang/OTP '$otp' with Elixir '$elixir', so erlef/setup-beam downloads them"
+          exit 0
+        fi
+        mkdir -p "$HOME/.mix/escripts"
+        printf '%s\n' "$HOME/.mix/escripts" "$elixir_home/bin" "$otp_home/bin" >>"$GITHUB_PATH"
+        printf '%s\n' "INSTALL_DIR_FOR_OTP=$otp_home" "INSTALL_DIR_FOR_ELIXIR=$elixir_home" >>"$GITHUB_ENV"
+        export PATH="$otp_home/bin:$elixir_home/bin:$HOME/.mix/escripts:$PATH"
+        elixir --version
+        mix local.rebar --force
+        mix local.hex --force
+        printf '%s\n' "otp-version=OTP-$otp" "elixir-version=v$elixir-otp-${otp%%.*}" >>"$GITHUB_OUTPUT"
+
+    - id: download
+      if: steps.baked.outputs.otp-version == ''
+      uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+      with:
+        version-type: strict
+        version-file: ${{ inputs.version-file }}

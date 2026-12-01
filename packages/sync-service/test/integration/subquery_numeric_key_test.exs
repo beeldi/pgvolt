@@ -21,7 +21,8 @@ defmodule Electric.Integration.SubqueryNumericKeyTest do
   @moduletag :tmp_dir
   @moduletag with_sql: [
                ~s|CREATE TABLE divisions (id text PRIMARY KEY, "firmId" int NOT NULL, code numeric, codes numeric[])|,
-               ~s|CREATE TABLE employees (id text PRIMARY KEY, "firmId" int NOT NULL, "divisionCode" numeric, "divisionCodes" numeric[])|,
+               ~s|CREATE TABLE groups (id text PRIMARY KEY, tag int)|,
+               ~s|CREATE TABLE employees (id text PRIMARY KEY, "firmId" int NOT NULL, "divisionCode" numeric, "divisionCodes" numeric[], tag int)|,
                ~s|CREATE TABLE firms (id int PRIMARY KEY)|
              ]
 
@@ -267,10 +268,17 @@ defmodule Electric.Integration.SubqueryNumericKeyTest do
          %{client: client} = ctx do
       where = unquote(where)
       query!(ctx, "INSERT INTO divisions VALUES #{unquote(divisions)}")
+      # Pre-existing employee with the leaving key: its synthetic delete proves the move-out
+      # control has arrived and been applied before the test stops reading.
+      query!(
+        ctx,
+        "INSERT INTO employees (id, \"firmId\", \"divisionCode\") VALUES ('existing', 1, 1.0)"
+      )
 
       with_consumer Client.stream(client, ShapeDefinition.new!("employees", where: where),
                       live: true
                     ) do
+        assert_insert(consumer, %{"id" => "existing"})
         assert_up_to_date(consumer)
 
         # The client holds none of these employees: each arrives with the key that leaves, and
@@ -281,7 +289,7 @@ defmodule Electric.Integration.SubqueryNumericKeyTest do
 
                    Postgrex.query!(
                      conn,
-                     "INSERT INTO employees VALUES ('same', 1, 1.0), ('moved', 1, 1.0), ('gone', 1, 1.0)",
+                     ~s|INSERT INTO employees (id, "firmId", "divisionCode") VALUES ('same', 1, 1.0), ('moved', 1, 1.0), ('gone', 1, 1.0)|,
                      []
                    )
 
@@ -294,21 +302,69 @@ defmodule Electric.Integration.SubqueryNumericKeyTest do
                    Postgrex.query!(conn, "DELETE FROM employees WHERE id = 'gone'", [])
                  end)
 
-        query!(ctx, "INSERT INTO employees VALUES ('after', 1, 2)")
+        query!(
+          ctx,
+          ~s|INSERT INTO employees (id, "firmId", "divisionCode") VALUES ('after', 1, 2)|
+        )
+
         assert selected(ctx, where) == ["after", "moved"]
 
-        assert {:ok, [moved, later]} =
-                 await_count(consumer, 2,
-                   match:
-                     &(match?(%{headers: %{operation: _}}, &1) or
-                         match?(%ControlMessage{control: :must_refetch}, &1))
+        assert_exact_changes_through_up_to_date(
+          consumer,
+          [
+            {:delete, "existing"},
+            {:insert, "moved"},
+            {:insert, "after"}
+          ]
+        )
+      end
+    end
+  end
+
+  # A scalar NOT IN whose move adds a NULL subquery key triggers the tag query without relying
+  # on the numeric scale rule: the same-transaction insert/move/delete must still match Postgres.
+  test "a scalar NOT IN move that adds a NULL subquery key sends same-transaction employees as Postgres selects them",
+       %{client: client} = ctx do
+    where = ~s|tag NOT IN (SELECT tag FROM groups) OR "firmId" = 2|
+    query!(ctx, "INSERT INTO groups VALUES ('g1', 10)")
+    query!(ctx, ~s|INSERT INTO employees (id, "firmId", tag) VALUES ('existing', 1, 1)|)
+
+    with_consumer Client.stream(client, ShapeDefinition.new!("employees", where: where),
+                    live: true
+                  ) do
+      assert_insert(consumer, %{"id" => "existing"})
+      assert_up_to_date(consumer)
+
+      assert {:ok, _} =
+               Postgrex.transaction(ctx.db_conn, fn conn ->
+                 Postgrex.query!(conn, "INSERT INTO groups VALUES ('g_null', NULL)", [])
+
+                 Postgrex.query!(
+                   conn,
+                   ~s|INSERT INTO employees (id, "firmId", tag) VALUES ('same', 1, 1), ('moved', 1, 1), ('gone', 1, 1)|,
+                   []
                  )
 
-        assert %{headers: %{operation: :insert}, value: %{"id" => "moved", "firmId" => 1}} =
-                 moved
+                 Postgrex.query!(
+                   conn,
+                   ~s|UPDATE employees SET "firmId" = 2 WHERE id = 'moved'|,
+                   []
+                 )
 
-        assert %{headers: %{operation: :insert}, value: %{"id" => "after"}} = later
-      end
+                 Postgrex.query!(conn, "DELETE FROM employees WHERE id = 'gone'", [])
+               end)
+
+      query!(ctx, ~s|INSERT INTO employees (id, "firmId", tag) VALUES ('after', 2, 1)|)
+      assert selected(ctx, where) == ["after", "moved"]
+
+      assert_exact_changes_through_up_to_date(
+        consumer,
+        [
+          {:delete, "existing"},
+          {:insert, "moved"},
+          {:insert, "after"}
+        ]
+      )
     end
   end
 
@@ -322,7 +378,7 @@ defmodule Electric.Integration.SubqueryNumericKeyTest do
     )
 
     query!(ctx, "INSERT INTO divisions VALUES ('d1', 1, 1.0), ('d2', 1, 2)")
-    query!(ctx, "INSERT INTO employees VALUES ('held', 1, 1.0)")
+    query!(ctx, ~s|INSERT INTO employees (id, "firmId", "divisionCode") VALUES ('held', 1, 1.0)|)
 
     with_consumer Client.stream(client, ShapeDefinition.new!("employees", where: @single),
                     live: true
@@ -333,22 +389,26 @@ defmodule Electric.Integration.SubqueryNumericKeyTest do
       assert {:ok, _} =
                Postgrex.transaction(ctx.db_conn, fn conn ->
                  Postgrex.query!(conn, "DELETE FROM divisions WHERE id = 'd1'", [])
-                 Postgrex.query!(conn, "INSERT INTO employees VALUES ('held', 1, 1.00)", [])
+
+                 Postgrex.query!(
+                   conn,
+                   ~s|INSERT INTO employees (id, "firmId", "divisionCode") VALUES ('held', 1, 1.00)|,
+                   []
+                 )
+
                  Postgrex.query!(conn, "DELETE FROM employees WHERE id = 'held'", [])
                end)
 
-      query!(ctx, "INSERT INTO employees VALUES ('after', 1, 2)")
+      query!(ctx, ~s|INSERT INTO employees (id, "firmId", "divisionCode") VALUES ('after', 1, 2)|)
       assert selected(ctx, @single) == ["after"]
 
-      assert {:ok, [held, later]} =
-               await_count(consumer, 2,
-                 match:
-                   &(match?(%{headers: %{operation: _}}, &1) or
-                       match?(%ControlMessage{control: :must_refetch}, &1))
-               )
-
-      assert %{headers: %{operation: :delete}, value: %{"id" => "held"}} = held
-      assert %{headers: %{operation: :insert}, value: %{"id" => "after"}} = later
+      assert_exact_changes_through_up_to_date(
+        consumer,
+        [
+          {:delete, "held"},
+          {:insert, "after"}
+        ]
+      )
     end
   end
 
@@ -445,5 +505,45 @@ defmodule Electric.Integration.SubqueryNumericKeyTest do
   defp selected(ctx, where) do
     %{rows: rows} = query!(ctx, "SELECT id FROM employees WHERE #{where} ORDER BY id")
     List.flatten(rows)
+  end
+
+  defp assert_exact_changes_through_up_to_date(%{task_pid: task_pid, timeout: timeout}, expected) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    await_exact_changes_through_up_to_date(task_pid, expected, deadline)
+  end
+
+  defp await_exact_changes_through_up_to_date(task_pid, remaining, deadline) do
+    wait = max(0, deadline - System.monotonic_time(:millisecond))
+
+    receive do
+      {:stream_message, ^task_pid, %ControlMessage{control: :must_refetch} = msg} ->
+        flunk("unexpected must_refetch: #{inspect(msg)}")
+
+      {:stream_message, ^task_pid, %ControlMessage{control: :up_to_date}} ->
+        if remaining == [] do
+          :ok
+        else
+          await_exact_changes_through_up_to_date(task_pid, remaining, deadline)
+        end
+
+      {:stream_message, ^task_pid, %{headers: %{operation: op}, value: %{"id" => id}} = msg} ->
+        if {op, id} in remaining do
+          await_exact_changes_through_up_to_date(
+            task_pid,
+            List.delete(remaining, {op, id}),
+            deadline
+          )
+        else
+          flunk(
+            "unexpected change #{inspect({op, id})} (remaining expected: #{inspect(remaining)}): #{inspect(msg)}"
+          )
+        end
+
+      {:stream_message, ^task_pid, _other} ->
+        await_exact_changes_through_up_to_date(task_pid, remaining, deadline)
+    after
+      wait ->
+        flunk("timed out waiting for changes #{inspect(remaining)} and up-to-date")
+    end
   end
 end

@@ -18,11 +18,22 @@ log_level =
 
 config :logger, level: log_level
 
-config :logger, :default_formatter,
-  # Doubled line breaks serve as long message boundaries
-  format: "\n$time $metadata[$level] $message\n",
-  metadata: [:pid, :shape_handle, :request_id],
-  colors: [enabled: env!("ELECTRIC_LOG_COLORS", :boolean!, true)]
+log_format = env!("ELECTRIC_LOG_FORMAT", &Electric.Config.parse_log_format!/1, :text)
+
+case log_format do
+  :text ->
+    config :logger, :default_formatter,
+      # Doubled line breaks serve as long message boundaries
+      format: "\n$time $metadata[$level] $message\n",
+      metadata: [:pid, :shape_handle, :request_id],
+      colors: [enabled: env!("ELECTRIC_LOG_COLORS", :boolean!, true)]
+
+  :json ->
+    config :logger, :default_formatter,
+      format: {Electric.Logger.JsonFormatter, :format},
+      metadata: [:pid, :shape_handle, :request_id],
+      colors: [enabled: false]
+end
 
 # The default logger_std_h handler writes application logs to stdout. Cap its
 # OLP mailbox so error bursts shed stdout logs instead of blocking Logger

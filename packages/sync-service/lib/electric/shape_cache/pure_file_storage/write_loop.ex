@@ -42,6 +42,7 @@ defmodule Electric.ShapeCache.PureFileStorage.WriteLoop do
     bytes_in_chunk: 0,
     times_flushed: 0,
     chunk_started?: false,
+    chunk_file_dirty?: false,
     cached_chunk_boundaries: {LogOffset.last_before_real_offsets(), []},
     open_files: {:open_files, nil, nil},
     last_deduped_offset: nil
@@ -398,7 +399,7 @@ defmodule Electric.ShapeCache.PureFileStorage.WriteLoop do
        )
        when not is_nil(chunk_file) do
     IO.binwrite(chunk_file, entry)
-    acc
+    writer_acc(acc, chunk_file_dirty?: true)
   end
 
   ### Working with chunk boundaries cache
@@ -587,14 +588,19 @@ defmodule Electric.ShapeCache.PureFileStorage.WriteLoop do
            last_synced_offset: synced,
            last_persisted_offset: written,
            last_synced_txn_offset: synced_txn,
-           last_persisted_txn_offset: written_txn
+           last_persisted_txn_offset: written_txn,
+           chunk_file_dirty?: false
          ) = acc,
          _state
        )
        when synced == written and synced_txn == written_txn,
        do: acc
 
-  defp sync_written(writer_acc(open_files: open_files(json_file: nil)) = acc, _state), do: acc
+  defp sync_written(
+         writer_acc(open_files: open_files(json_file: nil), chunk_file_dirty?: false) = acc,
+         _state
+       ),
+       do: acc
 
   # Every byte is already durable and there is nothing left to datasync, but the commit that
   # arrived after they were synced moved the transaction boundary with no byte behind it to
@@ -612,7 +618,9 @@ defmodule Electric.ShapeCache.PureFileStorage.WriteLoop do
          state
        )
        when synced == written do
-    writer_acc(acc, last_synced_txn_offset: written_txn)
+    acc
+    |> datasync_chunk_file!(state)
+    |> writer_acc(last_synced_txn_offset: written_txn)
     |> update_persistance_metadata(state, synced_txn)
   end
 
@@ -630,6 +638,7 @@ defmodule Electric.ShapeCache.PureFileStorage.WriteLoop do
     # datasync that failed (ENOSPC, EIO) and was ignored would release both copies of data that
     # never reached the disk, so it must take the writer down instead.
     :ok = :file.datasync(json_file)
+    acc = datasync_chunk_file!(acc, state)
 
     # Tell the parent process that we've durably flushed up to this point
     send(self(), {Storage, :flushed, written})
@@ -640,6 +649,26 @@ defmodule Electric.ShapeCache.PureFileStorage.WriteLoop do
       unsynced_bytes: 0
     )
     |> update_persistance_metadata(state, synced_txn)
+  end
+
+  defp datasync_chunk_file!(writer_acc(chunk_file_dirty?: false) = acc, _state), do: acc
+
+  defp datasync_chunk_file!(
+         writer_acc(chunk_file_dirty?: true, open_files: open_files(chunk_file: chunk_file)) =
+           acc,
+         _state
+       )
+       when not is_nil(chunk_file) do
+    :ok = :file.datasync(chunk_file)
+    writer_acc(acc, chunk_file_dirty?: false)
+  end
+
+  defp datasync_chunk_file!(
+         writer_acc(chunk_file_dirty?: true) = acc,
+         writer_state(opts: opts, latest_name: latest_name)
+       ) do
+    Electric.Utils.datasync_file!(PureFileStorage.chunk_file(opts, latest_name))
+    writer_acc(acc, chunk_file_dirty?: false)
   end
 
   defp update_persistance_metadata(

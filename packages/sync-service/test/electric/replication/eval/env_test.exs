@@ -112,4 +112,31 @@ defmodule Electric.Replication.Eval.EnvTest do
       end)
     end
   end
+
+  describe "new/1 default struct caching" do
+    test "returns the same precomputed struct instance for default calls" do
+      env1 = Env.new()
+      env2 = Env.new()
+      env3 = Env.new([])
+
+      assert :erts_debug.same(env1, env2)
+      assert :erts_debug.same(env1, env3)
+
+      # Returning the precomputed constant takes O(1) reductions per call without
+      # iterating over @struct_keys and merging maps.
+      {:reductions, before_reds} = Process.info(self(), :reductions)
+
+      for _ <- 1..1_000 do
+        Env.new()
+      end
+
+      {:reductions, after_reds} = Process.info(self(), :reductions)
+      assert after_reds - before_reds < 10_000
+
+      custom = Env.new(known_basic_types: %{custom_type: %{category: :user, preferred?: false}})
+      refute :erts_debug.same(env1, custom)
+      assert Map.has_key?(custom.known_basic_types, :custom_type)
+      refute Map.has_key?(Env.new().known_basic_types, :custom_type)
+    end
+  end
 end

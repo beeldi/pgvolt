@@ -25,6 +25,15 @@ if Electric.telemetry_enabled?() do
       assert TraceContextPlug.trace_context(conn) == nil
     end
 
+    test "no traceparent clears a span left on a reused handler process" do
+      _prior = call([{"traceparent", traceparent("01")}, {"tracestate", "electric=rate:20"}])
+      assert :otel_tracer.current_span_ctx() != :undefined
+
+      conn = call([])
+      assert TraceContextPlug.trace_context(conn) == nil
+      assert :otel_tracer.current_span_ctx() == :undefined
+    end
+
     test "tracestate without traceparent is ignored" do
       conn = call([{"tracestate", "electric=rate:20"}])
       assert TraceContextPlug.trace_context(conn) == nil
@@ -103,11 +112,18 @@ if Electric.telemetry_enabled?() do
       assert TraceContextPlug.sample_rate_attrs(listed, 200) == %{"SampleRate" => 100}
       assert TraceContextPlug.sample_rate_attrs(listed, 503) == %{"SampleRate" => 1}
 
-      unlisted = call([{"traceparent", traceparent("01")}, {"tracestate", "electric=rate:20"}])
+      second_trace_id_hex = "1bf8762a27de54ee9559fc322d9142ad"
+      second_span_id_hex = "c8be7c827a314442"
+      second_traceparent = "00-#{second_trace_id_hex}-#{second_span_id_hex}-01"
+
+      unlisted = call([{"traceparent", second_traceparent}, {"tracestate", "electric=rate:20"}])
       assert %{sample_rate_hint: nil} = TraceContextPlug.trace_context(unlisted)
       assert TraceContextPlug.sample_rate_attrs(unlisted, 200) == %{}
       assert TraceContextPlug.sample_rate_attrs(unlisted, 503) == %{}
-      assert :otel_tracer.current_span_ctx() != :undefined
+
+      span_ctx = :otel_tracer.current_span_ctx()
+      assert :otel_span.trace_id(span_ctx) == String.to_integer(second_trace_id_hex, 16)
+      assert :otel_span.span_id(span_ctx) == String.to_integer(second_span_id_hex, 16)
     end
 
     for tracestate <- [

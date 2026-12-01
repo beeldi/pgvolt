@@ -564,13 +564,16 @@ defmodule Electric.Postgres.Inspector.EtsInspectorTest do
                EtsInspector.list_relations_with_stale_cache(opts)
     end
 
-    test "doesn't return a relation cached before the column info carried the collation",
+    test "refreshes entries that predate all collation fields without reporting a schema change",
          %{opts: opts} = ctx do
       assert {:ok, {oid, _}} = EtsInspector.load_relation_oid({"public", "items"}, opts)
       assert {:ok, columns} = EtsInspector.load_column_info(oid, opts)
-      assert Enum.all?(columns, &Map.has_key?(&1, :deterministic_collation))
 
-      opts = restart_with_cache_without_collation(ctx)
+      opts =
+        restart_with_cached_columns(
+          ctx,
+          [:deterministic_collation, :collation_byte_order, :default_collation_byte_order]
+        )
 
       assert {:ok, []} = EtsInspector.list_relations_with_stale_cache(opts)
       assert {:ok, ^columns} = EtsInspector.load_column_info(oid, opts)
@@ -585,10 +588,51 @@ defmodule Electric.Postgres.Inspector.EtsInspectorTest do
          %{opts: opts, db_conn: conn} = ctx do
       assert {:ok, oid_relation} = EtsInspector.load_relation_oid({"public", "items"}, opts)
 
-      opts = restart_with_cache_without_collation(ctx)
+      opts =
+        restart_with_cached_columns(
+          ctx,
+          [:deterministic_collation, :collation_byte_order, :default_collation_byte_order]
+        )
+
       Postgrex.query!(conn, "ALTER TABLE items ADD COLUMN new_column TEXT", [])
 
       assert {:ok, [^oid_relation]} = EtsInspector.list_relations_with_stale_cache(opts)
+    end
+
+    test "persisted column_info keys match the upgrade-compatible contract", %{opts: opts} do
+      expected_keys =
+        MapSet.new([
+          :array_dimensions,
+          :array_element_kind,
+          :array_type,
+          :collation_byte_order,
+          :default_collation_byte_order,
+          :deterministic_collation,
+          :formatted_type,
+          :is_generated,
+          :name,
+          :not_null,
+          :pk_position,
+          :relation_id,
+          :type,
+          :type_id,
+          :type_kind,
+          :type_mod
+        ])
+
+      assert {:ok, {oid, _}} = EtsInspector.load_relation_oid({"public", "items"}, opts)
+      assert {:ok, columns} = EtsInspector.load_column_info(oid, opts)
+      assert columns != []
+
+      for column <- columns do
+        actual_keys = column |> Map.keys() |> MapSet.new()
+
+        assert actual_keys == expected_keys,
+               "column_info keys changed (added=#{inspect(MapSet.difference(actual_keys, expected_keys))}, " <>
+                 "removed=#{inspect(MapSet.difference(expected_keys, actual_keys))}). " <>
+                 "New column_info keys break EtsInspector.list_relations_with_stale_cache/1 on persisted pre-upgrade caches " <>
+                 "unless older entries without the key are normalized without wiping shapes (see #131)."
+      end
     end
   end
 
@@ -598,6 +642,26 @@ defmodule Electric.Postgres.Inspector.EtsInspectorTest do
     setup :with_stack_id_from_test
     setup [:with_persistent_kv, :with_inspector, :with_basic_tables, :with_sql_execute]
     setup %{inspector: {EtsInspector, opts}}, do: %{opts: opts}
+
+    @tag with_sql: [~s|ALTER TABLE items ALTER COLUMN value TYPE text COLLATE "C"|]
+    test "refreshes entries with determinism but no byte order without reporting a schema change",
+         %{opts: opts, persistent_kv: kv, stack_id: stack_id} = ctx do
+      assert {:ok, {oid, _}} = EtsInspector.load_relation_oid({"public", "items"}, opts)
+      assert {:ok, [_, %{collation_byte_order: true}]} = EtsInspector.load_column_info(oid, opts)
+
+      opts =
+        restart_with_cached_columns(ctx, [:collation_byte_order, :default_collation_byte_order])
+
+      assert {:ok, []} = EtsInspector.list_relations_with_stale_cache(opts)
+
+      # The schema check itself refreshes the persisted entry before any lookup can repopulate it.
+      assert {:ok, [version: 1, data: data]} =
+               PersistentKV.get(kv, "#{stack_id}:ets_inspector_state")
+
+      assert {{:oid_info, ^oid}, _,
+              [_, %{deterministic_collation: true, collation_byte_order: true}]} =
+               List.keyfind(data, {:oid_info, oid}, 0)
+    end
 
     test "loads back last seen state on a restart", %{opts: opts, db_conn: conn} = ctx do
       assert {:ok, {oid, _} = oid_relation} =
@@ -873,7 +937,7 @@ defmodule Electric.Postgres.Inspector.EtsInspectorTest do
     end
   end
 
-  defp restart_with_cache_without_collation(%{persistent_kv: kv, stack_id: stack_id} = ctx) do
+  defp restart_with_cached_columns(%{persistent_kv: kv, stack_id: stack_id} = ctx, fields) do
     stop_supervised!(EtsInspector)
     key = "#{stack_id}:ets_inspector_state"
     {:ok, [version: 1, data: data]} = PersistentKV.get(kv, key)
@@ -881,7 +945,7 @@ defmodule Electric.Postgres.Inspector.EtsInspectorTest do
     data =
       Enum.map(data, fn
         {{:oid_info, _} = info_key, info, columns} ->
-          {info_key, info, Enum.map(columns, &Map.delete(&1, :deterministic_collation))}
+          {info_key, info, Enum.map(columns, &Map.drop(&1, fields))}
 
         entry ->
           entry

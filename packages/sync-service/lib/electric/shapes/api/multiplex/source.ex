@@ -1,18 +1,23 @@
 defmodule Electric.Shapes.Api.Multiplex.Source do
   @moduledoc false
 
+  alias Electric.ShapeCache.ShapeStatus
   alias Electric.Shapes
   alias Electric.Shapes.Api
 
   @callback active?(Api.t(), term()) :: boolean()
   @callback validate_shape(Api.t(), Electric.shape_handle(), binary(), map(), term()) ::
               :ok | :mismatch | :invalid | :unavailable
+  @callback resolve_shape(Api.t(), Electric.shape_handle(), binary(), map(), term()) ::
+              {:ok, Electric.Shapes.Shape.t()} | :mismatch | :invalid | :unavailable
   @callback lookup(Api.t(), Electric.shape_handle(), term()) ::
               {:ok, Electric.Replication.LogOffset.t()} | :not_found
   @callback fetch_shape(Api.t(), Electric.shape_handle(), term()) ::
               {:ok, Electric.Shapes.Shape.t()} | :not_found
   @callback subscribe(Api.t(), Electric.shape_handle(), reference(), term()) :: :ok
   @callback unsubscribe(Api.t(), Electric.shape_handle(), term()) :: :ok
+
+  @optional_callbacks [resolve_shape: 5]
 
   def active?(%Api{stack_id: stack_id}, _opts) do
     Electric.StatusMonitor.service_status(stack_id) == :active
@@ -23,7 +28,14 @@ defmodule Electric.Shapes.Api.Multiplex.Source do
   # definition carrying a subset, in any of the query's spellings, is refused: the
   # shape endpoint answers a subset request at once with its rows, so a watch for
   # it has nothing to wait for, and its no-change answer is not that response.
-  def validate_shape(%Api{stack_id: stack_id} = api, handle, offset, definition, _opts) do
+  def validate_shape(api, handle, offset, definition, opts) do
+    case resolve_shape(api, handle, offset, definition, opts) do
+      {:ok, _shape} -> :ok
+      other -> other
+    end
+  end
+
+  def resolve_shape(%Api{stack_id: stack_id} = api, handle, offset, definition, _opts) do
     if Enum.any?(Map.keys(definition), &subset_key?/1) do
       :invalid
     else
@@ -33,10 +45,13 @@ defmodule Electric.Shapes.Api.Multiplex.Source do
         {:ok, %Api.Params{wait_for_lsn: lsn}} when lsn != nil ->
           :invalid
 
-        {:ok, %Api.Params{shape_definition: shape}} ->
-          if Shapes.validate_shape_handle(stack_id, handle, shape) == :ok,
-            do: :ok,
-            else: :mismatch
+        {:ok, %Api.Params{shape_definition: shape, validated_shape_digest: digest}} ->
+          valid? =
+            if is_binary(digest),
+              do: ShapeStatus.validate_shape_handle_digest(stack_id, handle, digest) == :ok,
+              else: Shapes.validate_shape_handle(stack_id, handle, shape) == :ok
+
+          if valid?, do: {:ok, shape}, else: :mismatch
 
         {:error, %Api.Response{status: 503}} ->
           :unavailable

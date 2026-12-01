@@ -64,7 +64,7 @@ defmodule Electric.Shapes.DnfPlan do
   end
 
   defp do_compile(shape) do
-    with :ok <- SqlGenerator.validate_collation(shape.where.eval),
+    with :ok <- SqlGenerator.validate_array_extrema(shape.where.eval),
          {:ok, decomposition} <- Decomposer.decompose(shape.where.eval) do
       positions = enrich_positions(decomposition.subexpressions, shape)
 

@@ -206,5 +206,66 @@ defmodule Electric.ShapeCache.PureFileStorage.LogFileTest do
 
       assert result == []
     end
+
+    test "raises Storage.Error when the log ends mid-entry at or before inclusive_max_offset", %{
+      tmp_dir: tmp_dir
+    } do
+      path =
+        write_log!(tmp_dir, [
+          {off(1, 1), "k1", :insert, "j1"},
+          {off(1, 2), "k2", :insert, "long-payload-truncated"}
+        ])
+
+      size = File.stat!(path).size
+      {:ok, file} = :file.open(path, [:read, :write, :raw])
+      {:ok, _} = :file.position(file, size - 5)
+      :ok = :file.truncate(file)
+      :ok = :file.close(file)
+
+      error =
+        assert_raise Electric.ShapeCache.Storage.Error, fn ->
+          %PureFileStorage{read_only?: true}
+          |> LogFile.stream_jsons_until_offset(path, 0, off(1, 0), off(1, 2))
+          |> Enum.to_list()
+        end
+
+      assert error.kind == :data_loss
+    end
+
+    test "raises File.Error on read error instead of CaseClauseError", %{tmp_dir: tmp_dir} do
+      key = "k1"
+
+      path =
+        write_log!(tmp_dir, [
+          {off(1, 1), key, :insert, "j1"},
+          {off(1, 2), "k2", :insert, "j2"}
+        ])
+
+      file = File.open!(path, [:read, :write, :raw])
+      :file.pwrite(file, json_size_field_position(key), <<Bitwise.bsl(1, 60)::64>>)
+      File.close(file)
+
+      assert_raise File.Error, fn ->
+        until_offset(path, off(1, 0), off(1, 2))
+      end
+    end
+
+    test "halts cleanly when a torn tail starts strictly past inclusive_max_offset", %{
+      tmp_dir: tmp_dir
+    } do
+      path =
+        write_log!(tmp_dir, [
+          {off(1, 1), "k1", :insert, "j1"},
+          {off(1, 5), "k5", :insert, "torn-entry-past-max"}
+        ])
+
+      size = File.stat!(path).size
+      {:ok, file} = :file.open(path, [:read, :write, :raw])
+      {:ok, _} = :file.position(file, size - 5)
+      :ok = :file.truncate(file)
+      :ok = :file.close(file)
+
+      assert until_offset(path, off(1, 0), off(1, 3)) == ["j1"]
+    end
   end
 end

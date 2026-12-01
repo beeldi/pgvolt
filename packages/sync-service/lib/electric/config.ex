@@ -184,7 +184,7 @@ defmodule Electric.Config do
     snapshot_timeout_to_first_data: :timer.seconds(30),
     shape_db_exclusive_mode: false,
     shape_db_storage_dir: @default_storage_dir,
-    # TODO: fix defaults to synchronous=NORMAL and shape_db_cache_size=2048
+    # TODO: fix default shape_db_cache_size=2048
     shape_db_synchronous:
       Electric.ShapeCache.ShapeStatus.ShapeDb.Connection.default!(:synchronous),
     shape_db_cache_size: Electric.ShapeCache.ShapeStatus.ShapeDb.Connection.default!(:cache_size),
@@ -579,6 +579,31 @@ defmodule Electric.Config do
 
   def parse_log_level!(_str) do
     raise Dotenvy.Error, message: "Must be one of #{inspect(@public_log_levels)}"
+  end
+
+  @log_formats ~w[text json]
+
+  @spec parse_log_format(binary) :: {:ok, :text | :json} | {:error, binary}
+  def parse_log_format(str) when is_binary(str) do
+    normalized = str |> String.trim() |> String.downcase()
+
+    if normalized in @log_formats do
+      {:ok, String.to_existing_atom(normalized)}
+    else
+      {:error, "invalid log format: #{inspect(str)}. Must be one of #{inspect(@log_formats)}"}
+    end
+  end
+
+  def parse_log_format(other) do
+    {:error, "invalid log format: #{inspect(other)}. Must be one of #{inspect(@log_formats)}"}
+  end
+
+  @spec parse_log_format!(binary) :: :text | :json
+  def parse_log_format!(str) do
+    case parse_log_format(str) do
+      {:ok, format} -> format
+      {:error, message} -> raise Dotenvy.Error, message: message
+    end
   end
 
   @doc """

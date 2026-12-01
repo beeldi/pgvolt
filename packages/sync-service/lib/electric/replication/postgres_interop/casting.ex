@@ -38,6 +38,15 @@ defmodule Electric.Replication.PostgresInterop.Casting do
     end
   end
 
+  def numeric_precision_exceeded?(input) do
+    [mantissa | _] = :binary.split(input, ["e", "E"])
+
+    digits = :binary.replace(mantissa, ["+", "-", "."], "", [:global])
+
+    byte_size(String.trim(digits, "0")) > 15 and
+      Regex.match?(~r/\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/, input)
+  end
+
   # Postgres has no negative numeric zero: `-0.00` reads as `0.00`. A float zero with its sign set
   # is then left only for a negative value too small for a float, which Postgres does not call zero.
   # Postgres never prints a numeric with a negative zero, so a row's value never takes the scan.
@@ -154,40 +163,389 @@ defmodule Electric.Replication.PostgresInterop.Casting do
       iex> like?("HELLO", "hello", true)
       true
   """
-  def like?(text, pattern, ignore_case? \\ false) do
-    case like_source(pattern, "") do
+  def like?(text, pattern, ignore_case? \\ false)
+      when is_binary(text) and is_binary(pattern) and is_boolean(ignore_case?) do
+    case compile_like_pattern(pattern, ignore_case?) do
       # A pattern ending mid-escape has nothing to make literal; answer false rather than raise so
       # neither side of the shape reads it as a match.
       :no_match ->
         false
 
-      source ->
-        ("\\A" <> source <> "\\z")
-        |> Regex.compile!(like_regex_options(ignore_case?))
-        |> Regex.match?(text)
+      {:exact, segment} ->
+        match_segment_exact?(text, segment, ignore_case?)
+
+      {:wildcard, prefix, middles, suffix} ->
+        with {:ok, rest} <- match_segment_prefix(text, prefix, ignore_case?),
+             {:ok, rest} <- match_middle_segments(rest, middles, ignore_case?) do
+          match_segment_suffix?(rest, suffix, ignore_case?)
+        else
+          :nomatch -> false
+        end
     end
   end
 
-  # `%` and `_` stand for any run and any single character, the escape makes the next character
-  # literal, everything else is literal. Walking the pattern once is what strips the escape:
-  # splitting on the wildcards left the backslash in the segment, so `a\%b` demanded a literal one.
-  defp like_source(<<>>, acc), do: acc
-  defp like_source(<<?\\>>, _acc), do: :no_match
+  # Parse a SQL LIKE/ILIKE pattern in one pass into `%`-delimited segments.
+  # Adjacent `%` wildcards collapse; `\` escapes the next codepoint; a trailing lone `\` yields
+  # `:no_match`. Each segment is `{tokens, codepoint_len}` where tokens are coalesced literals
+  # and `{:skip, n}` runs of `_`. Because `%` matches any run of codepoints, greedy left-to-right
+  # matching of middle segments followed by a suffix check is equivalent to full backtracking
+  # without exponential blowup on patterns like `%a%a%...%c`.
+  defp compile_like_pattern(pattern, ignore_case?) do
+    case parse_like_segments(pattern, ignore_case?, [], 0, [], false) do
+      :no_match ->
+        :no_match
 
-  defp like_source(<<?\\, char::utf8, rest::binary>>, acc),
-    do: like_source(rest, acc <> Regex.escape(<<char::utf8>>))
+      {:exact, segment} ->
+        {:exact, segment}
 
-  defp like_source(<<?%, rest::binary>>, acc), do: like_source(rest, acc <> ".*")
-  defp like_source(<<?_, rest::binary>>, acc), do: like_source(rest, acc <> ".")
+      {:wildcard, [prefix | rest]} ->
+        {middles, suffix} = split_last(rest)
+        middles = Enum.reject(middles, fn {tokens, _len} -> tokens == [] end)
+        {:wildcard, prefix, middles, suffix}
+    end
+  end
 
-  defp like_source(<<char::utf8, rest::binary>>, acc),
-    do: like_source(rest, acc <> Regex.escape(<<char::utf8>>))
+  defp parse_like_segments(<<>>, ignore_case?, cur, len, segments, seen_pct?) do
+    segment = finalize_like_segment(cur, len, ignore_case?)
 
-  # `dotall` because `%`/`_` span newlines in Postgres; `\A`/`\z` above rather than `^`/`$` because
-  # `$` also matches before a trailing newline; `unicode` (which implies PCRE's ucp) because `_`
-  # counts characters and `ILIKE` folds case beyond ASCII.
-  defp like_regex_options(false), do: [:dotall, :unicode]
-  defp like_regex_options(true), do: [:dotall, :unicode, :caseless]
+    if seen_pct? do
+      {:wildcard, Enum.reverse([segment | segments])}
+    else
+      {:exact, segment}
+    end
+  end
+
+  defp parse_like_segments(<<?\\>>, _ignore_case?, _cur, _len, _segments, _seen_pct?),
+    do: :no_match
+
+  defp parse_like_segments(
+         <<?\\, char::utf8, rest::binary>>,
+         ignore_case?,
+         cur,
+         len,
+         segments,
+         seen_pct?
+       ) do
+    parse_like_segments(
+      rest,
+      ignore_case?,
+      push_literal(cur, char, ignore_case?),
+      len + 1,
+      segments,
+      seen_pct?
+    )
+  end
+
+  defp parse_like_segments(<<?%, rest::binary>>, ignore_case?, cur, len, segments, _seen_pct?) do
+    rest = skip_percents(rest)
+    segment = finalize_like_segment(cur, len, ignore_case?)
+    parse_like_segments(rest, ignore_case?, [], 0, [segment | segments], true)
+  end
+
+  defp parse_like_segments(<<?_, rest::binary>>, ignore_case?, cur, len, segments, seen_pct?) do
+    parse_like_segments(rest, ignore_case?, push_skip(cur), len + 1, segments, seen_pct?)
+  end
+
+  defp parse_like_segments(
+         <<char::utf8, rest::binary>>,
+         ignore_case?,
+         cur,
+         len,
+         segments,
+         seen_pct?
+       ) do
+    parse_like_segments(
+      rest,
+      ignore_case?,
+      push_literal(cur, char, ignore_case?),
+      len + 1,
+      segments,
+      seen_pct?
+    )
+  end
+
+  defp skip_percents(<<?%, rest::binary>>), do: skip_percents(rest)
+  defp skip_percents(rest), do: rest
+
+  defp push_skip([{:skip, n} | rest]), do: [{:skip, n + 1} | rest]
+  defp push_skip(cur), do: [{:skip, 1} | cur]
+
+  defp push_literal([{:lit, chars} | rest], char, false), do: [{:lit, [char | chars]} | rest]
+  defp push_literal(cur, char, false), do: [{:lit, [char]} | cur]
+
+  defp push_literal([{:ascii, bytes} | rest], char, true) when char < 128,
+    do: [{:ascii, [ascii_downcase_byte(char) | bytes]} | rest]
+
+  defp push_literal(cur, char, true) when char < 128,
+    do: [{:ascii, [ascii_downcase_byte(char)]} | cur]
+
+  defp push_literal(cur, char, true),
+    do: [{:ci_cp, String.downcase(<<char::utf8>>)} | cur]
+
+  defp finalize_like_segment(cur, len, _ignore_case?) do
+    tokens =
+      cur
+      |> Enum.reverse()
+      |> Enum.map(fn
+        {:lit, chars} -> {:bin, chars |> Enum.reverse() |> List.to_string()}
+        {:ascii, bytes} -> {:ci_bin, bytes |> Enum.reverse() |> :erlang.list_to_binary()}
+        other -> other
+      end)
+
+    {tokens, len}
+  end
+
+  defp split_last([last]), do: {[], last}
+
+  defp split_last([head | tail]) do
+    {init, last} = split_last(tail)
+    {[head | init], last}
+  end
+
+  defp match_segment_exact?(text, {tokens, _len}, ignore_case?) do
+    case match_tokens_prefix(text, tokens, ignore_case?) do
+      {:ok, <<>>} -> true
+      _ -> false
+    end
+  end
+
+  defp match_segment_prefix(text, {[], 0}, _ignore_case?), do: {:ok, text}
+
+  defp match_segment_prefix(text, {tokens, _len}, ignore_case?),
+    do: match_tokens_prefix(text, tokens, ignore_case?)
+
+  defp match_tokens_prefix(rest, [], _ignore_case?), do: {:ok, rest}
+
+  defp match_tokens_prefix(text, [{:bin, bin} | tokens], false) do
+    case text do
+      <<^bin::binary, rest::binary>> -> match_tokens_prefix(rest, tokens, false)
+      _ -> :nomatch
+    end
+  end
+
+  defp match_tokens_prefix(text, [{:ci_bin, lower_bin} | tokens], true) do
+    size = byte_size(lower_bin)
+
+    if byte_size(text) >= size and
+         ascii_ci_prefix_equal?(text, lower_bin, 0, size) do
+      match_tokens_prefix(binary_part(text, size, byte_size(text) - size), tokens, true)
+    else
+      :nomatch
+    end
+  end
+
+  defp match_tokens_prefix(<<cp::utf8, rest::binary>>, [{:ci_cp, lower_str} | tokens], true) do
+    if cp >= 128 and String.downcase(<<cp::utf8>>) == lower_str do
+      match_tokens_prefix(rest, tokens, true)
+    else
+      :nomatch
+    end
+  end
+
+  defp match_tokens_prefix(<<>>, [{:ci_cp, _} | _], true), do: :nomatch
+
+  defp match_tokens_prefix(text, [{:skip, n} | tokens], ignore_case?) do
+    case drop_codepoints(text, n) do
+      {:ok, rest} -> match_tokens_prefix(rest, tokens, ignore_case?)
+      :nomatch -> :nomatch
+    end
+  end
+
+  defp match_middle_segments(rest, [], _ignore_case?), do: {:ok, rest}
+
+  defp match_middle_segments(rest, [segment | tail], ignore_case?) do
+    case find_segment_earliest(rest, segment, ignore_case?) do
+      {:ok, next_rest} -> match_middle_segments(next_rest, tail, ignore_case?)
+      :nomatch -> :nomatch
+    end
+  end
+
+  defp find_segment_earliest(text, {[{:skip, n}], _len}, _ignore_case?) do
+    drop_codepoints(text, n)
+  end
+
+  defp find_segment_earliest(text, {[{:bin, bin}], _len}, false) do
+    case :binary.match(text, bin) do
+      {pos, len} ->
+        after_pos = pos + len
+        {:ok, binary_part(text, after_pos, byte_size(text) - after_pos)}
+
+      :nomatch ->
+        :nomatch
+    end
+  end
+
+  defp find_segment_earliest(text, {[{:bin, bin} | rest_tokens], _len}, false) do
+    find_anchored_binary(text, bin, rest_tokens, 0)
+  end
+
+  defp find_segment_earliest(text, {[{:skip, n}, {:bin, bin} | rest_tokens], _len}, false) do
+    case drop_codepoints(text, n) do
+      {:ok, after_skip} -> find_anchored_binary(after_skip, bin, rest_tokens, 0)
+      :nomatch -> :nomatch
+    end
+  end
+
+  defp find_segment_earliest(text, {[{:ci_bin, lower_bin}], _len}, true) do
+    case :binary.match(ascii_downcase_bytes(text), lower_bin) do
+      {pos, len} ->
+        after_pos = pos + len
+        {:ok, binary_part(text, after_pos, byte_size(text) - after_pos)}
+
+      :nomatch ->
+        :nomatch
+    end
+  end
+
+  defp find_segment_earliest(text, {[{:ci_bin, lower_bin} | rest_tokens], _len}, true) do
+    find_anchored_ci_binary(text, ascii_downcase_bytes(text), lower_bin, rest_tokens, 0)
+  end
+
+  defp find_segment_earliest(text, {[{:skip, n}, {:ci_bin, lower_bin} | rest_tokens], _len}, true) do
+    case drop_codepoints(text, n) do
+      {:ok, after_skip} ->
+        find_anchored_ci_binary(
+          after_skip,
+          ascii_downcase_bytes(after_skip),
+          lower_bin,
+          rest_tokens,
+          0
+        )
+
+      :nomatch ->
+        :nomatch
+    end
+  end
+
+  defp find_segment_earliest(text, {tokens, _len}, ignore_case?) do
+    scan_codepoints_for_tokens(text, tokens, ignore_case?)
+  end
+
+  defp find_anchored_binary(text, bin, rest_tokens, start) do
+    text_size = byte_size(text)
+
+    if start + byte_size(bin) > text_size do
+      :nomatch
+    else
+      case :binary.match(text, bin, scope: {start, text_size - start}) do
+        {pos, len} ->
+          after_pos = pos + len
+          tail = binary_part(text, after_pos, text_size - after_pos)
+
+          case match_tokens_prefix(tail, rest_tokens, false) do
+            {:ok, remaining} -> {:ok, remaining}
+            :nomatch -> find_anchored_binary(text, bin, rest_tokens, pos + 1)
+          end
+
+        :nomatch ->
+          :nomatch
+      end
+    end
+  end
+
+  defp find_anchored_ci_binary(text, lowered_text, lower_bin, rest_tokens, start) do
+    text_size = byte_size(text)
+
+    if start + byte_size(lower_bin) > text_size do
+      :nomatch
+    else
+      case :binary.match(lowered_text, lower_bin, scope: {start, text_size - start}) do
+        {pos, len} ->
+          after_pos = pos + len
+          tail = binary_part(text, after_pos, text_size - after_pos)
+
+          case match_tokens_prefix(tail, rest_tokens, true) do
+            {:ok, remaining} ->
+              {:ok, remaining}
+
+            :nomatch ->
+              find_anchored_ci_binary(text, lowered_text, lower_bin, rest_tokens, pos + 1)
+          end
+
+        :nomatch ->
+          :nomatch
+      end
+    end
+  end
+
+  defp scan_codepoints_for_tokens(text, tokens, ignore_case?) do
+    case match_tokens_prefix(text, tokens, ignore_case?) do
+      {:ok, remaining} ->
+        {:ok, remaining}
+
+      :nomatch ->
+        case text do
+          <<_cp::utf8, next::binary>> -> scan_codepoints_for_tokens(next, tokens, ignore_case?)
+          <<>> -> :nomatch
+        end
+    end
+  end
+
+  defp match_segment_suffix?(_text, {[], 0}, _ignore_case?), do: true
+
+  defp match_segment_suffix?(text, {[{:bin, bin}], _len}, false) do
+    bin_size = byte_size(bin)
+    text_size = byte_size(text)
+    text_size >= bin_size and binary_part(text, text_size - bin_size, bin_size) == bin
+  end
+
+  defp match_segment_suffix?(text, {[{:ci_bin, lower_bin}], _len}, true) do
+    bin_size = byte_size(lower_bin)
+    text_size = byte_size(text)
+
+    text_size >= bin_size and
+      ascii_ci_prefix_equal?(
+        binary_part(text, text_size - bin_size, bin_size),
+        lower_bin,
+        0,
+        bin_size
+      )
+  end
+
+  defp match_segment_suffix?(text, {tokens, len}, ignore_case?) do
+    case trailing_codepoints_slice(text, len) do
+      {:ok, tail} -> match_segment_exact?(tail, {tokens, len}, ignore_case?)
+      :nomatch -> false
+    end
+  end
+
+  # Two-cursor UTF-8 window: advances `lead` by `n` codepoints, then steps `lead` and `lag`
+  # together until `lead` reaches the end of the binary, yielding the exact last `n` codepoints
+  # in O(byte_size(text)) time and O(1) memory.
+  defp trailing_codepoints_slice(text, n) do
+    case drop_codepoints(text, n) do
+      {:ok, lead} -> {:ok, advance_window(lead, text)}
+      :nomatch -> :nomatch
+    end
+  end
+
+  defp advance_window(<<>>, lag), do: lag
+
+  defp advance_window(<<_::utf8, lead::binary>>, <<_::utf8, lag::binary>>),
+    do: advance_window(lead, lag)
+
+  defp drop_codepoints(text, 0), do: {:ok, text}
+  defp drop_codepoints(<<_::utf8, rest::binary>>, n), do: drop_codepoints(rest, n - 1)
+  defp drop_codepoints(<<>>, _n), do: :nomatch
+
+  defp ascii_ci_prefix_equal?(_text, _lower_bin, size, size), do: true
+
+  defp ascii_ci_prefix_equal?(text, lower_bin, idx, size) do
+    if ascii_downcase_byte(:binary.at(text, idx)) == :binary.at(lower_bin, idx) do
+      ascii_ci_prefix_equal?(text, lower_bin, idx + 1, size)
+    else
+      false
+    end
+  end
+
+  defp ascii_downcase_byte(b) when b >= ?A and b <= ?Z, do: b + 32
+  defp ascii_downcase_byte(b), do: b
+
+  # Folding only ASCII A-Z preserves every byte offset and UTF-8 codepoint boundary
+  # (multibyte UTF-8 sequences use bytes >= 0x80 exclusively).
+  defp ascii_downcase_bytes(bin) do
+    for <<b <- bin>>, into: <<>>, do: <<ascii_downcase_byte(b)>>
+  end
 
   def ilike?(text, pattern), do: like?(text, pattern, true)
 
@@ -251,6 +609,48 @@ defmodule Electric.Replication.PostgresInterop.Casting do
   def pg_and(false, nil), do: false
   def pg_and(_, nil), do: nil
   def pg_and(a, b), do: Kernel.and(a, b)
+
+  @doc """
+  The Postgres `IS NULL` and `IS UNKNOWN` tests, and their negations: never unknown themselves.
+  The parser stores them by name, so a shape the catalog keeps still runs them on a later release.
+
+  ## Examples
+
+      iex> pg_is_null(nil)
+      true
+
+      iex> pg_is_not_null(false)
+      true
+  """
+  @spec pg_is_null(term()) :: boolean()
+  def pg_is_null(value), do: is_nil(value)
+
+  @spec pg_is_not_null(term()) :: boolean()
+  def pg_is_not_null(value), do: not is_nil(value)
+
+  @doc """
+  The Postgres `IS TRUE` and `IS FALSE` tests, and their negations, which read an unknown as
+  neither true nor false.
+
+  ## Examples
+
+      iex> pg_is_not_true(nil)
+      true
+
+      iex> pg_is_false(nil)
+      false
+  """
+  @spec pg_is_true(boolean() | nil) :: boolean()
+  def pg_is_true(value), do: value == true
+
+  @spec pg_is_not_true(boolean() | nil) :: boolean()
+  def pg_is_not_true(value), do: value != true
+
+  @spec pg_is_false(boolean() | nil) :: boolean()
+  def pg_is_false(value), do: value == false
+
+  @spec pg_is_not_false(boolean() | nil) :: boolean()
+  def pg_is_not_false(value), do: value != false
 
   @doc """
   Fold the results of `x <op> ANY (array)` the way Postgres does: it is the n-ary `OR`,

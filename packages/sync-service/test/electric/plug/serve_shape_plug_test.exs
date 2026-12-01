@@ -2461,6 +2461,60 @@ defmodule Electric.Plug.ServeShapePlugTest do
         :telemetry.detach(handler_id)
       end
     end
+
+    test "skips building and attaching span attributes when the current span is not recording",
+         ctx do
+      patch_storage(
+        for_shape: fn @test_shape_handle, _opts -> @test_opts end,
+        get_chunk_end_log_offset: fn @before_all_offset, _ -> @first_offset end,
+        get_log_stream: fn @before_all_offset, @first_offset, @test_opts ->
+          [Jason.encode!(%{key: "log", value: "foo", headers: %{}, offset: @first_offset})]
+        end
+      )
+
+      patch_shape_cache(
+        get_or_create_shape_handle: fn @test_shape, _stack_id, _opts ->
+          {@test_shape_handle, @test_offset}
+        end,
+        await_snapshot_start: fn @test_shape_handle, _ -> :started end,
+        has_shape?: fn @test_shape_handle, _opts -> true end
+      )
+
+      test_pid = self()
+
+      Repatch.patch(Electric.Telemetry.OpenTelemetry, :add_span_attributes, fn attrs ->
+        send(test_pid, {:span_attrs_added, attrs})
+        :ok
+      end)
+
+      # With a non-sampled remote parent, the request span is non-recording, so ServeShapePlug
+      # must skip constructing and applying per-request span attributes.
+      :otel_tracer.set_current_span(:otel_tracer.from_remote_span(1, 1, 0))
+
+      conn =
+        ctx
+        |> conn(:get, %{"table" => "public.users"}, "?offset=-1")
+        |> ServeShapePlug.call(ctx.plug_opts)
+
+      assert conn.status == 200
+      refute_received {:span_attrs_added, _}
+
+      # Clearing the non-sampled parent lets the request start a recording span,
+      # so attributes are attached as before.
+      :otel_ctx.clear()
+
+      conn =
+        ctx
+        |> conn(:get, %{"table" => "public.users"}, "?offset=-1")
+        |> ServeShapePlug.call(ctx.plug_opts)
+
+      assert conn.status == 200
+      assert_received {:span_attrs_added, start_attrs}
+      assert is_map(start_attrs)
+      assert_received {:span_attrs_added, end_attrs}
+      assert end_attrs["shape_req.offset"] == "-1"
+      assert end_attrs["shape.root_table"] == "public.users"
+    end
   end
 
   describe "stack not ready" do

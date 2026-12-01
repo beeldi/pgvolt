@@ -168,6 +168,16 @@ defmodule Electric.Shapes.RouterWorker do
 
     {events_by_handle, state} =
       case payload do
+        {:presliced_fragment, fragment, decisions} ->
+          {prepared, state} = prepare_presliced_decisions(decisions, fragment, state)
+          state = maybe_sync_arena(state, fragment)
+
+          {fragments, assembler} = FragmentAssembler.assemble(state.assembler, fragment, prepared)
+          {fragments, %{state | assembler: assembler}}
+
+        {:presliced_relation, relation, shape_ids} ->
+          {Map.new(shape_ids, &{&1, relation}), state}
+
         {:fragment, fragment, decisions} ->
           {sliced, state} = slice_decisions(decisions, fragment, state)
           state = maybe_sync_arena(state, fragment)
@@ -202,6 +212,49 @@ defmodule Electric.Shapes.RouterWorker do
     {:noreply, state}
   end
 
+  # Pre-sliced decisions already belong exclusively to this shard, so skip phash2 filtering
+  # and only resolve any deferred `{:prepare, shape_ids}` or `{{:prepare, prep_change}, shape_ids}`
+  # groups.
+  defp prepare_presliced_decisions(decisions, transaction, state) do
+    Enum.map_reduce(decisions, state, fn {change, prepared_groups, unprepared_ids}, state ->
+      {groups, extra_unprepared, state} =
+        Enum.reduce(prepared_groups, {[], [], state}, fn
+          {{:prepare, prep_change}, [representative | _] = shape_ids}, acc ->
+            prepare_presliced_group(representative, shape_ids, prep_change, transaction, acc)
+
+          {:prepare, [representative | _] = shape_ids}, acc ->
+            prepare_presliced_group(representative, shape_ids, change, transaction, acc)
+
+          group, {groups, unprepared, state} ->
+            {[group | groups], unprepared, state}
+        end)
+
+      {{change, groups, unprepared_ids ++ extra_unprepared}, state}
+    end)
+  end
+
+  defp prepare_presliced_group(
+         representative,
+         shape_ids,
+         prep_change,
+         transaction,
+         {groups, unprepared, state}
+       ) do
+    with {:ok, shape} <- Map.fetch(state.shapes, representative),
+         {prepared_change, payload_arena} <-
+           EventRouter.prepare_change_for_shape(
+             shape,
+             prep_change,
+             transaction,
+             state.payload_arena
+           ) do
+      {[{prepared_change, shape_ids} | groups], unprepared,
+       %{state | payload_arena: payload_arena}}
+    else
+      _ -> {groups, shape_ids ++ unprepared, state}
+    end
+  end
+
   defp slice_decisions(decisions, transaction, state) do
     {sliced, state} =
       Enum.map_reduce(decisions, state, fn {change, prepared_groups, unprepared_ids}, state ->
@@ -224,7 +277,27 @@ defmodule Electric.Shapes.RouterWorker do
   # in a class produces the identical result, which is what makes the class a class. A
   # failed preparation falls back to per-shape conversion in the consumers, exactly like the
   # collector's inline fallback.
-  defp slice_group({:prepare, shape_ids}, change, transaction, {groups, unprepared, state}) do
+  defp slice_group({{:prepare, prep_change}, shape_ids}, _change, transaction, acc) do
+    slice_deferred_group(shape_ids, prep_change, transaction, acc)
+  end
+
+  defp slice_group({:prepare, shape_ids}, change, transaction, acc) do
+    slice_deferred_group(shape_ids, change, transaction, acc)
+  end
+
+  defp slice_group(
+         {prepared_change, shape_ids},
+         _change,
+         _transaction,
+         {groups, unprepared, state}
+       ) do
+    case Enum.filter(shape_ids, &mine?(&1, state)) do
+      [] -> {groups, unprepared, state}
+      mine -> {[{prepared_change, mine} | groups], unprepared, state}
+    end
+  end
+
+  defp slice_deferred_group(shape_ids, prep_change, transaction, {groups, unprepared, state}) do
     case Enum.filter(shape_ids, &mine?(&1, state)) do
       [] ->
         {groups, unprepared, state}
@@ -244,7 +317,7 @@ defmodule Electric.Shapes.RouterWorker do
              {prepared_change, payload_arena} <-
                EventRouter.prepare_change_for_shape(
                  shape,
-                 change,
+                 prep_change,
                  transaction,
                  state.payload_arena
                ) do
@@ -253,18 +326,6 @@ defmodule Electric.Shapes.RouterWorker do
         else
           _ -> {groups, mine ++ unprepared, state}
         end
-    end
-  end
-
-  defp slice_group(
-         {prepared_change, shape_ids},
-         _change,
-         _transaction,
-         {groups, unprepared, state}
-       ) do
-    case Enum.filter(shape_ids, &mine?(&1, state)) do
-      [] -> {groups, unprepared, state}
-      mine -> {[{prepared_change, mine} | groups], unprepared, state}
     end
   end
 

@@ -4,6 +4,7 @@ defmodule Electric.Shapes.Filter.Indexes.EqualityIndexNumericConstTest do
   alias Electric.Replication.Changes.NewRecord
   alias Electric.Shapes.Filter
   alias Electric.Shapes.Shape
+  alias Electric.Shapes.WhereClause
   alias Support.StubInspector
 
   @inspector StubInspector.new(
@@ -15,6 +16,17 @@ defmodule Electric.Shapes.Filter.Indexes.EqualityIndexNumericConstTest do
                  %{name: "score", type: "numeric"}
                ]
              )
+
+  test "indexes a long numeric row by its nearest double" do
+    shape = Shape.new!("products", where: "score = 0.1", inspector: @inspector)
+    filter = Filter.new() |> Filter.add_shape("s1", shape)
+    record = %{"id" => "1", "score" => "0.10000000000000001"}
+    change = %NewRecord{relation: {"public", "products"}, record: record}
+    candidates = MapSet.new(["s1"])
+
+    assert {^candidates, true} = Filter.affected_shapes_exact(filter, change)
+    assert WhereClause.includes_record?(shape.where, record)
+  end
 
   # `price = 100` keeps the literal as the Elixir integer Postgres left after the implicit
   # int->float cast, while the record side parses every value for the column to a float. Keying the

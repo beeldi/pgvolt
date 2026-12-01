@@ -384,7 +384,7 @@ defmodule Electric.ShapeCache.PureFileStorage.ChunkIndex do
           | {{LogOffset.t(), nil}, {non_neg_integer(), nil}, {non_neg_integer(), nil}}
         ]
   def read_chunk_file(path) do
-    open!(path, [:read, :raw], fn file ->
+    open!(path, [:read, :raw, :read_ahead], fn file ->
       Stream.unfold(file, fn file ->
         case :file.read(file, @full_record_width) do
           {:ok,
@@ -421,7 +421,7 @@ defmodule Electric.ShapeCache.PureFileStorage.ChunkIndex do
     Utils.stream_add_side_effect(
       stream,
       # agg is {file, write_position, key_file_write_pos, byte_count, last_seen_offset}
-      fn -> {open!(path, [:write, :raw]), 0, 0, 0, nil} end,
+      fn -> {open!(path, [:write, :raw, :delayed_write]), 0, 0, 0, nil} end,
       fn {offset, _, _, _, _, json_size, _} = line,
          {file, write_position, key_file_write_pos, byte_count, last_seen_offset} ->
         # Start the chunk if there's no last offset
@@ -459,7 +459,7 @@ defmodule Electric.ShapeCache.PureFileStorage.ChunkIndex do
 
         acc
       end,
-      &File.close(elem(&1, 0))
+      &(:ok = File.close(elem(&1, 0)))
     )
   end
 
@@ -476,32 +476,46 @@ defmodule Electric.ShapeCache.PureFileStorage.ChunkIndex do
       when log_adj <= 0 and key_adj <= 0 do
     # Chunk files are expected to be fairly small & sparse (10MiB chunk file would correspond to ~1.6TB of log data)
     # So we're going to read the whole file into memory and then write it back, because it'll be faster
-    source
-    |> read_chunk_file()
-    |> Stream.map(fn
-      {{_, max}, _, _} when is_log_offset_lte(max, offset) ->
-        []
+    file = open!(target, [:write, :raw, :delayed_write])
 
-      {{min, max} = offsets, {log_start, log_end}, {key_start, key_end}}
-      when is_log_offset_lte(offset, min) and max != nil ->
-        make_full_entry(
-          offsets,
-          {log_start + log_adj, log_end + log_adj},
-          {key_start + key_adj, key_end + key_adj}
-        )
+    try do
+      source
+      |> read_chunk_file()
+      |> Enum.each(fn
+        {{_, max}, _, _} when is_log_offset_lte(max, offset) ->
+          :ok
 
-      {{min, nil}, {log_start, nil}, {key_start, nil}} when is_log_offset_lte(offset, min) ->
-        make_half_entry(min, log_start + log_adj, key_start + key_adj)
+        {{min, max} = offsets, {log_start, log_end}, {key_start, key_end}}
+        when is_log_offset_lte(offset, min) and max != nil ->
+          IO.binwrite(
+            file,
+            make_full_entry(
+              offsets,
+              {log_start + log_adj, log_end + log_adj},
+              {key_start + key_adj, key_end + key_adj}
+            )
+          )
 
-      {{_, max}, {_, log_end}, {_, key_end}} when max != nil ->
-        # Adjustment to middle of chunk, can happen only on the first chunk
-        make_full_entry({offset, max}, {0, log_end + log_adj}, {0, key_end + key_adj})
+        {{min, nil}, {log_start, nil}, {key_start, nil}} when is_log_offset_lte(offset, min) ->
+          IO.binwrite(file, make_half_entry(min, log_start + log_adj, key_start + key_adj))
 
-      {{min, nil}, _, _} ->
-        # Adjustment to middle of last chunk
-        make_half_entry(min, 0, 0)
-    end)
-    |> Stream.into(File.stream!(target, [:delayed_write]))
-    |> Stream.run()
+        {{_, max}, {_, log_end}, {_, key_end}} when max != nil ->
+          # Adjustment to middle of chunk, can happen only on the first chunk
+          IO.binwrite(
+            file,
+            make_full_entry({offset, max}, {0, log_end + log_adj}, {0, key_end + key_adj})
+          )
+
+        {{min, nil}, _, _} ->
+          # Adjustment to middle of last chunk
+          IO.binwrite(file, make_half_entry(min, 0, 0))
+      end)
+    rescue
+      e ->
+        _ = File.close(file)
+        reraise e, __STACKTRACE__
+    end
+
+    :ok = File.close(file)
   end
 end

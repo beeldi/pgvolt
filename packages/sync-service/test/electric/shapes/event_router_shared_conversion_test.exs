@@ -94,7 +94,7 @@ defmodule Electric.Shapes.EventRouterSharedConversionTest do
     Enum.each(result, fn {shape_id, fragment} ->
       [%PreparedChange{log_items: log_items, total_size: total_size}] = prepared_changes(fragment)
 
-      expected = encode_independently(Map.fetch!(shapes, shape_id), change, 100)
+      expected = encode_independently(Map.fetch!(shapes, shape_id), %{change | last?: true}, 100)
 
       assert log_items == expected,
              "shared encoding differs from #{shape_id}'s own encoding"
@@ -460,7 +460,9 @@ defmodule Electric.Shapes.EventRouterSharedConversionTest do
 
       Enum.each(result, fn {shape_id, fragment} ->
         [%PreparedChange{log_items: log_items}] = prepared_changes(fragment)
-        expected = encode_independently(Map.fetch!(shapes, shape_id), change, 100)
+
+        expected =
+          encode_independently(Map.fetch!(shapes, shape_id), %{change | last?: true}, 100)
 
         without_refs =
           Enum.map(log_items, fn {offset, key, op, json, ref} when byte_size(ref) == 36 ->
@@ -541,6 +543,202 @@ defmodule Electric.Shapes.EventRouterSharedConversionTest do
       assert [fragment] = Map.values(result)
       assert prepared_changes(fragment) == []
       assert %PayloadArena.Writer{position: 0} = router.payload_arena
+    end
+  end
+
+  describe "commit-tail last?: true preservation" do
+    test "marks only the final change of a commit fragment last?: true before shared preparation" do
+      shapes = class_shapes(3)
+      c1 = insert(Map.put(record(), "id", "eq-1"), log_offset: LogOffset.new(1000, 0))
+      c2 = insert(Map.put(record(), "id", "eq-2"), log_offset: LogOffset.new(1000, 1))
+
+      # Commit fragment: c1 stays last?: false, c2 is prepared with last?: true.
+      result = route(shapes, [c1, c2])
+
+      Enum.each(result, fn {shape_id, frag} ->
+        assert [
+                 %PreparedChange{change: %{last?: false}, log_items: [{_, _, :insert, json1}]},
+                 %PreparedChange{change: %{last?: true}, log_items: [{_, _, :insert, json2}]}
+               ] = frag.changes
+
+        refute Map.has_key?(Jason.decode!(json1)["headers"], "last")
+        assert Jason.decode!(json2)["headers"]["last"] == true
+
+        shape = Map.fetch!(shapes, shape_id)
+        assert [{_, _, :insert, ^json1}] = encode_independently(shape, c1, 100)
+        assert [{_, _, :insert, ^json2}] = encode_independently(shape, %{c2 | last?: true}, 100)
+      end)
+
+      # Non-commit fragment: neither change is marked last?: true.
+      no_commit = %{fragment([c1, c2]) | commit: nil}
+
+      {non_commit_result, _router} =
+        EventRouter.event_by_shape_handle(router_with(shapes), no_commit)
+
+      Enum.each(non_commit_result, fn {_shape_id, frag} ->
+        assert [
+                 %PreparedChange{change: %{last?: false}, log_items: [{_, _, :insert, json1}]},
+                 %PreparedChange{change: %{last?: false}, log_items: [{_, _, :insert, json2}]}
+               ] = frag.changes
+
+        refute Map.has_key?(Jason.decode!(json1)["headers"], "last")
+        refute Map.has_key?(Jason.decode!(json2)["headers"], "last")
+      end)
+    end
+
+    test "deferred prepare_mode emits a custom prep_change with last?: true on commit tail" do
+      shapes = class_shapes(2)
+      c1 = insert(Map.put(record(), "id", "eq-1"), log_offset: LogOffset.new(1000, 0))
+      c2 = insert(Map.put(record(), "id", "eq-2"), log_offset: LogOffset.new(1000, 1))
+
+      router =
+        Enum.reduce(
+          shapes,
+          EventRouter.new(shared_conversion: true, prepare_mode: :deferred),
+          fn {id, shape}, router -> EventRouter.add_shape(router, id, shape) end
+        )
+
+      {decisions, _router} = EventRouter.route_transaction_fragment(router, fragment([c1, c2]))
+
+      assert [
+               {^c1, [{:prepare, ids1}], []},
+               {^c2, [{{:prepare, %Changes.NewRecord{last?: true}}, ids2}], []}
+             ] = decisions
+
+      assert Enum.sort(ids1) == ["shared-1", "shared-2"]
+      assert Enum.sort(ids2) == ["shared-1", "shared-2"]
+    end
+  end
+
+  describe "shared update conversion" do
+    test "shares updates for both, move_in, and move_out partitions with exact byte parity" do
+      shapes = %{
+        "stay-1" => shape!(where: ~s|"firmId" = 'F0'|),
+        "stay-2" => shape!(where: ~s|"firmId" = 'F0' AND "id" != 'other'|),
+        "leave-1" => shape!(where: ~s|"divisionId" = 'D0'|),
+        "leave-2" => shape!(where: ~s|"divisionId" IN ('D0', 'D1')|),
+        "arrive-1" => shape!(where: ~s|"divisionId" = 'D9'|),
+        "arrive-2" => shape!(where: ~s|"divisionId" IN ('D8', 'D9')|)
+      }
+
+      old_rec = record()
+      new_rec = Map.merge(old_rec, %{"divisionId" => "D9", "note" => "moved"})
+
+      update =
+        Changes.UpdatedRecord.new(
+          relation: relation(),
+          old_record: old_rec,
+          record: new_rec,
+          log_offset: LogOffset.new(Lsn.from_integer(1000), 1),
+          key: ~s|"public"."employees"/"eq-1"|
+        )
+
+      result = route(shapes, [update])
+      assert map_size(result) == 6
+
+      for id <- ~w[stay-1 stay-2 leave-1 leave-2 arrive-1 arrive-2] do
+        frag = Map.fetch!(result, id)
+        assert [%PreparedChange{log_items: log_items}] = frag.changes
+
+        expected =
+          encode_independently(Map.fetch!(shapes, id), %{update | last?: true}, 100)
+
+        assert log_items == expected, "shared update encoding differed for #{id}"
+      end
+
+      assert [%PreparedChange{change: %Changes.UpdatedRecord{last?: true}}] =
+               result["stay-1"].changes
+
+      assert [%PreparedChange{change: %Changes.DeletedRecord{last?: true}}] =
+               result["leave-1"].changes
+
+      assert [%PreparedChange{change: %Changes.NewRecord{last?: true}}] =
+               result["arrive-1"].changes
+    end
+
+    test "shares primary-key-changing updates and replica: :full updates byte-identically" do
+      shapes = %{
+        "default-1" => shape!(where: ~s|"firmId" = 'F0'|),
+        "default-2" => shape!(where: ~s|"firmId" = 'F0' AND "divisionId" = 'D0'|),
+        "full-1" => shape!(where: ~s|"firmId" = 'F0'|, replica: :full),
+        "full-2" => shape!(where: ~s|"firmId" = 'F0' AND "divisionId" = 'D0'|, replica: :full)
+      }
+
+      old_rec = record()
+      new_rec = Map.merge(old_rec, %{"id" => "eq-2", "note" => "renamed"})
+
+      pk_update =
+        Changes.UpdatedRecord.new(
+          relation: relation(),
+          old_record: old_rec,
+          record: new_rec,
+          log_offset: LogOffset.new(Lsn.from_integer(1000), 1),
+          old_key: ~s|"public"."employees"/"eq-1"|,
+          key: ~s|"public"."employees"/"eq-2"|
+        )
+
+      result = route(shapes, [pk_update])
+
+      for id <- ~w[default-1 default-2 full-1 full-2] do
+        assert [%PreparedChange{log_items: log_items}] = result[id].changes
+        assert length(log_items) == 2
+
+        expected =
+          encode_independently(Map.fetch!(shapes, id), %{pk_update | last?: true}, 100)
+
+        assert log_items == expected
+      end
+    end
+
+    test "falls back cleanly when an update changes only unselected columns" do
+      shapes = %{
+        "sel-1" => shape!(where: ~s|"firmId" = 'F0'|, columns: ["id", "firmId"]),
+        "sel-2" => shape!(where: ~s|"divisionId" = 'D0'|, columns: ["id", "firmId"])
+      }
+
+      old_rec = record()
+      new_rec = Map.put(old_rec, "note", "ignored")
+
+      update =
+        Changes.UpdatedRecord.new(
+          relation: relation(),
+          old_record: old_rec,
+          record: new_rec,
+          log_offset: LogOffset.new(Lsn.from_integer(1000), 1),
+          key: ~s|"public"."employees"/"eq-1"|
+        )
+
+      result = route(shapes, [update])
+
+      for {id, frag} <- result do
+        assert prepared_changes(frag) == []
+        shape = Map.fetch!(shapes, id)
+        assert Enum.flat_map(frag.changes, &Shape.convert_change(shape, &1)) == []
+      end
+    end
+
+    test "leaves inexact update routing unprepared" do
+      typed_inspector = inspector(["id", {"num", "int8"}, "note"])
+
+      shapes = %{
+        "m1" => shape!(typed_inspector, where: ~s|"note" != 'x'|),
+        "m2" => shape!(typed_inspector, where: ~s|"num" > 5|)
+      }
+
+      update =
+        Changes.UpdatedRecord.new(
+          relation: relation(),
+          old_record: %{"id" => "1", "num" => "not-a-number", "note" => "a"},
+          record: %{"id" => "1", "num" => "not-a-number", "note" => "b"},
+          log_offset: LogOffset.new(Lsn.from_integer(1000), 1),
+          key: ~s|"public"."employees"/"1"|
+        )
+
+      result = route(shapes, [update])
+
+      Enum.each(result, fn {id, frag} ->
+        assert prepared_changes(frag) == [], "#{id} shared an inexact update"
+      end)
     end
   end
 end

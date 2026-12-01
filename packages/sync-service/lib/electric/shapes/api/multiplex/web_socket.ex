@@ -6,6 +6,7 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
   alias Electric.Replication.LogOffset
   alias Electric.Shapes.Api.Multiplex
   alias Electric.Shapes.Api.Multiplex.Source
+  alias Electric.Shapes.Shape
 
   @status_check_interval 5_000
   @max_identifier_bytes 512
@@ -26,6 +27,7 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
       deadlines: :gb_trees.empty(),
       handles: %{},
       refs: %{},
+      resolve_shape?: false,
       source: Source,
       status_check_interval: 5_000,
       max_watches: 100_000,
@@ -35,10 +37,14 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
 
   @impl WebSock
   def init(opts) do
+    source = Access.get(opts, :multiplex_source, Source)
+
     state = %State{
       api: fetch_opt!(opts, :api),
       availability_guard: Access.get(opts, :availability_guard),
-      source: Access.get(opts, :multiplex_source, Source),
+      resolve_shape?:
+        Code.ensure_loaded?(source) and function_exported?(source, :resolve_shape, 5),
+      source: source,
       source_opts: Access.get(opts, :multiplex_source_opts),
       status_check_interval:
         Access.get(opts, :multiplex_status_check_interval, @status_check_interval),
@@ -93,7 +99,7 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
             watch.handle,
             watch.offset,
             watch.cursor,
-            fetch_shape(state, watch.handle)
+            watch.shape || fetch_shape(state, watch.handle)
           )
         end)
 
@@ -150,8 +156,10 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
       is_binary(frame["handle"]) and Map.has_key?(state.handles, frame["handle"])
 
     with {:ok, watch} <- validate_watch(frame, state),
-         :ok <- validate_shape(state, watch, frame),
+         {:ok, shape} <- validate_shape(state, watch, frame),
          {:ok, latest_offset} <- lookup(state, watch.handle) do
+      watch = %{watch | shape: retain_shape_metadata(shape)}
+
       case LogOffset.compare(watch.offset, latest_offset) do
         :lt ->
           push_frame(Multiplex.wake_frame(watch.id, :changes), state)
@@ -286,7 +294,8 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
                offset: parsed_offset,
                cursor: frame["cursor"],
                timeout_ms: frame["timeout_ms"],
-               deadline: nil
+               deadline: nil,
+               shape: nil
              }}
 
           _ ->
@@ -300,8 +309,11 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
   # no-change answer would tell whether someone else's shape changed.
   defp validate_shape(state, watch, frame) do
     case safe_validate_shape(state, watch.handle, frame["offset"], frame["shape"]) do
+      {:ok, shape} ->
+        {:ok, shape}
+
       :ok ->
-        :ok
+        {:ok, nil}
 
       :mismatch ->
         {:error, watch.id, "shape_mismatch", "Shape handle does not match the shape definition",
@@ -314,6 +326,19 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
         {:error, watch.id, "shape_unavailable", "Watch shape could not be checked", true}
     end
   end
+
+  # Keep only the small metadata fields `Multiplex.no_change_frame/6` needs so
+  # tens of thousands of concurrent watches do not retain full parsed WHERE ASTs.
+  defp retain_shape_metadata(%Shape{} = shape) do
+    %Shape{
+      root_table: shape.root_table,
+      root_table_id: shape.root_table_id,
+      source_positions: shape.source_positions,
+      source_generation: shape.source_generation
+    }
+  end
+
+  defp retain_shape_metadata(nil), do: nil
 
   defp ensure_subscribed(%State{handles: handles} = state, handle)
        when is_map_key(handles, handle) do
@@ -486,7 +511,11 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
   end
 
   defp safe_validate_shape(state, handle, offset, definition) do
-    state.source.validate_shape(state.api, handle, offset, definition, state.source_opts)
+    if state.resolve_shape? do
+      state.source.resolve_shape(state.api, handle, offset, definition, state.source_opts)
+    else
+      state.source.validate_shape(state.api, handle, offset, definition, state.source_opts)
+    end
   rescue
     _ -> :unavailable
   catch

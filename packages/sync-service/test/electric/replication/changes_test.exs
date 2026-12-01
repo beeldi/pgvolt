@@ -204,4 +204,80 @@ defmodule Electric.Replication.ChangesTest do
       refute Transaction.visible_in_snapshot?(200, snapshot)
     end
   end
+
+  describe "fill_key/2 for UpdatedRecord" do
+    test "skips building old_key when changed_columns is disjoint from pk" do
+      # Omitting the PK from old_record proves fill_key/2 did not call build_key on old_record.
+      change = %UpdatedRecord{
+        relation: {"public", "employees"},
+        old_record: %{"note" => "before"},
+        record: %{"id" => "1", "note" => "after"},
+        changed_columns: MapSet.new(["note"])
+      }
+
+      filled = Electric.Replication.Changes.fill_key(change, ["id"])
+
+      assert filled.key == ~S|"public"."employees"/"1"|
+      assert filled.old_key == nil
+    end
+
+    test "sets old_key when a pk column changed" do
+      change =
+        UpdatedRecord.new(
+          relation: {"public", "employees"},
+          old_record: %{"id" => "1", "firmId" => "F0", "note" => "a"},
+          record: %{"id" => "2", "firmId" => "F0", "note" => "a"}
+        )
+
+      filled = Electric.Replication.Changes.fill_key(change, ["id", "firmId"])
+
+      assert filled.old_key == ~S|"public"."employees"/"1"/"F0"|
+      assert filled.key == ~S|"public"."employees"/"2"/"F0"|
+    end
+
+    test "still detects pk changes when struct literal leaves changed_columns empty" do
+      change = %UpdatedRecord{
+        relation: {"public", "employees"},
+        old_record: %{"id" => "1", "note" => "a"},
+        record: %{"id" => "2", "note" => "a"}
+      }
+
+      filled = Electric.Replication.Changes.fill_key(change, ["id"])
+
+      assert filled.old_key == ~S|"public"."employees"/"1"|
+      assert filled.key == ~S|"public"."employees"/"2"|
+    end
+
+    test "computes old_key for keyless tables (empty pk)" do
+      change =
+        UpdatedRecord.new(
+          relation: {"public", "employees"},
+          old_record: %{"a" => "1", "b" => "old"},
+          record: %{"a" => "1", "b" => "new"}
+        )
+
+      filled = Electric.Replication.Changes.fill_key(change, [])
+
+      assert filled.old_key == ~S|"public"."employees"/"1"/"old"|
+      assert filled.key == ~S|"public"."employees"/"1"/"new"|
+    end
+  end
+
+  describe "convert_update/2" do
+    test "preserves last? when converting to NewRecord or DeletedRecord" do
+      change = %UpdatedRecord{
+        relation: {"public", "employees"},
+        old_record: %{"id" => "1"},
+        record: %{"id" => "1"},
+        key: ~S|"public"."employees"/"1"|,
+        last?: true
+      }
+
+      assert %NewRecord{last?: true} =
+               Electric.Replication.Changes.convert_update(change, to: :new_record)
+
+      assert %DeletedRecord{last?: true} =
+               Electric.Replication.Changes.convert_update(change, to: :deleted_record)
+    end
+  end
 end

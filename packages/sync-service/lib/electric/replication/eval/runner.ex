@@ -40,8 +40,10 @@ defmodule Electric.Replication.Eval.Runner do
   A value this environment cannot parse becomes an `Unreadable` marker rather than failing the
   whole row, so a predicate whose answer does not depend on that column still gets one.
   """
+  @default_env Env.new()
+
   @spec record_to_ref_values(Expr.used_refs(), map(), Env.t()) :: {:ok, map()}
-  def record_to_ref_values(used_refs, record, env \\ Env.new()) do
+  def record_to_ref_values(used_refs, record, env \\ @default_env) do
     used_refs
     # Keep only used refs that are pointing to current table
     |> Enum.filter(&match?({[_], _}, &1))

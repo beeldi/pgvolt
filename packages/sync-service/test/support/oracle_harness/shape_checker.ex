@@ -46,8 +46,9 @@ defmodule Support.OracleHarness.ShapeChecker do
     oracle_before: nil,
     # When true, transient poll errors (5xx / connection errors) are retried
     # within timeout_ms instead of failing immediately. Opt-in via
-    # RETRY_TRANSIENT_ERRORS; see do_await/3.
-    retry_transient_errors?: false
+    # RETRY_TRANSIENT_ERRORS; see do_await/4.
+    retry_transient_errors?: false,
+    poll_fn: &Client.poll/4
   ]
 
   # Backoff between retries of a transient poll error.
@@ -109,7 +110,8 @@ defmodule Support.OracleHarness.ShapeChecker do
       oracle_pool: oracle_pool,
       timeout_ms: timeout_ms,
       poll_state: ShapeState.new(),
-      retry_transient_errors?: retry_transient_errors?()
+      retry_transient_errors?: retry_transient_errors?(),
+      poll_fn: Keyword.get(opts, :poll_fn, &Client.poll/4)
     }
 
     {:ok, state}
@@ -158,45 +160,37 @@ defmodule Support.OracleHarness.ShapeChecker do
   defp await_up_to_date(state) do
     # polled_ok? tracks whether at least one poll completed (vs only transient
     # errors) in this window, so a persistently-down server can't pass silently.
-    do_await(state, System.monotonic_time(:millisecond), false)
+    # seen_up_to_date? tracks whether THIS check observed an up-to-date marker
+    # (separately from poll_state.up_to_date?, which stays true from earlier checks).
+    deadline_ms = System.monotonic_time(:millisecond) + state.timeout_ms
+    do_await(state, deadline_ms, false, false)
   end
 
-  defp do_await(state, start_ms, polled_ok?) do
-    elapsed = System.monotonic_time(:millisecond) - start_ms
+  defp do_await(state, deadline_ms, polled_ok?, seen_up_to_date?) do
+    remaining_ms = deadline_ms - System.monotonic_time(:millisecond)
 
-    if elapsed >= state.timeout_ms do
-      # When retrying transient errors, a window that timed out without a single
-      # successful poll means the server was unreachable the whole time. Returning
-      # stale state would let a genuinely-down server pass if the oracle happens to
-      # be unchanged for this check, so fail explicitly instead.
-      if state.retry_transient_errors? and not polled_ok? do
-        flunk(
-          "shape=#{state.name}: no successful poll within #{state.timeout_ms}ms " <>
-            "(server unreachable for the whole window)"
-        )
-      end
-
-      # The same holds for a stream that never reached up-to-date: its rows can match
-      # an oracle that did not change. Once it was up to date, return state and let
-      # assert_consistent! report the data mismatch.
-      if not state.poll_state.up_to_date? do
-        flunk(
-          "shape=#{state.name} where=#{state.where}: not up to date within " <>
-            "#{state.timeout_ms}ms"
-        )
-      end
-
-      state
+    if remaining_ms <= 0 do
+      handle_timeout(state, polled_ok?, seen_up_to_date?)
     else
-      case Client.poll(state.client, state.shape_def, state.poll_state, replica: :full) do
+      case poll_with_budget(state, remaining_ms) do
+        :timeout ->
+          handle_timeout(state, polled_ok?, seen_up_to_date?)
+
         {:ok, messages, new_state} ->
           state = %{state | poll_state: new_state}
           state = apply_messages(state, messages)
 
-          if new_state.up_to_date? do
-            handle_up_to_date(state, start_ms)
+          poll_up_to_date? =
+            Enum.any?(messages, &match?(%ControlMessage{control: :up_to_date}, &1))
+
+          if System.monotonic_time(:millisecond) >= deadline_ms do
+            handle_post_poll_timeout(state, poll_up_to_date?)
           else
-            do_await(state, start_ms, true)
+            if poll_up_to_date? do
+              handle_up_to_date(state, deadline_ms)
+            else
+              do_await(state, deadline_ms, true, false)
+            end
           end
 
         {:must_refetch, messages, new_state} ->
@@ -212,7 +206,7 @@ defmodule Support.OracleHarness.ShapeChecker do
 
           state = %{state | poll_state: new_state, rows: %{}}
           state = apply_messages(state, messages)
-          do_await(state, start_ms, true)
+          do_await(state, deadline_ms, true, false)
 
         {:error, error} ->
           # A 5xx or a connection error is an availability signal, never a
@@ -224,13 +218,76 @@ defmodule Support.OracleHarness.ShapeChecker do
           # (or, once some poll succeeded, as a consistency mismatch). 409s are
           # handled separately (:must_refetch) and 4xx errors fail immediately.
           if state.retry_transient_errors? and transient_error?(error) do
-            Process.sleep(@transient_retry_backoff_ms)
-            do_await(state, start_ms, polled_ok?)
+            sleep_ms =
+              min(
+                @transient_retry_backoff_ms,
+                max(0, deadline_ms - System.monotonic_time(:millisecond))
+              )
+
+            if sleep_ms > 0, do: Process.sleep(sleep_ms)
+            do_await(state, deadline_ms, polled_ok?, seen_up_to_date?)
           else
             flunk("Poll error for shape=#{state.name} where=#{state.where}: #{inspect(error)}")
           end
       end
     end
+  end
+
+  defp poll_with_budget(state, remaining_ms) do
+    task =
+      Task.async(fn ->
+        state.poll_fn.(state.client, state.shape_def, state.poll_state, replica: :full)
+      end)
+
+    case Task.yield(task, remaining_ms) || Task.shutdown(task, :brutal_kill) do
+      {:ok, result} -> result
+      nil -> :timeout
+    end
+  end
+
+  defp handle_timeout(state, polled_ok?, seen_up_to_date?) do
+    # When retrying transient errors, a window that timed out without a single
+    # successful poll means the server was unreachable the whole time. Returning
+    # stale state would let a genuinely-down server pass if the oracle happens to
+    # be unchanged for this check, so fail explicitly instead.
+    if state.retry_transient_errors? and not polled_ok? do
+      flunk(
+        "shape=#{state.name}: no successful poll within #{state.timeout_ms}ms " <>
+          "(server unreachable for the whole window)"
+      )
+    end
+
+    # The same holds for a stream that never reached up-to-date in this check: its
+    # rows can match an oracle that did not change. When the views disagree (for
+    # example after a late must-refetch cleared rows), include the row diff. Once
+    # this check reached up-to-date, return state and let assert_consistent! report
+    # the data mismatch.
+    if not seen_up_to_date? do
+      flunk_not_up_to_date!(state)
+    end
+
+    state
+  end
+
+  defp flunk_not_up_to_date!(state) do
+    oracle_rows = query_oracle(state)
+    materialized = materialized_rows(state)
+
+    diff =
+      if materialized != oracle_rows do
+        missing = oracle_rows -- materialized
+        extra = materialized -- oracle_rows
+
+        "\nrow diff: missing=#{inspect(missing)} extra=#{inspect(extra)} " <>
+          "(materialized=#{length(materialized)}, oracle=#{length(oracle_rows)})"
+      else
+        ""
+      end
+
+    flunk(
+      "shape=#{state.name} where=#{state.where}: not up to date within " <>
+        "#{state.timeout_ms}ms#{diff}"
+    )
   end
 
   # A 5xx response or a transport-level failure (no HTTP status) is transient.
@@ -248,15 +305,41 @@ defmodule Support.OracleHarness.ShapeChecker do
     end
   end
 
-  defp handle_up_to_date(state, start_ms) do
+  defp handle_post_poll_timeout(state, false), do: flunk_not_up_to_date!(state)
+
+  defp handle_post_poll_timeout(state, true) do
     oracle_rows = query_oracle(state)
     materialized = materialized_rows(state)
 
     if materialized == oracle_rows do
-      state
+      flunk(
+        "shape=#{state.name} where=#{state.where}: poll completed after #{state.timeout_ms}ms deadline"
+      )
     else
-      # Electric reported up_to_date but data doesn't match yet - keep polling
-      do_await(state, start_ms, true)
+      state
+    end
+  end
+
+  defp handle_up_to_date(state, deadline_ms) do
+    oracle_rows = query_oracle(state)
+    materialized = materialized_rows(state)
+
+    cond do
+      System.monotonic_time(:millisecond) >= deadline_ms ->
+        if materialized == oracle_rows do
+          flunk(
+            "shape=#{state.name} where=#{state.where}: poll completed after #{state.timeout_ms}ms deadline"
+          )
+        else
+          state
+        end
+
+      materialized == oracle_rows ->
+        state
+
+      true ->
+        # Electric reported up_to_date but data doesn't match yet - keep polling
+        do_await(state, deadline_ms, true, true)
     end
   end
 

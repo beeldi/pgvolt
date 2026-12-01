@@ -1,5 +1,6 @@
 defmodule Electric.Shapes.QueryingTest do
   use Support.TransactionCase, async: true
+  use Repatch.ExUnit
 
   alias Electric.Replication.Eval.Expr
   alias Electric.Replication.Eval.Parser
@@ -501,6 +502,53 @@ defmodule Electric.Shapes.QueryingTest do
                )
     end
 
+    test "a negated position over NULL is inactive in a view-backed move-in query", %{
+      db_conn: conn
+    } do
+      for statement <- [
+            "CREATE TABLE parent (id SERIAL PRIMARY KEY, excluded BOOLEAN NOT NULL DEFAULT FALSE)",
+            "CREATE TABLE grp (id SERIAL PRIMARY KEY)",
+            "CREATE TABLE child (id SERIAL PRIMARY KEY, value INTEGER, parent_id INTEGER REFERENCES parent(id), grp_id INTEGER REFERENCES grp(id))",
+            "INSERT INTO parent (excluded) VALUES (false), (true)",
+            "INSERT INTO grp VALUES (1)",
+            "INSERT INTO child (value, parent_id, grp_id) VALUES (20, NULL, 1)"
+          ],
+          do: Postgrex.query!(conn, statement)
+
+      # `NULL NOT IN (...)` is unknown: when the row moves in through the `grp` disjunct, the
+      # view-backed `active_conditions` bit for the negated position must stay false.
+      shape =
+        Shape.new!("child",
+          where:
+            "parent_id NOT IN (SELECT id FROM parent WHERE excluded = true) OR grp_id IN (SELECT id FROM grp)",
+          inspector: {DirectInspector, conn}
+        )
+
+      {:ok, plan} = DnfPlan.compile(shape)
+      views_before = %{["$sublink", "0"] => MapSet.new([2]), ["$sublink", "1"] => MapSet.new()}
+      views_after = %{["$sublink", "0"] => MapSet.new([2]), ["$sublink", "1"] => MapSet.new([1])}
+
+      where_clause =
+        Querying.move_in_where_clause(plan, 1, views_before, views_after, shape.where.used_refs)
+
+      assert [[_key, _tags, json_line]] =
+               Querying.query_move_in(
+                 conn,
+                 "dummy-stack-id",
+                 "dummy-shape-handle",
+                 shape,
+                 where_clause,
+                 dnf_plan: plan,
+                 views: views_after
+               )
+               |> Enum.to_list()
+
+      assert %{
+               value: %{value: "20", parent_id: nil},
+               headers: %{active_conditions: [false, true]}
+             } = Jason.decode!(json_line, keys: :atoms)
+    end
+
     test "if shape has a subquery, tags the results (with composite keys)", %{db_conn: conn} do
       tag1 =
         :crypto.hash(
@@ -743,6 +791,74 @@ defmodule Electric.Shapes.QueryingTest do
                decode_stream(
                  Querying.stream_initial_data(conn, "dummy-stack-id", "dummy-shape-handle", shape)
                )
+    end
+
+    test "emits direct ::text casts for non-bpchar columns and falls back to pg_typeof for legacy shapes",
+         %{db_conn: conn} do
+      Postgrex.query!(
+        conn,
+        """
+        CREATE TABLE mixed_cols (
+          id INTEGER PRIMARY KEY,
+          code CHAR(6),
+          label TEXT
+        )
+        """,
+        []
+      )
+
+      Postgrex.query!(
+        conn,
+        "INSERT INTO mixed_cols VALUES (1, 'ab', 'hello'), (2, NULL, 'world')",
+        []
+      )
+
+      shape = Shape.new!("mixed_cols", inspector: {DirectInspector, conn})
+      assert shape.bpchar_columns == ["code"]
+
+      assert {:ok, roundtripped} =
+               shape
+               |> Shape.to_json_safe()
+               |> Jason.encode!()
+               |> Jason.decode!()
+               |> Shape.from_json_safe()
+
+      assert roundtripped.bpchar_columns == ["code"]
+
+      test_pid = self()
+
+      Repatch.patch(Postgrex, :prepare!, fn c, name, sql ->
+        send(test_pid, {:prepared_sql, IO.iodata_to_binary(sql)})
+        Repatch.super(Postgrex.prepare!(c, name, sql))
+      end)
+
+      rows =
+        decode_stream(
+          Querying.stream_initial_data(conn, "dummy-stack-id", "dummy-shape-handle", shape)
+        )
+
+      assert_received {:prepared_sql, sql}
+      refute sql =~ "pg_typeof"
+      assert sql =~ ~s|"id"::text|
+      assert sql =~ ~s|"label"::text|
+      assert sql =~ ~s|concat("code", '')|
+
+      assert [
+               %{value: %{id: "1", code: "ab    ", label: "hello"}},
+               %{value: %{id: "2", code: nil, label: "world"}}
+             ] = rows
+
+      # Legacy shapes persisted without :bpchar_columns fall back to runtime pg_typeof.
+      legacy_shape = Map.put(shape, :bpchar_columns, nil)
+
+      legacy_rows =
+        decode_stream(
+          Querying.stream_initial_data(conn, "dummy-stack-id", "dummy-shape-handle", legacy_shape)
+        )
+
+      assert_received {:prepared_sql, legacy_sql}
+      assert legacy_sql =~ "pg_typeof"
+      assert legacy_rows == rows
     end
   end
 

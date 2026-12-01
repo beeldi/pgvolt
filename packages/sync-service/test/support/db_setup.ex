@@ -9,6 +9,7 @@ defmodule Support.DbSetup do
   ]
 
   @database_ddl_timeout 45_000
+  @drop_database_attempts 100
 
   @doc """
   Run `fun` on a connection carrying the settings Electric pins before it reads anything.
@@ -50,39 +51,40 @@ defmodule Support.DbSetup do
 
     escaped_db_name = :binary.replace(db_name, ~s'"', ~s'""', [:global])
 
-    # Terminate any active connections to the database
-    Postgrex.query!(
-      utility_pool,
-      "SELECT pg_terminate_backend(pid)
-      FROM pg_stat_activity
-      WHERE datname = $1 AND pid <> pg_backend_pid();",
-      [db_name]
-    )
+    # Drop each per-test database and its replication slots as soon as the test
+    # finishes instead of waiting for after_suite. Registered before
+    # start_db_pool!/1 so ExUnit's LIFO on_exit order stops test pools and
+    # supervised stacks first.
+    on_exit(fn ->
+      try do
+        cleanup_unique_db(utility_pool, replication_config, db_name, escaped_db_name)
+      after
+        if Process.alive?(utility_pool) do
+          Process.link(utility_pool)
+          GenServer.stop(utility_pool)
+        end
+      end
+    end)
+
+    %Postgrex.Result{rows: [[exists]]} =
+      Postgrex.query!(
+        utility_pool,
+        "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)",
+        [db_name]
+      )
+
+    if exists do
+      drop_database(utility_pool, db_name, escaped_db_name)
+    end
 
     # CREATE DATABASE copies the template and DROP DATABASE removes the files: on a busy runner,
     # with every async test doing the same, either can take longer than a query's default 15 s.
-    Postgrex.query!(utility_pool, "DROP DATABASE IF EXISTS \"#{escaped_db_name}\"", [],
-      timeout: @database_ddl_timeout
-    )
-
     Postgrex.query!(utility_pool, "CREATE DATABASE \"#{escaped_db_name}\"", [],
       timeout: @database_ddl_timeout
     )
 
     Enum.each(database_settings(ctx), fn setting ->
       Postgrex.query!(utility_pool, "ALTER DATABASE \"#{escaped_db_name}\" SET #{setting}", [])
-    end)
-
-    # schedule cleanup of the database after all tests have run
-    ExUnit.after_suite(fn _ ->
-      {:ok, utility_pool} = start_utility_pool(replication_config)
-      drop_database(utility_pool, escaped_db_name)
-      GenServer.stop(utility_pool)
-    end)
-
-    on_exit(fn ->
-      Process.link(utility_pool)
-      GenServer.stop(utility_pool)
     end)
 
     updated_replication_config =
@@ -108,31 +110,107 @@ defmodule Support.DbSetup do
      }}
   end
 
-  defp drop_database(pool, escaped_db_name) do
-    DBConnection.run(
+  defp cleanup_unique_db(utility_pool, replication_config, db_name, escaped_db_name) do
+    if Process.alive?(utility_pool) do
+      drop_database(utility_pool, db_name, escaped_db_name)
+    else
+      {:ok, fresh_pool} = start_utility_pool(replication_config)
+
+      try do
+        drop_database(fresh_pool, db_name, escaped_db_name)
+      after
+        GenServer.stop(fresh_pool)
+      end
+    end
+  end
+
+  defp drop_database(pool, db_name, escaped_db_name) do
+    # Make multiple 100ms-spaced attempts to drop slots and the DB because walsender
+    # backends can take a moment to exit after a test stops its replication client.
+    result =
+      Enum.reduce_while(1..@drop_database_attempts, :ok, fn _attempt, _acc ->
+        terminate_database_backends(pool, db_name)
+
+        with :ok <- drop_database_slots(pool, db_name),
+             :ok <- do_drop_database(pool, escaped_db_name) do
+          {:halt, :ok}
+        else
+          {:retry, reason} ->
+            Process.sleep(100)
+            {:cont, {:error, reason}}
+        end
+      end)
+
+    case result do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        raise "Failed to drop test database #{inspect(db_name)} after #{@drop_database_attempts} attempts: #{inspect(reason)}"
+    end
+  end
+
+  defp terminate_database_backends(pool, db_name) do
+    Postgrex.query!(
       pool,
-      fn conn ->
-        # Terminate any active connections to the database except the current one
-        Postgrex.query!(conn, "
-          SELECT pg_terminate_backend(pid)
-          FROM pg_stat_activity
-          WHERE datname = $1
-          AND pid <> pg_backend_pid();
-        ", [escaped_db_name])
-
-        # Make multiple 100ms-spaced attempts to drop the DB because sometimes the replication stream takes some time to stop
-        Enum.reduce_while(1..20, :ok, fn _, _ ->
-          case Postgrex.query(conn, "DROP DATABASE IF EXISTS \"#{escaped_db_name}\"", []) do
-            {:ok, _} ->
-              {:halt, :ok}
-
-            {:error, %{postgres: %{code: :object_in_use}}} ->
-              {:cont, Process.sleep(100)}
-          end
-        end)
-      end,
-      timeout: 20000
+      """
+      SELECT pg_terminate_backend(pid)
+      FROM (
+        SELECT pid FROM pg_stat_activity
+        WHERE datname = $1 AND pid <> pg_backend_pid()
+        UNION
+        SELECT active_pid AS pid FROM pg_replication_slots
+        WHERE database = $1 AND active_pid IS NOT NULL AND active_pid <> pg_backend_pid()
+      ) AS pids
+      """,
+      [db_name]
     )
+  end
+
+  defp drop_database_slots(pool, db_name) do
+    %Postgrex.Result{rows: slot_rows} =
+      Postgrex.query!(
+        pool,
+        "SELECT slot_name FROM pg_replication_slots WHERE database = $1",
+        [db_name]
+      )
+
+    Enum.reduce_while(slot_rows, :ok, fn [slot_name], :ok ->
+      case Postgrex.query(pool, "SELECT pg_drop_replication_slot($1)", [slot_name]) do
+        {:ok, _} ->
+          {:cont, :ok}
+
+        {:error, %{postgres: %{code: :undefined_object}}} ->
+          {:cont, :ok}
+
+        {:error, %{postgres: %{code: :object_in_use}} = err} ->
+          {:halt, {:retry, err}}
+
+        {:error, err} ->
+          raise err
+      end
+    end)
+  end
+
+  defp do_drop_database(pool, escaped_db_name) do
+    case Postgrex.query(
+           pool,
+           "DROP DATABASE IF EXISTS \"#{escaped_db_name}\" WITH (FORCE)",
+           [],
+           timeout: @database_ddl_timeout
+         ) do
+      {:ok, _} ->
+        :ok
+
+      {:error, %{postgres: %{code: :invalid_catalog_name}}} ->
+        :ok
+
+      {:error, %{postgres: %{code: :object_in_use}} = err} ->
+        {:retry, err}
+
+      {:error, err} ->
+        raise err
+    end
   end
 
   def with_publication_name(_ctx), do: %{publication_name: "pub_manual_publishing_test"}
@@ -184,15 +262,17 @@ defmodule Support.DbSetup do
       )
 
     if not exists do
-      Postgrex.query!(utility_pool, "CREATE DATABASE \"#{escaped_db_name}\"", [])
+      Postgrex.query!(utility_pool, "CREATE DATABASE \"#{escaped_db_name}\"", [],
+        timeout: @database_ddl_timeout
+      )
 
       Enum.each(database_settings(ctx), fn setting ->
-        Postgrex.query!(utility_pool, "ALTER DATABASE \"#{db_name}\" SET #{setting}", [])
+        Postgrex.query!(utility_pool, "ALTER DATABASE \"#{escaped_db_name}\" SET #{setting}", [])
       end)
 
       ExUnit.after_suite(fn _ ->
         {:ok, utility_pool} = start_utility_pool(replication_config)
-        drop_database(utility_pool, escaped_db_name)
+        drop_database(utility_pool, db_name, escaped_db_name)
         GenServer.stop(utility_pool)
       end)
     end

@@ -167,4 +167,129 @@ defmodule Electric.Postgres.ReplicationClientJournalKeepaliveTest do
     assert LsnTracker.get_last_processed_lsn(ctx.stack_id) ==
              Electric.Postgres.Lsn.from_integer(200)
   end
+
+  describe "WAL group commit in data batches" do
+    def dispatch_stub(_event, test_pid) do
+      ref = make_ref()
+      send(test_pid, {:dispatched, ref})
+      ref
+    end
+
+    defp xlog_data(payload), do: <<?w, 0::64, 0::64, 0::64, payload::binary>>
+
+    defp pg_relation(rel_id) do
+      xlog_data(
+        <<?R, rel_id::32, "public", 0, "items", 0, ?d, 1::16, 1::8, "id", 0, 20::32, 0::32>>
+      )
+    end
+
+    defp pg_begin(final_lsn, xid), do: xlog_data(<<?B, final_lsn::64, 0::64, xid::32>>)
+
+    defp pg_insert(rel_id, val) do
+      xlog_data(<<?I, rel_id::32, ?N, 1::16, ?t, byte_size(val)::32, val::binary>>)
+    end
+
+    defp pg_commit(commit_lsn, end_lsn),
+      do: xlog_data(<<?C, 0::8, commit_lsn::64, end_lsn::64, 0::64>>)
+
+    test "batches consecutive commits in one data batch into one journal sync and one slot ack",
+         ctx do
+      state =
+        journal_mode_state(ctx,
+          handle_event: {__MODULE__, :dispatch_stub, [self()]},
+          flushed_wal: 0,
+          received_wal: 0,
+          pipeline_window: 4,
+          pipeline_healthy?: true
+        )
+
+      state = ReplicationClient.handle_data_batch_start(state)
+
+      frames = [
+        pg_relation(1),
+        pg_begin(100, 1),
+        pg_insert(1, "a"),
+        pg_commit(100, 100),
+        pg_begin(200, 2),
+        pg_insert(1, "b"),
+        pg_commit(200, 200),
+        pg_begin(300, 3),
+        pg_insert(1, "c"),
+        pg_commit(300, 300)
+      ]
+
+      {mid_acks, state} =
+        Enum.reduce(frames, {[], state}, fn frame, {acks, state} ->
+          case ReplicationClient.handle_data(frame, state) do
+            {:noreply, state} -> {acks, state}
+            {:noreply, more, state} -> {acks ++ more, state}
+          end
+        end)
+
+      # During the batch: zero slot acks emitted yet, journal still dirty (not datasynced yet).
+      assert mid_acks == []
+      assert state.journal.dirty? == true
+      assert state.flushed_wal == 0
+
+      # At batch end: ONE sync + ONE StandbyStatusUpdate covering the highest commit LSN (300).
+      assert {:noreply, [status_update], state} = ReplicationClient.handle_data_batch_end(state)
+      <<?r, write_lsn::64, flush_lsn::64, apply_lsn::64, _clock::64, 0>> = status_update
+
+      assert state.journal.dirty? == false
+      assert state.flushed_wal == 300
+      assert write_lsn == 301
+      assert flush_lsn == 301
+      assert apply_lsn == 301
+
+      gens = TxnJournal.list_generations(ctx.tmp_dir)
+      assert TxnJournal.last_commit_tx_offset(ctx.tmp_dir, gens) == 300
+    end
+
+    test "a trailing uncommitted fragment in a batch never causes premature journal roll", ctx do
+      # Threshold stays above txn 1's commit alone, and is crossed only by txn 2's trailing
+      # uncommitted fragment: batch end must sync and ack txn 1 without rolling txn 2's
+      # uncommitted fragment into a closed generation.
+      journal = TxnJournal.open_writer!(ctx.tmp_dir, roll_bytes: 2_000)
+
+      state =
+        journal_mode_state(ctx,
+          handle_event: {__MODULE__, :dispatch_stub, [self()]},
+          flushed_wal: 0,
+          received_wal: 0,
+          journal: journal,
+          message_converter: MessageConverter.new(max_tx_size: nil, max_batch_size: 2)
+        )
+
+      state = ReplicationClient.handle_data_batch_start(state)
+      large_val = String.duplicate("x", 2_500)
+
+      frames = [
+        pg_relation(1),
+        pg_begin(100, 1),
+        pg_insert(1, "a"),
+        pg_commit(100, 100),
+        # Start a second transaction that emits an uncommitted fragment (batch size 2) without Commit
+        pg_begin(200, 2),
+        pg_insert(1, large_val),
+        pg_insert(1, "b2")
+      ]
+
+      {mid_acks, state} =
+        Enum.reduce(frames, {[], state}, fn frame, {acks, state} ->
+          case ReplicationClient.handle_data(frame, state) do
+            {:noreply, state} -> {acks, state}
+            {:noreply, more, state} -> {acks ++ more, state}
+          end
+        end)
+
+      assert mid_acks == []
+      assert TxnJournal.needs_roll?(state.journal)
+      assert {:noreply, [status_update], state} = ReplicationClient.handle_data_batch_end(state)
+      <<?r, _write::64, flush_lsn::64, _apply::64, _clock::64, 0>> = status_update
+      assert flush_lsn == 101
+      assert state.journal.dirty? == false
+      # Must NOT roll the generation while uncommitted txn 2's fragment sits at the tail.
+      assert state.journal.closed_gens == []
+    end
+  end
 end

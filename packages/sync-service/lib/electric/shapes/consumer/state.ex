@@ -26,7 +26,7 @@ defmodule Electric.Shapes.Consumer.State do
     buffer: [],
     # Sum of the buffered fragments' `change_count`.
     buffered_changes: 0,
-    txn_offset_mapping: [],
+    txn_offset_mapping: :queue.new(),
     materializer_subscribed?: false,
     # `{pid, from}` of a materializer whose `subscribe_materializer` call arrived while a
     # fragmented transaction was in progress. The subscription is completed (and the call
@@ -222,6 +222,45 @@ defmodule Electric.Shapes.Consumer.State do
 
   defp validate_storage_capabilities(state, _storage), do: state
 
+  @spec txn_offset_mapping_empty?(t()) :: boolean()
+  def txn_offset_mapping_empty?(%__MODULE__{txn_offset_mapping: q}), do: :queue.is_empty(q)
+
+  @spec push_txn_offset(t(), LogOffset.t(), LogOffset.t()) :: t()
+  def push_txn_offset(%__MODULE__{txn_offset_mapping: q} = state, written_offset, boundary) do
+    %{state | txn_offset_mapping: :queue.in({written_offset, boundary}, q)}
+  end
+
+  @doc """
+  Relabel the last mapping entry whose boundary is strictly below `new_boundary` so
+  its flush advances the collector past this skipped transaction as well.
+  """
+  @spec relabel_txn_offset_boundary(t(), LogOffset.t()) :: t()
+  def relabel_txn_offset_boundary(%__MODULE__{txn_offset_mapping: q} = state, new_boundary) do
+    case :queue.peek_r(q) do
+      :empty ->
+        state
+
+      {:value, {offset, boundary}} ->
+        if LogOffset.compare(boundary, new_boundary) == :lt do
+          %{state | txn_offset_mapping: :queue.snoc(:queue.init(q), {offset, new_boundary})}
+        else
+          {head, tail} =
+            q
+            |> :queue.to_list()
+            |> Enum.split_while(&(LogOffset.compare(elem(&1, 1), new_boundary) == :lt))
+
+          case Enum.reverse(head) do
+            [] ->
+              state
+
+            [{target_offset, _} | rest] ->
+              updated = Enum.reverse([{target_offset, new_boundary} | rest], tail)
+              %{state | txn_offset_mapping: :queue.from_list(updated)}
+          end
+        end
+    end
+  end
+
   @doc """
   For the given offset, find the appropriate transaction boundary and
   remove all transactions that are less than or equal to the boundary.
@@ -231,12 +270,21 @@ defmodule Electric.Shapes.Consumer.State do
         %__MODULE__{txn_offset_mapping: txn_offset_mapping} = state,
         offset
       ) do
-    case Enum.drop_while(txn_offset_mapping, &(LogOffset.compare(elem(&1, 0), offset) == :lt)) do
-      [{^offset, boundary} | rest] ->
-        {%{state | txn_offset_mapping: rest}, boundary}
+    {rest, aligned} = pop_txn_offset_boundary(txn_offset_mapping, offset)
+    {%{state | txn_offset_mapping: rest}, aligned}
+  end
 
-      rest ->
-        {%{state | txn_offset_mapping: rest}, offset}
+  defp pop_txn_offset_boundary(q, offset) do
+    case :queue.out(q) do
+      {:empty, q} ->
+        {q, offset}
+
+      {{:value, {written_offset, boundary}}, rest} ->
+        case LogOffset.compare(written_offset, offset) do
+          :lt -> pop_txn_offset_boundary(rest, offset)
+          :eq -> {rest, boundary}
+          :gt -> {q, offset}
+        end
     end
   end
 

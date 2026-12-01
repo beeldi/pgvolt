@@ -555,7 +555,8 @@ defmodule Electric.AdmissionControlTest do
           AdmissionControl.release_owned("s", :initial, table_name: t)
         end)
 
-      assert [{"s", 1, 0}] = :ets.tab2list(t)
+      assert [] == :ets.match_object(t, {{:owned, :_, :_}, :_, :_})
+      assert %{initial: 1, existing: 0} = AdmissionControl.get_current("s", table_name: t)
 
       kill_and_sync(owner, ctx.server)
 
@@ -570,11 +571,97 @@ defmodule Electric.AdmissionControlTest do
           AdmissionControl.try_acquire_owned("s", :existing, table_name: t, max_concurrent: 1)
         end)
 
-      assert [{"s", 0, 1}] = :ets.tab2list(t)
+      assert [] == :ets.match_object(t, {{:owned, :_, :_}, :_, :_})
+      assert %{initial: 0, existing: 1} = AdmissionControl.get_current("s", table_name: t)
 
       kill_and_sync(owner, ctx.server)
 
       assert %{initial: 0, existing: 1} = AdmissionControl.get_current("s", table_name: t)
+    end
+
+    test "rejects at capacity without casting to monitor or writing owned ETS entries",
+         %{table_name: t} = ctx do
+      :ok = acquire_raw(t, :existing, 1)
+
+      targets = monitor_targets(ctx.server, t)
+      Enum.each(targets, &:sys.suspend/1)
+      on_exit(fn -> Enum.each(targets, fn p -> if Process.alive?(p), do: :sys.resume(p) end) end)
+
+      before_lens = Enum.map(targets, &elem(Process.info(&1, :message_queue_len), 1))
+
+      for _ <- 1..10 do
+        assert {:error, :overloaded} =
+                 AdmissionControl.try_acquire_owned("s", :existing,
+                   table_name: t,
+                   max_concurrent: 1
+                 )
+      end
+
+      after_lens = Enum.map(targets, &elem(Process.info(&1, :message_queue_len), 1))
+      assert after_lens == before_lens
+      assert [] == :ets.match_object(t, {{:owned, :_, :_}, :_, :_})
+    end
+
+    test "reused process skips redundant watch casts after first acquire",
+         %{table_name: t} = ctx do
+      assert :ok =
+               AdmissionControl.try_acquire_owned("s", :existing,
+                 table_name: t,
+                 max_concurrent: 5
+               )
+
+      assert :ok = AdmissionControl.release_owned("s", :existing, table_name: t)
+
+      targets = monitor_targets(ctx.server, t)
+      # Sync all monitor processes before suspending so the first watch cast is drained.
+      Enum.each(targets, &:sys.get_state/1)
+      Enum.each(targets, &:sys.suspend/1)
+      on_exit(fn -> Enum.each(targets, fn p -> if Process.alive?(p), do: :sys.resume(p) end) end)
+
+      before_lens = Enum.map(targets, &elem(Process.info(&1, :message_queue_len), 1))
+
+      for _ <- 1..10 do
+        assert :ok =
+                 AdmissionControl.try_acquire_owned("s", :existing,
+                   table_name: t,
+                   max_concurrent: 5
+                 )
+
+        assert :ok = AdmissionControl.release_owned("s", :existing, table_name: t)
+      end
+
+      after_lens = Enum.map(targets, &elem(Process.info(&1, :message_queue_len), 1))
+      assert after_lens == before_lens
+    end
+
+    test "shards monitor workers and reclaims permits across shards", %{table_name: t} = ctx do
+      assert [{:monitor_shards, shards}] = :ets.lookup(t, :monitor_shards)
+      assert is_tuple(shards) and tuple_size(shards) == System.schedulers_online()
+
+      owners =
+        for _ <- 1..16 do
+          start_owner(fn ->
+            AdmissionControl.try_acquire_owned("s", :existing,
+              table_name: t,
+              max_concurrent: 100
+            )
+          end)
+        end
+
+      assert %{initial: 0, existing: 16} = AdmissionControl.get_current("s", table_name: t)
+
+      for owner <- owners do
+        kill_and_sync(owner, ctx.server)
+      end
+
+      assert %{initial: 0, existing: 0} = AdmissionControl.get_current("s", table_name: t)
+    end
+
+    defp monitor_targets(server, table_name) do
+      case :ets.lookup(table_name, :monitor_shards) do
+        [{:monitor_shards, shards}] -> Tuple.to_list(shards)
+        [] -> [server]
+      end
     end
 
     # Runs `fun` in an unlinked process that then waits until it is killed.
@@ -599,7 +686,9 @@ defmodule Electric.AdmissionControlTest do
     end
 
     defp wait_until_forgotten(server, owner, attempts \\ 100) do
-      %{owners: owners} = :sys.get_state(server)
+      %{shards: shards} = :sys.get_state(server)
+      shard = elem(shards, :erlang.phash2(owner, tuple_size(shards)))
+      %{owners: owners} = :sys.get_state(shard)
 
       cond do
         not Map.has_key?(owners, owner) ->

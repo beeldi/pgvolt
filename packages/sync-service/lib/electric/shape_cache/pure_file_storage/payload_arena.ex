@@ -35,6 +35,9 @@ defmodule Electric.ShapeCache.PureFileStorage.PayloadArena do
 
   @arena_dir "payload-arena"
   @buffer_bytes 512 * 1024
+  @default_roll_bytes 64 * 1024 * 1024
+  @pread_batch_max_refs 64
+  @pread_batch_max_bytes 256 * 1024
 
   @doc """
   The name of the arena's directory in the store's base path.
@@ -44,7 +47,18 @@ defmodule Electric.ShapeCache.PureFileStorage.PayloadArena do
 
   defmodule Writer do
     @moduledoc false
-    defstruct [:dir, :file, :gen, position: 0, buffer: [], buffer_size: 0, dirty?: false]
+    defstruct [
+      :dir,
+      :file,
+      :gen,
+      discriminator: 0,
+      roll_bytes: 64 * 1024 * 1024,
+      position: 0,
+      buffer: [],
+      buffer_size: 0,
+      dirty?: false,
+      closed_gens: []
+    ]
   end
 
   @doc """
@@ -52,22 +66,41 @@ defmodule Electric.ShapeCache.PureFileStorage.PayloadArena do
   (one per shard worker) from racing for the same generation id: the low byte of the id is
   the discriminator, the rest is a timestamp.
   """
-  @spec open_writer!(String.t(), non_neg_integer()) :: %Writer{}
-  def open_writer!(base_path, discriminator \\ 0) when discriminator in 0..255 do
+  @spec open_writer!(String.t(), non_neg_integer(), keyword()) :: %Writer{}
+  def open_writer!(base_path, discriminator \\ 0, opts \\ []) when discriminator in 0..255 do
     dir = Path.join(base_path, @arena_dir)
     File.mkdir_p!(dir)
     Utils.sync_dir!(base_path)
 
     gen = fresh_gen(dir, System.system_time(:millisecond) * 256 + discriminator)
     file = File.open!(gen_path(dir, gen), [:write, :raw, :binary])
+    roll_bytes = Keyword.get(opts, :roll_bytes, @default_roll_bytes)
 
     # `sync!/1` datasyncs a generation's bytes but never the entries naming it, and a reader
     # reaches a generation only by name, so a lost entry turns refs already published as durable
     # into dangling ones -- read as data loss on a shape whose payload bytes never left the disk.
     Utils.sync_dir!(dir)
 
-    %Writer{dir: dir, file: file, gen: gen}
+    %Writer{
+      dir: dir,
+      file: file,
+      gen: gen,
+      discriminator: discriminator,
+      roll_bytes: roll_bytes
+    }
   end
+
+  @spec close_writer!(%Writer{}) :: :ok
+  def close_writer!(%Writer{file: file}) do
+    :ok = File.close(file)
+  end
+
+  @doc false
+  @spec pop_closed_gens(%Writer{}) :: {[non_neg_integer()], %Writer{}}
+  def pop_closed_gens(%Writer{closed_gens: []} = writer), do: {[], writer}
+
+  def pop_closed_gens(%Writer{closed_gens: closed} = writer),
+    do: {Enum.reverse(closed), %{writer | closed_gens: []}}
 
   # A generation id names the file every ref pointing into it resolves through, and the wall
   # clock it is stamped from steps backwards on an NTP correction or a VM migration. A backwards
@@ -148,8 +181,9 @@ defmodule Electric.ShapeCache.PureFileStorage.PayloadArena do
   end
 
   @doc """
-  Make everything appended so far durable. Called at commit boundaries before the routing
-  decisions leave the routing process.
+  Make everything appended so far durable, and roll to a fresh generation once the current
+  file reaches `roll_bytes` so dead closed generations can be reclaimed online.
+  Called at commit boundaries before the routing decisions leave the routing process.
   """
   @spec sync!(%Writer{}) :: %Writer{}
   def sync!(%Writer{dirty?: false} = writer), do: writer
@@ -157,15 +191,38 @@ defmodule Electric.ShapeCache.PureFileStorage.PayloadArena do
   def sync!(%Writer{} = writer) do
     writer = flush(writer)
     :ok = :file.datasync(writer.file)
-    %{writer | dirty?: false}
+    maybe_roll(%{writer | dirty?: false})
+  end
+
+  defp maybe_roll(%Writer{position: position, roll_bytes: roll_bytes} = writer)
+       when position < roll_bytes,
+       do: writer
+
+  defp maybe_roll(%Writer{} = writer) do
+    File.close(writer.file)
+
+    gen = fresh_gen(writer.dir, System.system_time(:millisecond) * 256 + writer.discriminator)
+    file = File.open!(gen_path(writer.dir, gen), [:write, :raw, :binary])
+    Utils.sync_dir!(writer.dir)
+
+    %{
+      writer
+      | file: file,
+        gen: gen,
+        position: 0,
+        dirty?: false,
+        closed_gens: [writer.gen | writer.closed_gens]
+    }
   end
 
   @doc """
   Resolve ref elements of a log stream into their payload JSONs, passing inline JSONs through.
 
   Consumes elements shaped `json :: binary()` or `{:ref, ref :: binary()}` (as emitted by
-  `LogFile` extraction) and emits JSON binaries in order. Generation file handles are opened
-  lazily per stream and closed when the stream halts.
+  `LogFile` extraction) and emits JSON binaries in order. Consecutive refs pointing into the
+  same generation are batched into a single vectored `:file.pread/2` call (up to
+  `@pread_batch_max_refs` refs or `@pread_batch_max_bytes` bytes). Generation file handles
+  are opened lazily per stream and closed when the stream halts.
   """
   @spec resolve_refs(Enumerable.t(), String.t(), (String.t() -> no_return())) ::
           Enumerable.t(binary())
@@ -174,27 +231,84 @@ defmodule Electric.ShapeCache.PureFileStorage.PayloadArena do
 
     Stream.transform(
       stream,
-      fn -> %{} end,
+      fn -> {%{}, nil, [], 0, 0} end,
       fn
-        json, files when is_binary(json) ->
-          {[json], files}
+        json, {files, nil, [], 0, 0} when is_binary(json) ->
+          {[json], {files, nil, [], 0, 0}}
 
-        {:ref, ref}, files ->
+        json, acc when is_binary(json) ->
+          {resolved, {files, nil, [], 0, 0}} = flush_pread_batch(acc, dir, report_data_loss)
+          {resolved ++ [json], {files, nil, [], 0, 0}}
+
+        {:ref, ref}, {files, batch_gen, batch_rev, batch_count, batch_bytes} = acc ->
           {json_size, key_size, gen, pos, checksum, _key_checksum} = parse_ref(ref)
-          {file, files} = gen_file(files, dir, gen, report_data_loss)
+          item = {pos + key_size, json_size, pos, checksum}
 
-          case :file.pread(file, pos + key_size, json_size) do
-            {:ok, json} when byte_size(json) == json_size ->
-              verify!("payload", json, checksum, gen, pos, report_data_loss)
-              {[json], files}
+          cond do
+            batch_gen == nil ->
+              {[], {files, gen, [item], 1, json_size}}
 
-            other ->
-              report_data_loss.(
-                "dangling payload-arena ref: gen=#{gen} pos=#{pos} size=#{json_size} -> #{inspect(other)}"
-              )
+            batch_gen == gen and batch_count < @pread_batch_max_refs and
+                batch_bytes + json_size <= @pread_batch_max_bytes ->
+              {[], {files, gen, [item | batch_rev], batch_count + 1, batch_bytes + json_size}}
+
+            true ->
+              {resolved, {files, nil, [], 0, 0}} = flush_pread_batch(acc, dir, report_data_loss)
+              {resolved, {files, gen, [item], 1, json_size}}
           end
       end,
-      fn files -> Enum.each(files, fn {_gen, file} -> File.close(file) end) end
+      fn acc -> flush_pread_batch(acc, dir, report_data_loss) end,
+      fn {files, _gen, _batch, _count, _bytes} ->
+        Enum.each(files, fn {_gen, file} -> File.close(file) end)
+      end
+    )
+  end
+
+  defp flush_pread_batch({files, nil, [], 0, 0}, _dir, _report_data_loss),
+    do: {[], {files, nil, [], 0, 0}}
+
+  defp flush_pread_batch({files, gen, batch_rev, _count, _bytes}, dir, report_data_loss) do
+    {file, files} = gen_file(files, dir, gen, report_data_loss)
+    items = Enum.reverse(batch_rev)
+    locs = Enum.map(items, fn {offset, json_size, _pos, _checksum} -> {offset, json_size} end)
+
+    case :file.pread(file, locs) do
+      {:ok, results} ->
+        resolved = verify_pread_results(results, items, gen, report_data_loss, [])
+        {resolved, {files, nil, [], 0, 0}}
+
+      other ->
+        [{_offset, json_size, pos, _checksum} | _] = items
+
+        report_data_loss.(
+          "dangling payload-arena ref: gen=#{gen} pos=#{pos} size=#{json_size} -> #{inspect(other)}"
+        )
+    end
+  end
+
+  defp verify_pread_results([], [], _gen, _report_data_loss, acc), do: Enum.reverse(acc)
+
+  defp verify_pread_results(
+         [json | rest_results],
+         [{_offset, json_size, pos, checksum} | rest_items],
+         gen,
+         report_data_loss,
+         acc
+       )
+       when is_binary(json) and byte_size(json) == json_size do
+    verify!("payload", json, checksum, gen, pos, report_data_loss)
+    verify_pread_results(rest_results, rest_items, gen, report_data_loss, [json | acc])
+  end
+
+  defp verify_pread_results(
+         [other | _],
+         [{_offset, json_size, pos, _checksum} | _],
+         gen,
+         report_data_loss,
+         _acc
+       ) do
+    report_data_loss.(
+      "dangling payload-arena ref: gen=#{gen} pos=#{pos} size=#{json_size} -> #{inspect(other)}"
     )
   end
 
@@ -288,8 +402,21 @@ defmodule Electric.ShapeCache.PureFileStorage.PayloadArena do
     end
   end
 
+  @doc false
+  @spec stored_bytes(String.t(), Enumerable.t(non_neg_integer())) :: non_neg_integer()
+  def stored_bytes(base_path, gens) do
+    dir = Path.join(base_path, @arena_dir)
+
+    Enum.reduce(gens, 0, fn gen, bytes ->
+      case File.stat(gen_path(dir, gen)) do
+        {:ok, %File.Stat{size: size}} -> bytes + size
+        _ -> bytes
+      end
+    end)
+  end
+
   @doc """
-  Delete every generation not named in `keep_gens`.
+  Delete every generation not named in `keep_gens` (or protected via `active_gens`).
 
   `keep_gens` is the set of generations a surviving shape log still resolves a ref into, which the
   caller computes by scanning those logs. A generation absent from it holds only payloads no ref
@@ -298,21 +425,26 @@ defmodule Electric.ShapeCache.PureFileStorage.PayloadArena do
   generations were ever pruned and every generation that had held a payload accumulated forever.
 
   Subsumes `prune_empty_generations!/1`: an empty generation is reachable from no ref, so it is
-  never in `keep_gens`. Carries that function's safety condition unchanged -- a generation is
-  dropped only while no writer holds it open, which is why the routing process calls this from its
-  own init, before it opens this boot's writer. The caller must pass a set built from every
-  surviving log; a generation missing from an incomplete scan would be read as dead and its live
-  payloads lost, so a caller that cannot scan a log completely must not call this.
+  never in `keep_gens`. Pass `active_gens: MapSet.t()` when reclaiming online so currently-open
+  writer generations are never deleted, and optionally `only: MapSet.t()` to restrict deletion to
+  a pre-verified set of closed, consumer-durable generations.
   """
-  @spec reclaim_generations!(String.t(), MapSet.t(non_neg_integer())) :: :ok
-  def reclaim_generations!(base_path, keep_gens) do
+  @spec reclaim_generations!(String.t(), MapSet.t(non_neg_integer()), keyword()) :: :ok
+  def reclaim_generations!(base_path, keep_gens, opts \\ []) do
     dir = Path.join(base_path, @arena_dir)
+    active_gens = Keyword.get(opts, :active_gens, MapSet.new())
+    only = Keyword.get(opts, :only)
+    protected = MapSet.union(keep_gens, active_gens)
 
     with {:ok, entries} <- File.ls(dir) do
       Enum.each(entries, fn entry ->
         case Integer.parse(entry) do
           {gen, ".bin"} ->
-            if not MapSet.member?(keep_gens, gen), do: File.rm(Path.join(dir, entry))
+            eligible? = is_nil(only) or MapSet.member?(only, gen)
+
+            if eligible? and not MapSet.member?(protected, gen) do
+              File.rm(Path.join(dir, entry))
+            end
 
           _ ->
             :ok

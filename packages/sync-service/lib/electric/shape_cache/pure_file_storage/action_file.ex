@@ -35,25 +35,35 @@ defmodule Electric.ShapeCache.PureFileStorage.ActionFile do
 
   def create_from_key_index(key_index_path, action_file_path)
       when is_binary(key_index_path) and is_binary(action_file_path) do
-    KeyIndex.stream_for_actions(key_index_path)
-    |> Stream.chunk_by(&elem(&1, 0))
-    |> Stream.map(fn chunk ->
-      # Chunk contains all operations for a given key in order
+    file = File.open!(action_file_path, [:write, :raw, :delayed_write])
 
-      chunk
-      |> Enum.chunk_by(&elem(&1, 3))
-      |> Enum.map(fn
-        # Keep any single operation, since inserts/deletes won't be duplicated, and one update can't be compacted
-        [{_, label, offset, _, entry_start, _}] ->
-          base_entry(offset, label, entry_start, :keep)
+    try do
+      KeyIndex.stream_for_actions(key_index_path)
+      |> Stream.chunk_by(&elem(&1, 0))
+      |> Enum.each(fn chunk ->
+        # Chunk contains all operations for a given key in order
+        entries =
+          chunk
+          |> Enum.chunk_by(&elem(&1, 3))
+          |> Enum.map(fn
+            # Keep any single operation, since inserts/deletes won't be duplicated, and one update can't be compacted
+            [{_, label, offset, _, entry_start, _}] ->
+              base_entry(offset, label, entry_start, :keep)
 
-        # If more than one, then it's definitely an update
-        updates ->
-          updates_to_actions(updates)
+            # If more than one, then it's definitely an update
+            updates ->
+              updates_to_actions(updates)
+          end)
+
+        IO.binwrite(file, entries)
       end)
-    end)
-    |> Stream.into(File.stream!(action_file_path, [:delayed_write]))
-    |> Stream.run()
+    rescue
+      e ->
+        _ = File.close(file)
+        reraise e, __STACKTRACE__
+    end
+
+    :ok = File.close(file)
 
     :ok =
       :file_sorter.sort([to_charlist(action_file_path)], to_charlist(action_file_path),

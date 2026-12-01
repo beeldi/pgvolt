@@ -171,6 +171,103 @@ defmodule Electric.Client.Fetch.HTTPTest do
       assert {:error, %Req.DecompressError{format: :gzip}} =
                Fetch.HTTP.fetch(request, compressed_within(8192))
     end
+
+    test "streams multi-chunk bodies into a binary before decoding", %{
+      bypass: bypass,
+      request: request
+    } do
+      chunks =
+        ["["] ++
+          Enum.intersperse(
+            for(i <- 1..200, do: ~s({"id":"#{i}","firmId":"#{rem(i, 5) + 1}"})),
+            ","
+          ) ++ ["]"]
+
+      Bypass.expect(bypass, "GET", "/v1/shape", fn conn ->
+        conn =
+          conn
+          |> Plug.Conn.put_resp_content_type("application/json")
+          |> Plug.Conn.send_chunked(200)
+
+        Enum.reduce(chunks, conn, fn chunk, conn ->
+          {:ok, conn} = Plug.Conn.chunk(conn, chunk)
+          conn
+        end)
+      end)
+
+      assert {:ok, %Fetch.Response{status: 200, body: rows}} =
+               Fetch.HTTP.fetch(request, max_response_bytes: 1_000_000)
+
+      assert length(rows) == 200
+      assert hd(rows) == %{"id" => "1", "firmId" => "2"}
+      assert List.last(rows) == %{"id" => "200", "firmId" => "1"}
+    end
+
+    test "accumulates chunks in O(N) without quadratic binary copying", %{request: request} do
+      req = Fetch.HTTP.build_request(request, max_response_bytes: 4 * 1024 * 1024)
+      chunk = :binary.copy("a", 4096)
+      chunks = List.duplicate(chunk, 300)
+      parent = self()
+
+      spawn_link(fn ->
+        initial = {req, Req.Response.new(status: 200, body: "")}
+
+        {acc_states, {_req, resp}} =
+          Enum.map_reduce(chunks, initial, fn data, acc ->
+            {:cont, next} = req.into.({:data, data}, acc)
+            {next, next}
+          end)
+
+        {:binary, binaries} = Process.info(self(), :binary)
+
+        unique_bytes =
+          binaries |> Enum.uniq_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+
+        {_req, finalized} =
+          Enum.reduce(req.response_steps, {req, resp}, fn
+            {:decode_body, _}, acc -> acc
+            {_name, step}, acc -> step.(acc)
+          end)
+
+        send(parent, {:result, unique_bytes, finalized.body, length(acc_states)})
+      end)
+
+      assert_receive {:result, unique_bytes, body, 300}, 5_000
+      assert is_binary(body)
+      assert byte_size(body) == 300 * 4096
+      # Re-concatenating 300 x 4KB copies into a growing >2MB binary during `into`;
+      # O(N) iodata accumulation keeps references to the original chunk binaries only.
+      assert unique_bytes < 64 * 1024
+    end
+
+    test "guards max_response_bytes before appending an oversized chunk and does not retry a 503 over the limit",
+         %{bypass: bypass, request: request} do
+      req = Fetch.HTTP.build_request(request, max_response_bytes: 1024)
+
+      {:cont, state} =
+        req.into.({:data, :binary.copy("a", 512)}, {req, Req.Response.new(status: 200, body: "")})
+
+      {:halt, {_req, halted_resp}} = req.into.({:data, :binary.copy("b", 1024)}, state)
+      assert halted_resp.body == ""
+
+      counter = :counters.new(1, [])
+
+      Bypass.expect(bypass, "GET", "/v1/shape", fn conn ->
+        :counters.add(counter, 1, 1)
+
+        conn
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.send_resp(503, json_of_size(2048))
+      end)
+
+      assert {:error, %Fetch.HTTP.ResponseTooLargeError{max_bytes: 1024}} =
+               Fetch.HTTP.fetch(request,
+                 max_response_bytes: 1024,
+                 request: [retry_delay: 1, max_retries: 2]
+               )
+
+      assert :counters.get(counter, 1) == 1
+    end
   end
 
   describe "build_request/2" do
@@ -309,12 +406,14 @@ defmodule Electric.Client.Fetch.HTTPTest do
     end
 
     test "waits as long as a 503 asks for" do
-      assert {:delay, 7_000} = retry_decision(build(), response(503, "7"))
+      assert {:delay, delay} = retry_decision(build(), response(503, "7"))
+      assert delay in 7_000..7_700
     end
 
     test "waits as long as other retryable statuses ask for" do
       for status <- Fetch.HTTP.transient_status_codes() do
-        assert {:delay, 3_000} = retry_decision(build(), response(status, "3"))
+        assert {:delay, delay} = retry_decision(build(), response(status, "3"))
+        assert delay in 3_000..3_300
       end
     end
 
@@ -336,16 +435,76 @@ defmodule Electric.Client.Fetch.HTTPTest do
       end
     end
 
-    test "waits at most an hour, however much the server asks for" do
+    test "waits at most an hour plus bounded jitter, however much the server asks for" do
       request = build(timeout: :infinity)
 
-      assert {:delay, 3_600_000} = retry_decision(request, response(503, "86400"))
-      assert {:delay, 3_600_000} = retry_decision(request, response(503, "99999999999999999999"))
+      assert {:delay, delay1} = retry_decision(request, response(503, "86400"))
+      assert delay1 in 3_600_000..3_605_000
+
+      assert {:delay, delay2} = retry_decision(request, response(503, "99999999999999999999"))
+      assert delay2 in 3_600_000..3_605_000
     end
 
     test "gives up instead of waiting past the request timeout" do
       assert retry_decision(build(timeout: 30), response(503, "60")) == false
-      assert {:delay, 10_000} = retry_decision(build(timeout: 30), response(503, "10"))
+      assert {:delay, delay} = retry_decision(build(timeout: 30), response(503, "10"))
+      assert delay in 10_000..11_000
+    end
+
+    test "adds bounded positive jitter (up to 10%, capped at 5s) on top of Retry-After" do
+      request = build()
+
+      short_delays =
+        for _ <- 1..50 do
+          {:delay, delay} = retry_decision(request, response(503, "7"))
+          delay
+        end
+
+      assert Enum.all?(short_delays, &(&1 in 7_000..7_700))
+      assert Enum.any?(short_delays, &(&1 > 7_000))
+      assert length(Enum.uniq(short_delays)) > 1
+
+      capped_delays =
+        for _ <- 1..50 do
+          {:delay, delay} = retry_decision(request, response(503, "60"))
+          delay
+        end
+
+      assert Enum.all?(capped_delays, &(&1 in 60_000..65_000))
+      assert Enum.any?(capped_delays, &(&1 > 60_000))
+      assert length(Enum.uniq(capped_delays)) > 1
+    end
+
+    test "clamps retry backoff exponent so huge retry counts do not allocate bignums" do
+      base_req =
+        %Fetch.Request{
+          endpoint: URI.new!("http://localhost:3000/v1/shape"),
+          authenticated: true
+        }
+        |> Fetch.HTTP.build_request(timeout: :infinity)
+
+      resp = Req.Response.new(status: 503)
+
+      for n <- 0..6 do
+        req = Req.Request.put_private(base_req, :req_retry_count, n)
+        assert {:delay, delay} = retry_decision(req, resp)
+        assert delay in 1..min(32_000, Integer.pow(2, n) * 1000)
+      end
+
+      parent = self()
+
+      for n <- [1_000_000, 10_000_000] do
+        {pid, ref} =
+          spawn_monitor(fn ->
+            Process.flag(:max_heap_size, %{size: 65_536, kill: true, error_logger: false})
+            req = Req.Request.put_private(base_req, :req_retry_count, n)
+            send(parent, {:delay, n, retry_decision(req, resp)})
+          end)
+
+        assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
+        assert_receive {:delay, ^n, {:delay, delay}}
+        assert delay in 1..32_000
+      end
     end
 
     test "does not retry a response that is not transient" do

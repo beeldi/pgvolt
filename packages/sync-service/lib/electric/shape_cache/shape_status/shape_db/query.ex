@@ -26,12 +26,12 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.Query do
     list_encoded_shapes_page: @encoded_shapes_page,
     list_encoded_shapes_page_after:
       String.replace(@encoded_shapes_page, "/* after */", "WHERE s.handle > ?2"),
-    # Both indexes hold every column they are asked for, so no shape is read. Going through the
-    # table instead walks each row past its `shape` blob to reach the two columns behind it: the
-    # whole table, read in handle order.
+    # Both indexes hold every column they are asked for, so no shape is read. Because `shapes` is
+    # `WITHOUT ROWID` with `PRIMARY KEY (handle)`, `shapes_comparable_idx` includes `handle` in its
+    # entries and covers `(comparable, handle)` directly.
     list_shape_meta: """
     SELECT s.handle, s.comparable, incomplete.handle IS NULL
-    FROM shapes AS s INDEXED BY shapes_comparable_cover_idx
+    FROM shapes AS s INDEXED BY shapes_comparable_idx
     LEFT JOIN shapes AS incomplete INDEXED BY shapes_snapshot_idx
       ON incomplete.snapshot_complete = 0 AND incomplete.handle = s.handle
     """,
@@ -57,7 +57,8 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.Query do
   @write_queries Keyword.merge(
                    [
                      insert_shape: """
-                     INSERT INTO shapes (handle, shape, comparable, hash) VALUES (?1, ?2, ?3, ?4)
+                     INSERT INTO shapes (handle, shape, comparable, hash, source_positions)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
                      """,
                      insert_relation: """
                      INSERT INTO relations (handle, oid) VALUES (?1, ?2)
@@ -75,7 +76,12 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.Query do
                      UPDATE shapes SET snapshot_complete = 1 WHERE handle = ?1
                      """,
                      select_invalid: """
-                     SELECT handle, shape, snapshot_complete FROM shapes ORDER BY handle
+                     SELECT handle FROM shapes INDEXED BY shapes_snapshot_idx
+                     WHERE snapshot_complete = 0
+                     UNION
+                     SELECT handle FROM shapes INDEXED BY shapes_full_xid_idx
+                     WHERE source_positions = 1
+                     ORDER BY handle
                      """,
                      select_incomplete: """
                      SELECT handle FROM shapes INDEXED BY shapes_snapshot_idx
@@ -159,12 +165,16 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.Query do
       increment_counter: increment_counter
     } = stmts
 
+    source_positions =
+      if Map.get(shape, :source_positions, :legacy) == :full_xid, do: 1, else: 0
+
     with {:ok, 1} <-
            modify(conn, insert_shape, [
              {:blob, shape_handle},
              {:blob, term_to_binary(shape)},
              {:blob, comparable_to_binary(comparable_shape)},
-             shape_hash
+             shape_hash,
+             source_positions
            ]),
          :ok <- increment_counter(conn, increment_counter, 1),
          :ok <-
@@ -281,9 +291,9 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.Query do
     end
   end
 
-  # With full-xid positions enabled no stored shape is unsupported, which leaves the snapshot flag,
-  # and `shapes_snapshot_idx` answers that without reading a shape. The general statement below
-  # hands every stored shape to the caller at once.
+  # With full-xid positions enabled no stored shape is unsupported, which leaves the snapshot flag.
+  # With it disabled, `shapes_full_xid_idx` finds full-xid shapes alongside incomplete ones without
+  # reading or deserializing any shape blobs.
   def select_invalid(
         %Conn{conn: conn, stmts: %{select_incomplete: select_incomplete}},
         true = _full_xid_enabled?
@@ -295,16 +305,7 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.Query do
         %Conn{conn: conn, stmts: %{select_invalid: select_invalid}},
         false = _full_xid_enabled?
       ) do
-    with {:ok, handles} <-
-           fetch_all(conn, select_invalid, [], fn [handle, serialized_shape, complete] ->
-             unsupported? =
-               Map.get(:erlang.binary_to_term(serialized_shape), :source_positions, :legacy) ==
-                 :full_xid
-
-             if complete == 0 or unsupported?, do: handle, else: nil
-           end) do
-      {:ok, Enum.reject(handles, &is_nil/1)}
-    end
+    fetch_all(conn, select_invalid, [], fn [handle] -> handle end)
   end
 
   def list_shape_stream(%Conn{conn: conn, stmts: %{list_shapes: stmt}}) do
@@ -434,8 +435,7 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.Query do
 
   # A shape is stored compressed. Its blob is mostly its where clause's tree, whose atoms the
   # external format writes out in full each time: on the bench's shapes, 10.5 KB as is, 1.4 KB
-  # compressed. The store's file holds each blob twice, in the table and in
-  # `shapes_handle_cover_idx`, which a boot reads through in its read-ahead and walks in its
+  # compressed, reducing what a boot reads through in its read-ahead and walks in its
   # integrity check. `binary_to_term/1` reads either form, so the rows stored before are read as
   # they are, and an image from before reads the rows stored now.
   defp term_to_binary(term), do: :erlang.term_to_binary(term, [:deterministic, compressed: 1])

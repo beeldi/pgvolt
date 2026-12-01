@@ -70,7 +70,8 @@ defmodule Electric.StackConfig do
 
     tab = table(stack_id)
     :ets.new(tab, [:public, :named_table, :set, read_concurrency: true])
-    :ets.insert(tab, seed_config)
+    :ets.insert(tab, [{:params_cache_schema_epoch, 0} | seed_config])
+    Electric.Shapes.Api.Params.init_cache(stack_id)
 
     {:ok, nil}
   end

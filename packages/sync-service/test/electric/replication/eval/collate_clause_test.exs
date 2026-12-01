@@ -3,11 +3,83 @@ defmodule Electric.Replication.Eval.CollateClauseTest do
 
   alias Electric.Replication.Eval.Parser
   alias Electric.Replication.Eval.Runner
+  alias Electric.Replication.Eval.Expr
 
   defp matches?(query, record) do
     query
     |> Parser.parse_and_validate_expression!(refs: %{["x"] => :text})
     |> Runner.execute_for_record(record)
+  end
+
+  describe "ordering in a new shape" do
+    @refs %{["x"] => :text}
+
+    for query <- [
+          "x < 'm'",
+          "x <= 'm'",
+          "x > 'm'",
+          "x >= 'm'",
+          "x BETWEEN 'a' AND 'z'",
+          "x NOT BETWEEN SYMMETRIC 'a' AND 'z'",
+          "greatest(x, 'a') = 'm'",
+          "least(x, 'z') = 'm'",
+          "x < ANY(ARRAY['m', 'z'])",
+          "x > ALL(ARRAY['a', 'b'])"
+        ] do
+      test "requires byte order for #{query}" do
+        assert {:error, message} =
+                 Parser.parse_and_validate_expression(unquote(query), refs: @refs)
+
+        assert message =~ ~s|add COLLATE "C" to the column|
+      end
+    end
+
+    test "distinguishes inherited column collations from the database default" do
+      refs = %{["x"] => :varchar, ["y"] => :text}
+
+      opts = [
+        refs: refs,
+        collations: %{["x"] => false, ["y"] => nil},
+        default_collation_byte_order?: true
+      ]
+
+      assert {:error, _} = Parser.parse_and_validate_expression("coalesce(x, y) > 'a'", opts)
+      assert {:ok, _} = Parser.parse_and_validate_expression("y > 'a'", opts)
+
+      assert {:ok, _} =
+               Parser.parse_and_validate_expression(~s|coalesce(x COLLATE "C", y) > 'a'|, opts)
+    end
+
+    test "a clause keeps the same tree whether or not the collations were known" do
+      query = ~s|x COLLATE "C" >= 'a' AND y > 'b' AND x = 'c'|
+      refs = %{["x"] => :text, ["y"] => :text}
+
+      created =
+        Parser.parse_and_validate_expression!(query,
+          refs: refs,
+          collations: %{["x"] => false, ["y"] => true}
+        )
+
+      restored = Parser.parse_and_validate_expression!(query, refs: refs, validate_live?: false)
+
+      assert created.eval == restored.eval
+    end
+
+    test "accepts unaffected operations and can reload an existing unpinned filter" do
+      query = "x > 'a'"
+      assert {:error, _} = Parser.parse_and_validate_expression(query, refs: @refs)
+
+      assert {:ok, %Expr{}} =
+               Expr.from_json_safe(%{
+                 "query" => query,
+                 "used_refs" => [[["x"], "text"]],
+                 "version" => 1
+               })
+
+      for predicate <- ["x = 'a'", "x IN ('a', 'b')", "x LIKE 'a%'", "x IS NULL"] do
+        assert {:ok, _} = Parser.parse_and_validate_expression(predicate, refs: @refs)
+      end
+    end
   end
 
   # Measured on postgres:17 with datcollate=en_US.utf8:

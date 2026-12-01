@@ -502,11 +502,12 @@ Enable `ELECTRIC_SHAPE_DB_EXCLUSIVE_MODE` and set `ELECTRIC_SHAPE_DB_STORAGE_DIR
 
 <EnvVarConfig
     name="ELECTRIC_SHAPE_DB_SYNCHRONOUS"
-    defaultValue="OFF"
-    example="NORMAL">
+    defaultValue="NORMAL"
+    example="OFF">
 
 The value of the [`synchronous` PRAGMA](https://sqlite.org/pragma.html#pragma_synchronous) set on every connection to the shape db.
 
+Changed by this fork from upstream's `OFF` to `NORMAL`, so SQLite syncs the WAL at checkpoints and protects the shape catalog against corruption on an abrupt host crash. Set `OFF` explicitly to restore upstream's unsynced behaviour.
 
 </EnvVarConfig>
 
@@ -812,7 +813,7 @@ Default: `1`. Routes changes to shapes across this many router workers instead o
     defaultValue="false"
     example="true">
 
-Default: `false`. Moves the preparation of shared changes from the log collector onto the router workers. Requires `ELECTRIC_SHARED_CONVERSION` and `ELECTRIC_ROUTER_SHARDS` of 2 or more, and logs a warning and stays off otherwise.
+Default: `false`. Moves the preparation of shared changes from the log collector onto the router workers. Requires `ELECTRIC_SHARED_CONVERSION` and `ELECTRIC_ROUTER_SHARDS` of 2 or more, and logs a warning and stays off otherwise. When `ELECTRIC_SHARED_PAYLOAD_ARENA` is also enabled, preparation stays on the collector so each change is encoded and written once to a single arena writer; without the arena, fan-out classes spanning multiple shards are prepared once on the collector while single-shard classes prepare on their worker.
 
 </EnvVarConfig>
 
@@ -1025,6 +1026,19 @@ Available levels, in the order of increasing verbosity:
 Enable or disable ANSI coloring of Electric's log output.
 
 By default, coloring is enabled when Electric's stdout is connected to a terminal. This may be undesirable in certain runtime environments, such as AWS which displays ANSI color codes using escape sequences and may incorrectly split log entries into multiple lines.
+
+</EnvVarConfig>
+
+### ELECTRIC_LOG_FORMAT
+
+<EnvVarConfig
+    name="ELECTRIC_LOG_FORMAT"
+    defaultValue="text"
+    example="json">
+
+Added by this fork. Format of Electric's log output: `text` (default) or `json`.
+
+When set to `json`, emits single-line structured JSON entries (`severity`, `message`, `time`, plus non-nil logger metadata) with ANSI color codes stripped. Any other value fails boot.
 
 </EnvVarConfig>
 

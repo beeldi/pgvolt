@@ -225,6 +225,9 @@ defmodule Electric.Replication.ShapeLogCollectorRestoreTest do
          persistent_kv: ctx.persistent_kv,
          router_shards: 2,
          shared_conversion: true,
+         # Keep worker preparation active under env runs that enable the payload arena,
+         # so restore exercises shard-worker shape registration and sync.
+         shared_payload_arena: false,
          worker_prepare: true
        ]},
       restart: :temporary

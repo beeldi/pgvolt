@@ -80,6 +80,39 @@ defmodule Electric.ConfigTest do
     end
   end
 
+  test "runtime config switches :default_formatter to JsonFormatter when ELECTRIC_LOG_FORMAT=json" do
+    original_format = System.get_env("ELECTRIC_LOG_FORMAT")
+    original_colors = System.get_env("ELECTRIC_LOG_COLORS")
+
+    on_exit(fn ->
+      set_env("ELECTRIC_LOG_FORMAT", original_format)
+      set_env("ELECTRIC_LOG_COLORS", original_colors)
+    end)
+
+    set_env("ELECTRIC_LOG_FORMAT", nil)
+    set_env("ELECTRIC_LOG_COLORS", "true")
+    text_cfg = Config.Reader.read!("config/runtime.exs", env: :test, target: Mix.target())
+
+    assert get_in(text_cfg, [:logger, :default_formatter, :format]) ==
+             "\n$time $metadata[$level] $message\n"
+
+    assert get_in(text_cfg, [:logger, :default_formatter, :colors]) == [enabled: true]
+
+    set_env("ELECTRIC_LOG_FORMAT", "json")
+    json_cfg = Config.Reader.read!("config/runtime.exs", env: :test, target: Mix.target())
+
+    assert get_in(json_cfg, [:logger, :default_formatter, :format]) ==
+             {Electric.Logger.JsonFormatter, :format}
+
+    assert get_in(json_cfg, [:logger, :default_formatter, :colors]) == [enabled: false]
+
+    set_env("ELECTRIC_LOG_FORMAT", "yaml")
+
+    assert_raise RuntimeError, ~r/ELECTRIC_LOG_FORMAT.*invalid log format/, fn ->
+      Config.Reader.read!("config/runtime.exs", env: :test, target: Mix.target())
+    end
+  end
+
   defp runtime_option(variable, key) do
     original = System.get_env(variable)
     on_exit(fn -> set_env(variable, original) end)
@@ -151,10 +184,20 @@ defmodule Electric.ConfigTest do
       [{Bandit, default_opts}] = Electric.Application.api_server([])
       refute Keyword.has_key?(default_opts, :http_options)
 
+      probe = "sensitive_probe_value"
+      {default_resp, default_log} = drive_bandit_error(default_opts, probe)
+      assert default_resp =~ "500"
+      assert default_log =~ probe
+
       Application.put_env(:electric, :telemetry_redact_request_values?, true)
       on_exit(fn -> Application.delete_env(:electric, :telemetry_redact_request_values?) end)
       [{Bandit, bandit_opts}] = Electric.Application.api_server([])
       assert bandit_opts[:http_options][:log_exceptions_with_status_codes] == []
+
+      {redacted_resp, redacted_log} = drive_bandit_error(bandit_opts, probe)
+      assert redacted_resp =~ "500"
+      refute redacted_log =~ probe
+      refute redacted_log =~ "controlled error"
     end
 
     test "api_server/1 limits the HTTP/2 reset-stream rate by default" do
@@ -559,6 +602,52 @@ defmodule Electric.ConfigTest do
                )
 
       assert message =~ ~s(invalid "sslmode" value)
+    end
+  end
+
+  defmodule RaisingPlug do
+    @behaviour Plug
+    def init(opts), do: opts
+    def call(conn, _opts), do: raise("controlled error: #{conn.query_string}")
+  end
+
+  defp drive_bandit_error(bandit_opts, probe) do
+    id = {__MODULE__, make_ref()}
+
+    opts =
+      bandit_opts
+      |> Keyword.merge(plug: RaisingPlug, port: 0, ip: :loopback, startup_log: false)
+      |> Keyword.put(:thousand_island_options, [])
+
+    pid = start_supervised!({Bandit, opts}, id: id)
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(pid)
+
+    {response, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        {:ok, socket} =
+          :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false], 5_000)
+
+        try do
+          :ok =
+            :gen_tcp.send(
+              socket,
+              "GET /v1/shape?where=#{probe} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+
+          recv_all(socket, [])
+        after
+          :gen_tcp.close(socket)
+        end
+      end)
+
+    :ok = stop_supervised(id)
+    {response, log}
+  end
+
+  defp recv_all(socket, acc) do
+    case :gen_tcp.recv(socket, 0, 5_000) do
+      {:ok, chunk} -> recv_all(socket, [chunk | acc])
+      {:error, :closed} -> acc |> Enum.reverse() |> IO.iodata_to_binary()
     end
   end
 end

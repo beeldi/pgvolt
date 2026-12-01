@@ -134,6 +134,129 @@ defmodule Electric.Replication.ShapeLogCollectorArenaReclaimTest do
     assert log =~ "lists none of payload-arena"
   end
 
+  test "reclaims unreferenced rolled arena generations online while protecting the active generation",
+       ctx do
+    with_lsn_tracker(ctx)
+
+    Repatch.patch(
+      Electric.Shapes.ConsumerRegistry,
+      :publish,
+      [mode: :shared],
+      fn events, _state -> {%{}, Map.new(events, fn {h, _} -> {h, self()} end)} end
+    )
+
+    Support.TestUtils.activate_mocks_for_descendant_procs(ShapeLogCollector)
+    {PureFileStorage, %{base_path: base_path}} = ctx.storage
+    arena_dir = Path.join(base_path, "payload-arena")
+
+    boot_collector(ctx,
+      payload_arena_reclaim_min_bytes: 1,
+      payload_arena_roll_bytes: 16
+    )
+
+    collector_state = :sys.get_state(ShapeLogCollector.name(ctx.stack_id))
+    initial_gen = collector_state.event_router.payload_arena.gen
+    assert File.exists?(Path.join(arena_dir, "#{initial_gen}.bin"))
+
+    # Add two shapes in the same fan-out class and roll the arena on commit.
+    shape1 = Shape.new!("items", inspector: @inspector, where: "id = 1")
+    shape2 = Shape.new!("items", inspector: @inspector, where: "id = 1 OR id = 2")
+    :ok = ShapeLogCollector.add_shape(ctx.stack_id, "h-online-1", shape1, :create)
+    :ok = ShapeLogCollector.add_shape(ctx.stack_id, "h-online-2", shape2, :create)
+    :ok = ShapeLogCollector.mark_as_ready(ctx.stack_id)
+
+    lsn = Electric.Postgres.Lsn.from_integer(100)
+
+    change = %Electric.Replication.Changes.NewRecord{
+      relation: {"public", "items"},
+      record: %{"id" => "1", "value" => String.duplicate("v", 64)},
+      log_offset: LogOffset.new(lsn, 0)
+    }
+
+    txn = Support.TestUtils.complete_txn_fragment(10, lsn, [change])
+    :ok = ShapeLogCollector.handle_event(txn, ctx.stack_id)
+
+    after_roll = :sys.get_state(ShapeLogCollector.name(ctx.stack_id))
+    active_gen = after_roll.event_router.payload_arena.gen
+    assert active_gen > initial_gen
+    assert File.exists?(Path.join(arena_dir, "#{initial_gen}.bin"))
+    assert File.exists?(Path.join(arena_dir, "#{active_gen}.bin"))
+
+    # Remove the shapes and advance consumer flush past the rolled LSN so online GC runs.
+    :ok = ShapeLogCollector.remove_shape(ctx.stack_id, "h-online-1")
+    :ok = ShapeLogCollector.remove_shape(ctx.stack_id, "h-online-2")
+    ShapeLogCollector.notify_flushed(ctx.stack_id, "h-online-1", LogOffset.new(lsn, 0))
+    ShapeLogCollector.notify_flushed(ctx.stack_id, "h-online-2", LogOffset.new(lsn, 0))
+
+    # Trigger online arena reclaim check and verify closed unreferenced gen is deleted while
+    # the active open generation is protected.
+    send(GenServer.whereis(ShapeLogCollector.name(ctx.stack_id)), :check_stalled_flushes)
+
+    Support.TestUtils.wait_until(fn ->
+      not File.exists?(Path.join(arena_dir, "#{initial_gen}.bin"))
+    end)
+
+    assert File.exists?(Path.join(arena_dir, "#{active_gen}.bin"))
+  end
+
+  test "PayloadArena.resolve_refs reads consecutive same-generation refs in one vectored :file.pread/2 call",
+       ctx do
+    {PureFileStorage, %{base_path: base_path}} = ctx.storage
+    writer = PayloadArena.open_writer!(base_path, 9)
+
+    {refs, writer} =
+      Enum.map_reduce(1..10, writer, fn i, writer ->
+        json = ~s|{"row":#{i}}|
+        {writer, ref} = PayloadArena.append!(writer, "k-#{i}", json)
+        {{ref, json}, writer}
+      end)
+
+    PayloadArena.sync!(writer)
+
+    parent = self()
+
+    tracer =
+      spawn_link(fn ->
+        collect = fn collect, vectored, single ->
+          receive do
+            {:trace, _, :call, {:file, :pread, [_, _]}} ->
+              collect.(collect, vectored + 1, single)
+
+            {:trace, _, :call, {:file, :pread, [_, _, _]}} ->
+              collect.(collect, vectored, single + 1)
+
+            :done ->
+              send(parent, {:pread_counts, vectored, single})
+          end
+        end
+
+        collect.(collect, 0, 0)
+      end)
+
+    :erlang.trace(self(), true, [:call, {:tracer, tracer}])
+    :erlang.trace_pattern({:file, :pread, 2}, true, [:local])
+    :erlang.trace_pattern({:file, :pread, 3}, true, [:local])
+
+    try do
+      result =
+        refs
+        |> Enum.map(fn {ref, _} -> {:ref, ref} end)
+        |> PayloadArena.resolve_refs(base_path)
+        |> Enum.to_list()
+
+      assert result == Enum.map(refs, &elem(&1, 1))
+    after
+      :erlang.trace(self(), false, [:call])
+      :erlang.trace_pattern({:file, :pread, 2}, false, [:local])
+      :erlang.trace_pattern({:file, :pread, 3}, false, [:local])
+    end
+
+    send(tracer, :done)
+    assert_receive {:pread_counts, vectored, single}
+    assert single == 0
+    assert vectored == 1
+  end
+
   defp boot_collector(ctx, opts \\ []) do
     start_supervised!(
       {ShapeLogCollector.Supervisor,

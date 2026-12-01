@@ -762,9 +762,22 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDbTest do
 
     test "dead-lettering a failed :remove retires its tombstone and pending-count bookkeeping",
          ctx do
-      # in a batch that keeps raising (a full disk, a corrupt db), one failed flush short of the cap.
+      # a removal whose own DELETE keeps raising, one failed flush short of the cap.
       ops_table = WriteBuffer.operations_table_name(ctx.stack_id)
       handle = "handle-stuck"
+      shape = Shape.new!("items", inspector: @stub_inspector)
+
+      {:ok, _hash} = ShapeDb.add_shape(ctx.stack_id, shape, handle)
+      :ok = WriteBuffer.flush_sync(ctx.stack_id)
+
+      {:ok, path} = ShapeDb.Connection.db_path(storage_dir: ctx.tmp_dir)
+      {:ok, other} = ShapeDb.Sqlite3.open(path, [])
+
+      :ok =
+        ShapeDb.Connection.execute(other, """
+        CREATE TRIGGER refuse_delete BEFORE DELETE ON shapes
+        BEGIN SELECT RAISE(ABORT, 'refused'); END
+        """)
 
       :ok = WriteBuffer.remove_shape(ctx.stack_id, handle)
       assert WriteBuffer.is_tombstoned?(ctx.stack_id, handle)
@@ -773,19 +786,97 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDbTest do
       [[remove_ts]] = :ets.match(ops_table, {:"$1", {:remove, handle}, :_, :_})
       true = :ets.update_element(ops_table, remove_ts, {4, WriteBuffer.max_flush_attempts() - 1})
 
-      true =
-        :ets.insert(
-          ops_table,
-          {WriteBuffer.op_key(), {:poison, "handle-poison"}, false,
-           WriteBuffer.max_flush_attempts() - 1}
-        )
-
       {_result, log} = with_log(fn -> WriteBuffer.flush_sync(ctx.stack_id) end)
+
+      :ok = ShapeDb.Connection.execute(other, "DROP TRIGGER refuse_delete")
+      :ok = ShapeDb.Connection.close(other)
 
       assert log =~ "dead-lettered"
       assert 0 = WriteBuffer.pending_operations_count(ctx.stack_id)
       refute WriteBuffer.is_tombstoned?(ctx.stack_id, handle)
       assert 0 = WriteBuffer.pending_count_diff(ctx.stack_id)
+    end
+
+    test "isolates a poison-pill entry so healthy entries in the same batch commit immediately",
+         ctx do
+      ops_table = WriteBuffer.operations_table_name(ctx.stack_id)
+
+      healthy =
+        for n <- 1..3 do
+          shape = Shape.new!("items", inspector: @stub_inspector, where: "id = #{n}")
+          handle = "handle-healthy-#{n}"
+          {:ok, _hash} = ShapeDb.add_shape(ctx.stack_id, shape, handle)
+          {handle, shape}
+        end
+
+      poison_ts = WriteBuffer.op_key()
+      true = :ets.insert(ops_table, {poison_ts, {:poison, "handle-poison"}, false, 0})
+      assert 4 = WriteBuffer.pending_operations_count(ctx.stack_id)
+
+      {{:error, _reason}, _log} = with_log(fn -> WriteBuffer.flush_sync(ctx.stack_id) end)
+
+      # All healthy entries committed immediately; only the poison entry remains at attempt 1.
+      assert [{^poison_ts, {:poison, "handle-poison"}, false, 1}] = :ets.tab2list(ops_table)
+      assert 1 = WriteBuffer.pending_operations_count(ctx.stack_id)
+      assert {:ok, 3} = ShapeDb.count_shapes(ctx.stack_id)
+
+      for {handle, shape} <- healthy do
+        assert {:ok, ^shape} = ShapeDb.shape_for_handle(ctx.stack_id, handle)
+      end
+
+      # One step short of the cap, only the poison entry dead-letters while healthy shapes remain.
+      true =
+        :ets.update_element(ops_table, poison_ts, {4, WriteBuffer.max_flush_attempts() - 1})
+
+      {_result, log} = with_log(fn -> WriteBuffer.flush_sync(ctx.stack_id) end)
+      assert log =~ "dead-lettered"
+      assert 0 = WriteBuffer.pending_operations_count(ctx.stack_id)
+      assert {:ok, 3} = ShapeDb.count_shapes(ctx.stack_id)
+    end
+
+    test "defers subsequent ops for a failing handle without burning their attempts during isolation",
+         ctx do
+      ops_table = WriteBuffer.operations_table_name(ctx.stack_id)
+      dup_shape = Shape.new!("items", inspector: @stub_inspector, where: "id = 1")
+      good_shape = Shape.new!("items", inspector: @stub_inspector, where: "id = 2")
+
+      {:ok, _} = ShapeDb.add_shape(ctx.stack_id, dup_shape, "handle-existing")
+      :ok = WriteBuffer.flush_sync(ctx.stack_id)
+
+      # Queue a duplicate-comparable add that will violate UNIQUE(comparable), followed by
+      # mark_snapshot_complete for the same handle and an unrelated healthy add.
+      comparable = Shape.comparable(dup_shape)
+      hash = Shape.hash(dup_shape)
+      relations = Shape.list_relations(dup_shape)
+
+      :ok =
+        WriteBuffer.add_shape(ctx.stack_id, "handle-dup", dup_shape, comparable, hash, relations)
+
+      :ok = WriteBuffer.queue_snapshot_complete(ctx.stack_id, "handle-dup")
+      {:ok, _} = ShapeDb.add_shape(ctx.stack_id, good_shape, "handle-good")
+
+      {{:error, _reason}, _log} = with_log(fn -> WriteBuffer.flush_sync(ctx.stack_id) end)
+
+      # The unrelated healthy add committed immediately (2 rows in SQLite + 1 pending dup add = 3).
+      assert {:ok, ^good_shape} = ShapeDb.shape_for_handle(ctx.stack_id, "handle-good")
+      assert {:ok, 3} = ShapeDb.count_shapes(ctx.stack_id)
+      assert 1 = WriteBuffer.pending_count_diff(ctx.stack_id)
+
+      assert {:ok, 2} =
+               ShapeDb.Connection.checkout!(ctx.stack_id, :check_count, fn conn ->
+                 ShapeDb.Query.count_shapes(conn)
+               end)
+
+      # The failing add burned 1 attempt; the dependent snapshot_complete stayed queued at 0.
+      remaining = :ets.tab2list(ops_table)
+      assert length(remaining) == 2
+
+      assert Enum.any?(remaining, &match?({_ts, {:add, "handle-dup", _, _, _, _}, false, 1}, &1))
+
+      assert Enum.any?(
+               remaining,
+               &match?({_ts, {:snapshot_complete, "handle-dup"}, false, 0}, &1)
+             )
     end
 
     # The drain's caller stops waiting soon after its deadline: a drain the buffer only reaches
@@ -1260,7 +1351,7 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDbTest do
     # its removal under the same handle takes that listing with them. Counted from the listings,
     # the addition still queued read 0, which on the first refresh clears its storage.
     test "validation counts an addition queued after a dropped one under the same handle",
-         %{stack_id: stack_id} do
+         %{stack_id: stack_id, tmp_dir: tmp_dir} do
       ops_table = WriteBuffer.operations_table_name(stack_id)
       shape = Shape.new!("items", inspector: @stub_inspector)
       {:ok, _hash} = ShapeDb.add_shape(stack_id, shape, "handle-0")
@@ -1271,11 +1362,26 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDbTest do
       end
 
       {:ok, _hash} = ShapeDb.add_shape(stack_id, shape, "handle-0")
-      true = :ets.insert(ops_table, {WriteBuffer.op_key(), {:poison, "handle-x"}, false, 0})
 
+      {:ok, path} = ShapeDb.Connection.db_path(storage_dir: tmp_dir)
+      {:ok, other} = ShapeDb.Sqlite3.open(path, [])
+
+      :ok =
+        ShapeDb.Connection.execute(other, """
+        CREATE TRIGGER refuse_insert BEFORE INSERT ON shapes
+        BEGIN SELECT RAISE(ABORT, 'refused'); END
+        """)
+
+      # Flush 1 dead-letters the first add (wiping the {:shape, "handle-0"} listing) and defers the
+      # dependent remove and second add; flush 2 commits the no-op remove and leaves the second add
+      # queued with no {:shape, "handle-0"} entry left in shapes_table.
       {_result, log} = with_log(fn -> WriteBuffer.flush_sync(stack_id) end)
       assert log =~ "dead-lettered"
-      assert 2 = WriteBuffer.pending_operations_count(stack_id)
+      {_result, _log} = with_log(fn -> WriteBuffer.flush_sync(stack_id) end)
+      assert 1 = WriteBuffer.pending_operations_count(stack_id)
+
+      :ok = ShapeDb.Connection.execute(other, "DROP TRIGGER refuse_insert")
+      :ok = ShapeDb.Connection.close(other)
 
       Repatch.patch(WriteBuffer, :flush_sync, fn _stack_id, _timeout -> :ok end)
 
@@ -1704,6 +1810,24 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDbTest do
       end)
 
       ShapeDb.WriteBuffer.flush_sync(ctx.stack_id)
+
+      # In WAL mode the shapes sit in the -wal file until a checkpoint, so damage written to the
+      # main file alone can be undone: the reopen reads the page from the -wal file, or a connection
+      # closing after the write checkpoints the good page back over it. Either way the db opens
+      # clean. An empty -wal file leaves the main file the only copy of every page.
+      assert {:ok, [0, _wal_pages, _moved_pages]} =
+               ShapeDb.Connection.checkout!(
+                 ctx.stack_id,
+                 :checkpoint,
+                 fn %{conn: conn} ->
+                   ShapeDb.Connection.fetch_one(conn, "PRAGMA wal_checkpoint(TRUNCATE)", [])
+                 end,
+                 10_000,
+                 :write
+               )
+
+      assert File.stat!(path <> "-wal").size == 0
+
       stop_supervised!(ctx.shape_db)
 
       # Page 1 carries the header and the schema, so it stays intact and the file still opens. A

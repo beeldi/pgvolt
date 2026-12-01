@@ -4,8 +4,8 @@ defmodule Support.OracleHarness.WhereClauseGenerator do
   Generates diverse SQL patterns for oracle testing including:
   - AND/OR combinations with subqueries
   - NOT patterns (NOT IN, NOT LIKE, NOT BETWEEN)
-  - Comparison operators (<, >, <=, >=, <>)
-  - BETWEEN/NOT BETWEEN
+  - Comparison operators (<, >, <=, >=, <>), text orderings pinned with COLLATE "C"
+  - BETWEEN/NOT BETWEEN, pinned with COLLATE "C"
   - LIKE/NOT LIKE with various patterns
   - Nested subqueries (1-3 levels)
   - Tag-based subqueries
@@ -133,12 +133,16 @@ defmodule Support.OracleHarness.WhereClauseGenerator do
     ])
   end
 
-  # col > 'val', col <> 'val', etc.
+  # col COLLATE "C" > 'val', col <> 'val', etc. A new shape that orders text must pin byte order,
+  # the only order the evaluator implements; equality needs no pin.
   defp comparison_gen do
     bind({member_of(["<", ">", "<=", ">=", "<>"]), value_literal_gen()}, fn {op, val} ->
-      constant({"value #{op} '#{val}'", true})
+      constant({"#{text_operand(op)} #{op} '#{val}'", true})
     end)
   end
+
+  defp text_operand("<>"), do: "value"
+  defp text_operand(_ordering), do: ~s|value COLLATE "C"|
 
   # col LIKE 'pattern' / col NOT LIKE 'pattern'
   defp like_gen do
@@ -148,15 +152,15 @@ defmodule Support.OracleHarness.WhereClauseGenerator do
     end)
   end
 
-  # col BETWEEN 'a' AND 'b' / col NOT BETWEEN 'a' AND 'b'
+  # col COLLATE "C" BETWEEN 'a' AND 'b' / col COLLATE "C" NOT BETWEEN 'a' AND 'b'
   defp between_gen do
     bind(
       {member_of([{"BETWEEN", true}, {"NOT BETWEEN", true}]), value_literal_gen(),
        value_literal_gen()},
       fn {{op, optimized}, v1, v2} ->
-        # Ensure v1 <= v2 for valid BETWEEN
+        # Ensure v1 <= v2 for valid BETWEEN (Elixir compares binaries in byte order, as "C" does)
         {low, high} = if v1 <= v2, do: {v1, v2}, else: {v2, v1}
-        constant({"value #{op} '#{low}' AND '#{high}'", optimized})
+        constant({~s|#{text_operand(op)} #{op} '#{low}' AND '#{high}'|, optimized})
       end
     )
   end

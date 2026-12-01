@@ -168,9 +168,22 @@ export function pgArrayParser<Extensions>(
   return loop(value)[0]
 }
 
+type CompiledColumnParser<Extensions> = {
+  key: string
+  parse: NullableParseFunction<Extensions>
+}
+
+type CompiledRowTransformer<Extensions> = (
+  row: Record<string, Value<Extensions>>
+) => Row<Extensions>
+
 export class MessageParser<T extends Row<unknown>> {
   private parser: Parser<GetExtensions<T>>
   private transformer?: TransformFunction<GetExtensions<T>>
+  private schemaCache = new WeakMap<
+    Schema,
+    CompiledRowTransformer<GetExtensions<T>>
+  >()
   constructor(
     parser?: Parser<GetExtensions<T>>,
     transformer?: TransformFunction<GetExtensions<T>>
@@ -183,21 +196,21 @@ export class MessageParser<T extends Row<unknown>> {
   }
 
   parse<Result>(messages: string, schema: Schema): Result {
-    return JSON.parse(messages, (key, value) => {
-      // typeof value === `object` && value !== null
-      // is needed because there could be a column named `value`
-      // and the value associated to that column will be a string or null.
-      // But `typeof null === 'object'` so we need to make an explicit check.
-      // We also parse the `old_value`, which appears on updates when `replica=full`.
-      if (
-        (key === `value` || key === `old_value`) &&
-        typeof value === `object` &&
-        value !== null
-      ) {
-        return this.transformMessageValue(value, schema)
+    const parsed: unknown = JSON.parse(messages)
+    if (typeof parsed !== `object` || parsed === null) {
+      return parsed as Result
+    }
+
+    const transformRow = this.getRowTransformer(schema)
+    if (Array.isArray(parsed)) {
+      for (let i = 0; i < parsed.length; i++) {
+        this.transformMessage(parsed[i], transformRow)
       }
-      return value
-    }) as Result
+    } else {
+      this.transformMessage(parsed, transformRow)
+    }
+
+    return parsed as Result
   }
 
   /**
@@ -208,111 +221,172 @@ export class MessageParser<T extends Row<unknown>> {
     messages: Array<unknown>,
     schema: Schema
   ): Array<Result> {
+    const transformRow = this.getRowTransformer(schema)
     return messages.map((message) => {
-      const msg = message as Record<string, unknown>
-
-      // Transform the value property if it exists
-      if (msg.value && typeof msg.value === `object` && msg.value !== null) {
-        msg.value = this.transformMessageValue(msg.value, schema)
-      }
-
-      // Transform the old_value property if it exists
-      if (
-        msg.old_value &&
-        typeof msg.old_value === `object` &&
-        msg.old_value !== null
-      ) {
-        msg.old_value = this.transformMessageValue(msg.old_value, schema)
-      }
-
-      return msg as Result
+      this.transformMessage(message, transformRow)
+      return message as Result
     })
   }
 
-  /**
-   * Transform a message value or old_value object by parsing its columns.
-   */
-  private transformMessageValue(
-    value: unknown,
-    schema: Schema
-  ): Row<GetExtensions<T>> {
-    const row = value as Record<string, Value<GetExtensions<T>>>
-    Object.keys(row).forEach((key) => {
-      row[key] = this.parseRow(key, row[key] as NullableToken, schema)
-    })
-
-    return this.transformer ? this.transformer(row) : row
-  }
-
-  // Parses the message values using the provided parser based on the schema information
-  private parseRow(
-    key: string,
-    value: NullableToken,
-    schema: Schema
-  ): Value<GetExtensions<T>> {
-    const columnInfo = schema[key]
-    if (!columnInfo) {
-      // We don't have information about the value
-      // so we just return it
-      return value
+  private transformMessage(
+    message: unknown,
+    transformRow: CompiledRowTransformer<GetExtensions<T>>
+  ): void {
+    if (
+      typeof message !== `object` ||
+      message === null ||
+      Array.isArray(message)
+    ) {
+      return
     }
 
-    // Copy the object but don't include `dimensions` and `type`
-    const { type: typ, dims: dimensions, ...additionalInfo } = columnInfo
-
-    // Pick the right parser for the type
-    // and support parsing null values if needed
-    // if no parser is provided for the given type, just return the value as is
-    const typeParser = this.parser[typ] ?? identityParser
-    const parser = makeNullableParser(typeParser, columnInfo, key)
-
-    if (dimensions && dimensions > 0) {
-      // It's an array. A NOT NULL constraint applies to the array value, never
-      // to its elements: `int[] NOT NULL` still permits `{1,NULL,3}`. So the
-      // element parser is always nullable and only the array value itself is
-      // held to `not_null`.
-      const elementParser = makeNullableParser(
-        typeParser,
-        { ...columnInfo, not_null: false },
-        key
+    const msg = message as Record<string, unknown>
+    // Transform top-level `value` and `old_value` row objects on change messages.
+    // A column named `value` inside a row or nested objects inside headers/jsonb
+    // are never walked recursively.
+    if (
+      Object.hasOwn(msg, `value`) &&
+      typeof msg.value === `object` &&
+      msg.value !== null &&
+      !Array.isArray(msg.value)
+    ) {
+      msg.value = transformRow(
+        msg.value as Record<string, Value<GetExtensions<T>>>
       )
-      const nullablePgArrayParser = makeNullableParser(
-        (value, _) => pgArrayParser(value, elementParser),
-        columnInfo,
-        key
-      )
-      return nullablePgArrayParser(value)
     }
 
     if (
-      value !== null &&
-      typeParser === defaultParser[typ] &&
-      scalarTypesRejectingArrayLiterals.has(typ) &&
-      looksLikePgArrayLiteral(value)
+      Object.hasOwn(msg, `old_value`) &&
+      typeof msg.old_value === `object` &&
+      msg.old_value !== null &&
+      !Array.isArray(msg.old_value)
     ) {
-      throw new ParserArrayShapeError(key, typ)
+      msg.old_value = transformRow(
+        msg.old_value as Record<string, Value<GetExtensions<T>>>
+      )
     }
-
-    return parser(value, additionalInfo)
   }
-}
 
-function makeNullableParser<Extensions>(
-  parser: ParseFunction<Extensions>,
-  columnInfo: ColumnInfo,
-  columnName?: string
-): NullableParseFunction<Extensions> {
-  const isNullable = !(columnInfo.not_null ?? false)
-  // The sync service contains `null` value for a column whose value is NULL
-  // but if the column value is an array that contains a NULL value
-  // then it will be included in the array string as `NULL`, e.g.: `"{1,NULL,3}"`
-  return (value: NullableToken) => {
-    if (value === null) {
-      if (!isNullable) {
-        throw new ParserNullValueError(columnName ?? `unknown`)
-      }
-      return null
+  private getRowTransformer(
+    schema: Schema
+  ): CompiledRowTransformer<GetExtensions<T>> {
+    let compiled = this.schemaCache.get(schema)
+    if (compiled === undefined) {
+      compiled = this.compileSchema(schema)
+      this.schemaCache.set(schema, compiled)
     }
-    return parser(value, columnInfo)
+    return compiled
+  }
+
+  private compileSchema(
+    schema: Schema
+  ): CompiledRowTransformer<GetExtensions<T>> {
+    const columnParsers: Array<CompiledColumnParser<GetExtensions<T>>> = []
+    const notNullIdentityKeys: Array<string> = []
+
+    for (const key of Object.keys(schema)) {
+      if (!Object.hasOwn(schema, key)) continue
+      const columnInfo = schema[key]
+      if (!columnInfo) continue
+
+      const { type: typ, dims: dimensions, ...additionalInfo } = columnInfo
+      const isNullable = !(columnInfo.not_null ?? false)
+      const typeParser =
+        (Object.hasOwn(this.parser, typ) ? this.parser[typ] : undefined) ??
+        identityParser
+
+      if (dimensions && dimensions > 0) {
+        // It's an array. A NOT NULL constraint applies to the array value, never
+        // to its elements: `int[] NOT NULL` still permits `{1,NULL,3}`. So the
+        // element parser is always nullable and only the array value itself is
+        // held to `not_null`.
+        let elementParser: NullableParseFunction<GetExtensions<T>> | undefined
+        if (typeParser !== identityParser) {
+          const elementInfo = { ...additionalInfo, not_null: false }
+          elementParser = (el) =>
+            el === null ? null : typeParser(el, elementInfo)
+        }
+
+        columnParsers.push({
+          key,
+          parse: isNullable
+            ? (value) =>
+                value === null ? null : pgArrayParser(value, elementParser)
+            : (value) => {
+                if (value === null) {
+                  throw new ParserNullValueError(key)
+                }
+                return pgArrayParser(value, elementParser)
+              },
+        })
+        continue
+      }
+
+      if (typeParser === identityParser) {
+        if (!isNullable) {
+          notNullIdentityKeys.push(key)
+        }
+        continue
+      }
+
+      const rejectArrayLiteral =
+        Object.hasOwn(defaultParser, typ) &&
+        typeParser === defaultParser[typ] &&
+        scalarTypesRejectingArrayLiterals.has(typ)
+
+      const parse: NullableParseFunction<GetExtensions<T>> = rejectArrayLiteral
+        ? isNullable
+          ? (value) => {
+              if (value === null) return null
+              if (looksLikePgArrayLiteral(value)) {
+                throw new ParserArrayShapeError(key, typ)
+              }
+              return typeParser(value, additionalInfo)
+            }
+          : (value) => {
+              if (value === null) {
+                throw new ParserNullValueError(key)
+              }
+              if (looksLikePgArrayLiteral(value)) {
+                throw new ParserArrayShapeError(key, typ)
+              }
+              return typeParser(value, additionalInfo)
+            }
+        : isNullable
+          ? (value) =>
+              value === null ? null : typeParser(value, additionalInfo)
+          : (value) => {
+              if (value === null) {
+                throw new ParserNullValueError(key)
+              }
+              return typeParser(value, additionalInfo)
+            }
+
+      columnParsers.push({ key, parse })
+    }
+
+    const transformer = this.transformer
+
+    if (columnParsers.length === 0 && notNullIdentityKeys.length === 0) {
+      return transformer ? (row) => transformer(row) : (row) => row
+    }
+
+    return (row) => {
+      for (let i = 0; i < notNullIdentityKeys.length; i++) {
+        const key = notNullIdentityKeys[i]
+        if (Object.hasOwn(row, key) && row[key] === null) {
+          throw new ParserNullValueError(key)
+        }
+      }
+
+      for (let i = 0; i < columnParsers.length; i++) {
+        const col = columnParsers[i]
+        if (Object.hasOwn(row, col.key)) {
+          row[col.key] = col.parse(row[col.key] as NullableToken)
+        }
+      }
+
+      return transformer ? transformer(row) : row
+    }
   }
 }

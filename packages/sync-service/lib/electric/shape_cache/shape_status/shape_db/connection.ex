@@ -13,32 +13,27 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.Connection do
 
   @behaviour NimblePool
 
-  @schema_version 4
+  @schema_version 5
 
   @migration_sqls [
     """
     CREATE TABLE shapes (
-      handle BLOB NOT NULL,
+      handle BLOB NOT NULL PRIMARY KEY,
       shape BLOB NOT NULL,
       comparable BLOB NOT NULL,
       hash INTEGER NOT NULL,
-      snapshot_complete INTEGER NOT NULL DEFAULT 0
-    ) STRICT
-    """,
-    """
-    CREATE UNIQUE INDEX shapes_handle_idx ON shapes (handle)
+      snapshot_complete INTEGER NOT NULL DEFAULT 0,
+      source_positions INTEGER NOT NULL DEFAULT 0
+    ) STRICT, WITHOUT ROWID
     """,
     """
     CREATE UNIQUE INDEX shapes_comparable_idx ON shapes (comparable)
     """,
     """
-    CREATE INDEX shapes_comparable_cover_idx ON shapes (comparable, handle)
-    """,
-    """
-    CREATE INDEX shapes_handle_cover_idx ON shapes (handle, shape, hash, snapshot_complete)
-    """,
-    """
     CREATE INDEX shapes_snapshot_idx ON shapes (snapshot_complete, handle)
+    """,
+    """
+    CREATE INDEX shapes_full_xid_idx ON shapes (handle) WHERE source_positions = 1
     """,
     """
     CREATE TABLE relations (
@@ -49,9 +44,6 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.Connection do
     """,
     """
     CREATE INDEX relation_oid_idx ON relations (oid, handle)
-    """,
-    """
-    CREATE INDEX relation_handle_idx ON relations (handle)
     """,
     # keep a separate count of shapes to avoid some kind of o(log n) index scan
     """
@@ -175,7 +167,7 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.Connection do
 
   # A db still at version 0 that already holds objects is a migration that died partway through.
   # `migrate/2`'s transaction stops new ones appearing, but one left by an older build -- or by a
-  # power loss, since these connections run `synchronous=OFF` -- opens cleanly and passes
+  # power loss when configured with `synchronous=OFF` -- opens cleanly and passes
   # quick_check, and replaying the migration onto it dies on a `CREATE TABLE` for a table that is
   # already there, with no recovery. Version 0 means nothing in the file was ever committed as a
   # shape db, so let it be rebuilt. A read that fails, such as one that meets another connection's
@@ -615,10 +607,10 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.Connection do
   end
 
   @pragma_defaults [
-    # for our current deployment mode synchronous = OFF is enough (hand
-    # data to kernel, don't fsync) but for oss deploys we should keep it at a
-    # higher durability setting
-    synchronous: "OFF",
+    # NORMAL syncs at critical moments (such as WAL checkpoints) without fsyncing every
+    # transaction, avoiding silent database corruption after power loss while keeping write
+    # throughput high in WAL mode.
+    synchronous: "NORMAL",
     # Default to a beefy page cache size because we want decent read performance
     # Multiplied by 1024, because SQLite works in KiB but we configure in bytes.
     cache_size: 4096 * 1024

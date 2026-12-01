@@ -109,19 +109,103 @@ defmodule Electric.Plug.Utils do
   @spec reject_ambiguous_shape_params(Plug.Conn.t(), Electric.Shapes.Api.t(), [String.t()]) ::
           Plug.Conn.t()
   def reject_ambiguous_shape_params(%Plug.Conn{} = conn, api, also \\ []) do
-    case ambiguous_shape_params(conn.query_string, @single_valued_shape_params ++ also) do
-      [] ->
+    case fast_check_clean_shape_params(conn.query_string, also) do
+      :ok ->
         conn
 
-      params ->
-        errors = Map.new(params, &{&1, [@ambiguous_shape_param_error]})
-        response = Electric.Shapes.Api.Response.invalid_request(api, errors: errors)
+      :fallback ->
+        case ambiguous_shape_params(conn.query_string, @single_valued_shape_params ++ also) do
+          [] ->
+            conn
 
-        conn
-        |> Electric.Shapes.Api.Response.send(response)
-        |> Plug.Conn.halt()
+          params ->
+            errors = Map.new(params, &{&1, [@ambiguous_shape_param_error]})
+            response = Electric.Shapes.Api.Response.invalid_request(api, errors: errors)
+
+            conn
+            |> Electric.Shapes.Api.Response.send(response)
+            |> Plug.Conn.halt()
+        end
     end
   end
+
+  # Single-pass fast path for normal query strings whose keys are plain lowercase ASCII
+  # (`[a-z0-9_-]`), contain no `subset__*` keys, and repeat no single-valued shape parameter.
+  # Values (such as multi-KB encoded `where` clauses) are skipped with `:binary.match/3`.
+  # Anything outside that clean subset falls back to `ambiguous_shape_params/2` for exact
+  # decoding, leniency checks, and error reporting.
+  defp fast_check_clean_shape_params("", _also), do: :ok
+
+  defp fast_check_clean_shape_params(qs, also) when is_binary(qs) do
+    scan_clean_param_start(qs, 0, byte_size(qs), also, %{})
+  end
+
+  defp scan_clean_param_start(_qs, pos, len, _also, _seen) when pos >= len, do: :ok
+
+  defp scan_clean_param_start(qs, pos, len, also, seen) do
+    case :binary.at(qs, pos) do
+      ?& -> scan_clean_param_start(qs, pos + 1, len, also, seen)
+      _ -> scan_clean_key(qs, pos, pos, len, also, seen)
+    end
+  end
+
+  defp scan_clean_key(qs, key_start, pos, len, also, seen) when pos >= len do
+    check_clean_key(qs, key_start, pos - key_start, len, len, also, seen)
+  end
+
+  defp scan_clean_key(qs, key_start, pos, len, also, seen) do
+    byte = :binary.at(qs, pos)
+
+    cond do
+      (byte >= ?a and byte <= ?z) or (byte >= ?0 and byte <= ?9) or byte == ?_ or byte == ?- ->
+        scan_clean_key(qs, key_start, pos + 1, len, also, seen)
+
+      byte == ?= ->
+        next_pos =
+          case :binary.match(qs, "&", scope: {pos + 1, len - (pos + 1)}) do
+            {amp_pos, 1} -> amp_pos + 1
+            :nomatch -> len
+          end
+
+        check_clean_key(qs, key_start, pos - key_start, next_pos, len, also, seen)
+
+      byte == ?& ->
+        check_clean_key(qs, key_start, pos - key_start, pos + 1, len, also, seen)
+
+      true ->
+        :fallback
+    end
+  end
+
+  defp check_clean_key(qs, _key_start, 0, next_pos, len, also, seen) do
+    scan_clean_param_start(qs, next_pos, len, also, seen)
+  end
+
+  defp check_clean_key(qs, key_start, key_len, next_pos, len, also, seen) do
+    key = binary_part(qs, key_start, key_len)
+
+    case key do
+      "subset__" <> _ ->
+        :fallback
+
+      _ ->
+        if single_valued_shape_param?(key) or (also != [] and key in also) do
+          if is_map_key(seen, key) do
+            :fallback
+          else
+            scan_clean_param_start(qs, next_pos, len, also, Map.put(seen, key, true))
+          end
+        else
+          scan_clean_param_start(qs, next_pos, len, also, seen)
+        end
+    end
+  end
+
+  for param <- @single_valued_shape_params do
+    defp single_valued_shape_param?(unquote(param)), do: true
+  end
+
+  defp single_valued_shape_param?(_), do: false
 
   # Splits and decodes names as `Plug.Conn.Query.decode/1` does, so `t%61ble` is `table`.
   # `params[1]` given twice is a repeat, and so are `params` and `params[1]`; `params[1]` and
@@ -214,7 +298,7 @@ defmodule Electric.Plug.Utils do
 
   Timestamp returned is in seconds and uses a custom epoch of 9th of October 2024, UTC.
   """
-  @oct9th2024 ~U[2024-10-09 00:00:00Z]
+  @oct9th2024_unix DateTime.to_unix(~U[2024-10-09 00:00:00Z], :second)
   @spec get_next_interval_timestamp(integer(), binary() | nil) :: integer()
   def get_next_interval_timestamp(long_poll_timeout_ms, prev_interval \\ nil)
 
@@ -228,8 +312,16 @@ defmodule Electric.Plug.Utils do
 
   def get_next_interval_timestamp(long_poll_timeout_ms, prev_interval) do
     long_poll_timeout_sec = div(long_poll_timeout_ms, 1000)
-    diff_in_seconds = DateTime.diff(DateTime.utc_now(), @oct9th2024, :second)
-    next_interval = ceil(diff_in_seconds / long_poll_timeout_sec) * long_poll_timeout_sec
+    diff_in_seconds = System.os_time(:second) - @oct9th2024_unix
+
+    next_interval =
+      if diff_in_seconds >= 0 do
+        div(diff_in_seconds + long_poll_timeout_sec - 1, long_poll_timeout_sec) *
+          long_poll_timeout_sec
+      else
+        ceil(diff_in_seconds / long_poll_timeout_sec) * long_poll_timeout_sec
+      end
+
     prev_int = parse_prev_interval(prev_interval)
 
     if next_interval > prev_int do
@@ -518,6 +610,27 @@ defmodule Electric.Plug.Utils do
   defmodule CORSHeaderPlug do
     @behaviour Plug
     import Plug.Conn
+
+    def init(opts) when is_map(opts) do
+      case opts do
+        %{methods: methods} when is_list(methods) ->
+          %{opts | methods: Enum.join(methods, ", ")}
+
+        _ ->
+          opts
+      end
+    end
+
+    def init(opts) when is_list(opts) do
+      case Keyword.fetch(opts, :methods) do
+        {:ok, methods} when is_list(methods) ->
+          Keyword.put(opts, :methods, Enum.join(methods, ", "))
+
+        _ ->
+          opts
+      end
+    end
+
     def init(opts), do: opts
 
     # A cacheable response (`cache-control: public`) carries per-principal rows whenever a deployment
@@ -534,12 +647,22 @@ defmodule Electric.Plug.Utils do
         |> put_resp_header("access-control-allow-origin", get_allowed_origin(conn, opts))
         |> put_resp_header("vary", @vary_header)
         |> put_resp_header("access-control-expose-headers", headers_to_expose())
-        |> put_resp_header("access-control-allow-methods", get_allowed_methods(conn, opts))
+        |> put_resp_header("access-control-allow-methods", get_allowed_methods(opts))
 
-    defp get_allowed_methods(_conn, opts), do: Access.get(opts, :methods, []) |> Enum.join(", ")
+    defp get_allowed_methods(%{methods: methods}) when is_binary(methods), do: methods
+
+    defp get_allowed_methods(opts) do
+      case Access.get(opts, :methods, []) do
+        methods when is_binary(methods) -> methods
+        methods -> Enum.join(methods, ", ")
+      end
+    end
 
     defp get_allowed_origin(conn, opts) do
-      Access.get(opts, :origin, request_origin(conn))
+      case Access.fetch(opts, :origin) do
+        {:ok, origin} -> origin
+        :error -> request_origin(conn)
+      end
     end
 
     # A repeated `Origin` is a malformed request, not a second origin to honour, and the unmatched
@@ -553,7 +676,7 @@ defmodule Electric.Plug.Utils do
     end
 
     defp headers_to_expose do
-      Enum.join(Electric.Shapes.Api.Response.electric_headers(), ",")
+      Electric.Shapes.Api.Response.electric_headers_csv()
     end
   end
 

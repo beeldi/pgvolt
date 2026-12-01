@@ -98,4 +98,41 @@ defmodule Electric.Replication.PostgresInterop.CastingLikeTest do
       refute like?("aa", "a{2}")
     end
   end
+
+  describe "like?/3 edge cases and linear-time execution" do
+    test "handles empty strings, consecutive percents, and mixed unicode wildcards" do
+      assert like?("", "")
+      assert like?("", "%")
+      assert like?("", "%%%")
+      refute like?("", "_")
+      refute like?("a", "")
+      assert like?("é\n😀", "_%_")
+      assert like?("xayaxb", "%_a_b%")
+      refute like?("xayax", "%_a_b%")
+      assert like?("CAFÉ\nNAÏVE", "%café_naïve%", true)
+      refute like?("CAFÉ\nNAÏVE", "%café_naïve%", false)
+      assert like?("abc", "a%%c")
+      refute like?("abc", "%a\\")
+    end
+
+    test "does not backtrack exponentially on pathological multi-wildcard patterns" do
+      # Trailing literal "c" exists at the start of the subject, defeating simple
+      # missing-character pre-checks while forcing catastrophic backtracking in NFA engines.
+      text = "c" <> String.duplicate("a", 40)
+      pattern = String.duplicate("%a", 12) <> "c"
+
+      {elapsed_us, matched?} = :timer.tc(fn -> like?(text, pattern) end)
+      refute matched?
+      assert elapsed_us < 50_000, "LIKE took #{elapsed_us}us on pathological input"
+
+      {ilike_elapsed_us, ilike_matched?} =
+        :timer.tc(fn -> like?(String.upcase(text), pattern, true) end)
+
+      refute ilike_matched?
+      assert ilike_elapsed_us < 50_000, "ILIKE took #{ilike_elapsed_us}us on pathological input"
+
+      assert like?(String.duplicate("a", 40) <> "c", pattern)
+      assert like?(String.duplicate("A", 40) <> "C", pattern, true)
+    end
+  end
 end

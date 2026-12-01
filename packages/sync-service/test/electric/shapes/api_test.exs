@@ -864,6 +864,64 @@ defmodule Electric.Shapes.ApiTest do
       assert [] == Registry.lookup(ctx.registry, @test_shape_handle)
     end
 
+    test "opens the log stream only once on live catch-up", ctx do
+      next_offset = LogOffset.increment(@start_offset_50)
+      opens = :counters.new(1, [])
+
+      patch_shape_cache(
+        resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+          {@test_shape_handle, next_offset}
+        end,
+        has_shape?: fn @test_shape_handle, _opts -> true end,
+        await_snapshot_start: fn @test_shape_handle, _ -> :started end
+      )
+
+      patch_storage(for_shape: fn @test_shape_handle, _opts -> @test_opts end)
+
+      expect_storage(
+        get_chunk_end_log_offset: fn @start_offset_50, _ -> nil end,
+        get_log_stream: fn @start_offset_50, ^next_offset, @test_opts ->
+          Stream.resource(
+            fn ->
+              :counters.add(opens, 1, 1)
+
+              [
+                Jason.encode!(%{key: "log1", value: "foo", headers: %{}, offset: next_offset}),
+                Jason.encode!(%{key: "log2", value: "bar", headers: %{}, offset: next_offset})
+              ]
+            end,
+            fn
+              [] -> {:halt, []}
+              [head | tail] -> {[head], tail}
+            end,
+            fn _ -> :ok end
+          )
+        end
+      )
+
+      assert {:ok, request} =
+               Api.validate(
+                 ctx.api,
+                 %{
+                   table: "public.users",
+                   offset: "#{@start_offset_50}",
+                   handle: @test_shape_handle,
+                   live: true
+                 }
+               )
+
+      assert response = Api.serve_shape_response(request)
+      assert response.status == 200
+
+      assert [
+               %{"key" => "log1"},
+               %{"key" => "log2"},
+               %{headers: %{control: "up-to-date"}}
+             ] = response_body(response)
+
+      assert :counters.get(opens, 1) == 1
+    end
+
     test "raises if body is read from a different process", ctx do
       patch_shape_cache(
         resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
@@ -1649,6 +1707,128 @@ defmodule Electric.Shapes.ApiTest do
       assert {:error, response} = Api.validate(ctx.api, %{table: "public.users", offset: "-1"})
       assert response.status == 503
       assert response.retry_after == 1
+    end
+
+    test "SSE stream terminates on 3-tuple shape_rotation notification", ctx do
+      patch_shape_cache(
+        has_shape?: fn @test_shape_handle, _opts -> true end,
+        await_snapshot_start: fn @test_shape_handle, _ -> :started end,
+        resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+          {@test_shape_handle, @test_offset}
+        end
+      )
+
+      patch_storage(
+        for_shape: fn @test_shape_handle, _opts -> @test_opts end,
+        get_chunk_end_log_offset: fn _, @test_opts -> nil end,
+        get_log_stream: fn @test_offset, _, @test_opts -> [] end
+      )
+
+      parent = self()
+
+      consumer =
+        Task.async(fn ->
+          assert {:ok, req} =
+                   Api.validate(%{ctx.api | sse_timeout: 60_000}, %{
+                     table: "public.users",
+                     offset: "#{@test_offset}",
+                     handle: @test_shape_handle,
+                     live: true,
+                     live_sse: true
+                   })
+
+          resp = Api.serve_shape_response(req)
+          send(parent, {:sse_ready, self(), req.new_changes_ref})
+          Enum.to_list(resp.body)
+        end)
+
+      assert_receive {:sse_ready, pid, ref}, @receive_timeout
+      send(pid, {ref, :shape_rotation, "new-shape-handle"})
+      assert [] == Task.await(consumer, @receive_timeout)
+    end
+
+    test "SSE stream terminates on HTTP/2 rst_stream notification", ctx do
+      patch_shape_cache(
+        has_shape?: fn @test_shape_handle, _opts -> true end,
+        await_snapshot_start: fn @test_shape_handle, _ -> :started end,
+        resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+          {@test_shape_handle, @test_offset}
+        end
+      )
+
+      patch_storage(
+        for_shape: fn @test_shape_handle, _opts -> @test_opts end,
+        get_chunk_end_log_offset: fn _, @test_opts -> nil end,
+        get_log_stream: fn @test_offset, _, @test_opts -> [] end
+      )
+
+      parent = self()
+
+      consumer =
+        Task.async(fn ->
+          assert {:ok, req} =
+                   Api.validate(%{ctx.api | sse_timeout: 60_000}, %{
+                     table: "public.users",
+                     offset: "#{@test_offset}",
+                     handle: @test_shape_handle,
+                     live: true,
+                     live_sse: true
+                   })
+
+          resp = Api.serve_shape_response(req)
+          send(parent, {:sse_ready, self()})
+          Enum.to_list(resp.body)
+        end)
+
+      assert_receive {:sse_ready, pid}, @receive_timeout
+      send(pid, {:bandit, {:rst_stream, :cancel}})
+      assert [] == Task.await(consumer, @receive_timeout)
+    end
+
+    test "SSE stream terminates instead of hanging when log stream returns an error", ctx do
+      next_offset = LogOffset.increment(@test_offset)
+      call_count = :counters.new(1, [])
+
+      patch_shape_cache(
+        has_shape?: fn @test_shape_handle, _opts -> true end,
+        await_snapshot_start: fn @test_shape_handle, _ -> :started end,
+        resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+          {@test_shape_handle, @test_offset}
+        end
+      )
+
+      patch_calls(Electric.Shapes,
+        get_chunk_end_log_offset: fn _stack_id, @test_shape_handle, _offset, _opts -> nil end,
+        get_merged_log_stream: fn _stack_id, @test_shape_handle, _opts ->
+          :counters.add(call_count, 1, 1)
+
+          if :counters.get(call_count, 1) == 1,
+            do: {:ok, []},
+            else: {:error, :shape_not_found}
+        end
+      )
+
+      parent = self()
+
+      consumer =
+        Task.async(fn ->
+          assert {:ok, req} =
+                   Api.validate(%{ctx.api | sse_timeout: 60_000}, %{
+                     table: "public.users",
+                     offset: "#{@test_offset}",
+                     handle: @test_shape_handle,
+                     live: true,
+                     live_sse: true
+                   })
+
+          resp = Api.serve_shape_response(req)
+          send(parent, {:sse_ready, self(), req.new_changes_ref})
+          Enum.to_list(resp.body)
+        end)
+
+      assert_receive {:sse_ready, pid, ref}, @receive_timeout
+      send(pid, {ref, :new_changes, next_offset})
+      assert [] == Task.await(consumer, @receive_timeout)
     end
   end
 

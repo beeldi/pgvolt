@@ -96,6 +96,13 @@ defmodule Electric.Shapes.ArrayElementEqualityTest do
     {"sf8", "-0", "sf8 IN (0, 1)", true}
   ]
 
+  # A new shape refuses an int8 literal past 2^53 cast to numeric, since numeric arithmetic runs in
+  # floats. A shape restored from storage keeps such a clause and still compares it exactly.
+  @refused_when_new [
+    "n = ARRAY[9007199254740993, 0.0]",
+    "n <> ARRAY[9007199254740993, 0.0]"
+  ]
+
   for {column, value, where, expected} <- @cases do
     test "#{where} on #{String.slice(value, 0, 24)}", %{db_conn: conn} do
       column = unquote(column)
@@ -105,7 +112,19 @@ defmodule Electric.Shapes.ArrayElementEqualityTest do
 
       assert postgres_answer(conn, column, value, where) == expected
 
-      shape = Shape.new!("t1", where: where, inspector: @inspector)
+      shape =
+        if where in @refused_when_new do
+          assert {:error, {:where, message}} =
+                   Shape.new("t1", where: where, inspector: @inspector)
+
+          assert message =~ "int8 literal exceeds the exact float64 integer range"
+
+          {:ok, shape} = Shape.parse_existing("t1", where: where, inspector: @inspector)
+          shape
+        else
+          Shape.new!("t1", where: where, inspector: @inspector)
+        end
+
       record = %{"id" => "1", column => value}
 
       assert {where, WhereClause.includes_record_result(shape.where, record)} ==

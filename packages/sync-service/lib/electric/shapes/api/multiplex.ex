@@ -103,7 +103,7 @@ defmodule Electric.Shapes.Api.Multiplex do
       %{
         headers: %{
           control: "up-to-date",
-          global_last_seen_lsn: to_string(global_last_seen_lsn)
+          global_last_seen_lsn: Integer.to_string(global_last_seen_lsn)
         }
       }
     ]

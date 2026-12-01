@@ -120,11 +120,32 @@ defmodule Electric.Postgres.Inspector.EtsInspector do
         read_concurrency: true
       ])
 
+    schema_cache_table =
+      case schema_cache_table(opts) do
+        nil ->
+          nil
+
+        cache_name ->
+          table =
+            :ets.new(cache_name, [
+              :named_table,
+              :public,
+              :set,
+              read_concurrency: true,
+              write_concurrency: :auto
+            ])
+
+          :ets.insert(table, {:gen, 1})
+          table
+      end
+
     persistence_key = "#{opts.stack_id}:ets_inspector_state"
 
     state =
       %{
+        stack_id: opts.stack_id,
         pg_inspector_table: pg_inspector_table,
+        schema_cache_table: schema_cache_table,
         pg_pool: opts.pool,
         persistent_kv: opts.persistent_kv,
         persistence_key: persistence_key,
@@ -177,11 +198,15 @@ defmodule Electric.Postgres.Inspector.EtsInspector do
   end
 
   def handle_call({:clean, oid}, _from, state) do
-    {:reply, :ok, delete_relation_info(state, oid)}
+    state = delete_relation_info(state, oid)
+    Electric.Shapes.Api.Params.invalidate_schema(state.stack_id)
+    {:reply, :ok, state}
   end
 
   def handle_call(:reset, _from, state) do
     :ets.delete_all_objects(inspector_table(state))
+    invalidate_all_schema_cache(state)
+    Electric.Shapes.Api.Params.invalidate_schema(state.stack_id)
     # Re-persist so the cleared cache survives a restart instead of restoring stale data.
     # A write that fails is the caller's to handle: the next start would restore the old cache.
     {:reply, persist_reset(state), %{state | uncached_results: %{}}}
@@ -243,13 +268,18 @@ defmodule Electric.Postgres.Inspector.EtsInspector do
 
   # A cache persisted before the column info carried the collation has none. Read as a schema
   # change, it removed every shape on the first check after an upgrade.
+  @collation_fields [
+    :deterministic_collation,
+    :collation_byte_order,
+    :default_collation_byte_order
+  ]
   defp same_columns_but_collation?(known_columns, found_columns)
        when is_list(found_columns) and length(known_columns) == length(found_columns) do
     known_columns
     |> Enum.zip(found_columns)
     |> Enum.all?(fn {known, found} ->
-      not Map.has_key?(known, :deterministic_collation) and
-        Map.delete(found, :deterministic_collation) == known
+      missing_fields = Enum.reject(@collation_fields, &Map.has_key?(known, &1))
+      Map.drop(found, missing_fields) == known
     end)
   end
 
@@ -263,8 +293,10 @@ defmodule Electric.Postgres.Inspector.EtsInspector do
     Enum.each(columns, fn {oid, cols} ->
       [{key, info, _cols}] = :ets.lookup(table, oid_to_info_key(oid))
       :ets.insert(table, {key, info, cols})
+      invalidate_schema_cache_for_oid(state, oid)
     end)
 
+    Electric.Shapes.Api.Params.invalidate_schema(state.stack_id)
     persist_data(state)
   end
 
@@ -434,6 +466,93 @@ defmodule Electric.Postgres.Inspector.EtsInspector do
     :"EtsInspector:#{stack_id}"
   end
 
+  @doc false
+  def schema_cache_table(%{schema_cache_table: ets_table}), do: ets_table
+
+  def schema_cache_table(opts) do
+    case Access.get(opts, :stack_id) do
+      nil -> nil
+      stack_id -> :"EtsInspectorSchema:#{stack_id}"
+    end
+  end
+
+  @max_schema_cache_entries 4_096
+
+  @doc false
+  # Lock-free read/write cache for encoded `electric-schema` JSON headers. Keyed on the
+  # full projection tuple `{oid, selected_columns, locale, localized_columns, localized_backing_columns}`
+  # and tagged with the table's monotonic `:gen` counter so concurrent `clean/2`, `reset/1`,
+  # or column-info updates never allow an in-flight reader to populate a stale entry.
+  def fetch_or_store_encoded_schema(key, opts, compute_fun) when is_function(compute_fun, 0) do
+    case schema_cache_table(opts) do
+      nil ->
+        unwrap_encoded_schema(compute_fun.())
+
+      cache_table ->
+        case lookup_schema_cache(cache_table, key) do
+          {:hit, json} ->
+            json
+
+          {:miss, gen} ->
+            case compute_fun.() do
+              {:cache, json} ->
+                maybe_store_schema_cache(cache_table, key, gen, json)
+                json
+
+              {:nocache, json} ->
+                json
+            end
+
+          :unavailable ->
+            unwrap_encoded_schema(compute_fun.())
+        end
+    end
+  end
+
+  defp lookup_schema_cache(cache_table, key) do
+    gen = :ets.lookup_element(cache_table, :gen, 2, 0)
+
+    case :ets.lookup(cache_table, key) do
+      [{_, ^gen, json}] -> {:hit, json}
+      _ -> {:miss, gen}
+    end
+  rescue
+    ArgumentError -> :unavailable
+  end
+
+  defp maybe_store_schema_cache(cache_table, key, gen, json) do
+    if :ets.lookup_element(cache_table, :gen, 2, 0) == gen do
+      if :ets.info(cache_table, :size) >= @max_schema_cache_entries do
+        :ets.match_delete(cache_table, {{:_, :_, :_, :_, :_}, :_, :_})
+      end
+
+      :ets.insert(cache_table, {key, gen, json})
+    end
+
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp unwrap_encoded_schema({:cache, json}), do: json
+  defp unwrap_encoded_schema({:nocache, json}), do: json
+
+  defp invalidate_schema_cache_for_oid(%{schema_cache_table: nil}, _oid), do: :ok
+
+  defp invalidate_schema_cache_for_oid(%{schema_cache_table: cache_table}, oid) do
+    :ets.update_counter(cache_table, :gen, 1, {:gen, 0})
+    :ets.match_delete(cache_table, {{oid, :_, :_, :_, :_}, :_, :_})
+    :ok
+  end
+
+  defp invalidate_all_schema_cache(%{schema_cache_table: nil}), do: :ok
+
+  defp invalidate_all_schema_cache(%{schema_cache_table: cache_table}) do
+    :ets.update_counter(cache_table, :gen, 1, {:gen, 0})
+    :ets.match_delete(cache_table, {{:_, :_, :_, :_, :_}, :_, :_})
+    :ok
+  end
+
   defp relation_to_oid_key(rel), do: {:relation_to_oid, rel}
   defp oid_to_info_key(oid), do: {:oid_info, oid}
   @supported_features_key :supported_features
@@ -444,6 +563,8 @@ defmodule Electric.Postgres.Inspector.EtsInspector do
       {relation_to_oid_key(rel), oid},
       {oid_to_info_key(oid), info, cols}
     ])
+
+    invalidate_schema_cache_for_oid(state, oid)
 
     state
   end
@@ -456,6 +577,8 @@ defmodule Electric.Postgres.Inspector.EtsInspector do
 
   @spec delete_relation_info(map(), Electric.relation_id()) :: map()
   defp delete_relation_info(state, oid) when is_relation_id(oid) do
+    invalidate_schema_cache_for_oid(state, oid)
+
     case fetch_relation_info_from_ets(oid, state) do
       :not_in_cache ->
         state
@@ -502,8 +625,15 @@ defmodule Electric.Postgres.Inspector.EtsInspector do
     key = oid_to_info_key(oid)
 
     case :ets.lookup_element(inspector_table(opts), key, 3, :not_in_cache) do
-      :not_in_cache -> :not_in_cache
-      column_list -> {:ok, column_list}
+      [
+        %{deterministic_collation: _, collation_byte_order: _, default_collation_byte_order: _}
+        | _
+      ] =
+          column_list ->
+        {:ok, column_list}
+
+      _ ->
+        :not_in_cache
     end
   rescue
     ArgumentError -> :not_in_cache

@@ -36,6 +36,7 @@ defmodule Electric.Replication.ShapeLogCollectorRestoreReadsTest do
   setup [
     :with_stack_id_from_test,
     :with_pure_file_storage,
+    :with_shape_cleaner,
     :with_shape_status,
     :with_lsn_tracker,
     :with_noop_publication_manager,
@@ -130,6 +131,36 @@ defmodule Electric.Replication.ShapeLogCollectorRestoreReadsTest do
 
     assert Enum.any?(subquery, fn {outer, inner} -> position.(inner) < position.(outer) end)
     assert Enum.any?(subquery, fn {outer, inner} -> position.(outer) < position.(inner) end)
+  end
+
+  # The store keeps a shape's clause as the parser built it, functions included. Restored by a
+  # release whose parser module differs, a local function of the old module raises on every row,
+  # the evaluation reads that as a row the clause excludes, and the shape takes no change again.
+  test "a boot drops the shapes stored with functions of code no longer loaded", ctx do
+    plain = store_shape!(ctx, @shape)
+
+    stale =
+      store_shape!(
+        ctx,
+        put_in(
+          Shape.new!("test_table", where: "id = 2", inspector: @inspector).where.eval.implementation,
+          Support.TestUtils.stale_function()
+        )
+      )
+
+    log =
+      capture_log(fn ->
+        :ok = ShapeStatus.ShapeDb.WriteBuffer.flush_sync(ctx.stack_id)
+        :ok = ShapeStatus.initialize(ctx.stack_id)
+        :ok = ShapeStatus.refresh(ctx.stack_id)
+        assert restore(ctx) == 1
+      end)
+
+    assert log =~ "Dropping 1 shape(s) stored with functions of code no longer loaded"
+    assert ShapeLogCollector.active_shapes(ctx.stack_id) == [plain]
+    assert ShapeStatus.has_shape_handle?(ctx.stack_id, plain)
+    refute ShapeStatus.has_shape_handle?(ctx.stack_id, stale)
+    assert %{total: 1, indexed: 1, unindexed: 0} = ShapeStatus.shape_counts(ctx.stack_id)
   end
 
   # Before the restore read the stored shapes once, the subquery shapes were dropped before the

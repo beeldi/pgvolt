@@ -99,6 +99,14 @@ defmodule Electric.Postgres.ReplicationConnection do
               | {:stream, query, stream_opts, state}
               | {:disconnect, reason}
 
+  @callback handle_data_batch_start(state) :: state
+
+  @callback handle_data_batch_end(state) ::
+              {:noreply, state}
+              | {:noreply, ack, state}
+              | {:noreply_and_pause, ack, state}
+              | {:disconnect, reason}
+
   @callback handle_info(term, state) ::
               {:noreply, state}
               | {:noreply, ack, state}
@@ -127,6 +135,8 @@ defmodule Electric.Postgres.ReplicationConnection do
   @optional_callbacks handle_call: 3,
                       handle_connect: 1,
                       handle_data: 2,
+                      handle_data_batch_start: 1,
+                      handle_data_batch_end: 1,
                       handle_disconnect: 1,
                       handle_info: 2,
                       handle_result: 2
@@ -332,7 +342,7 @@ defmodule Electric.Postgres.ReplicationConnection do
   def handle_event(:info, msg, @state, %{protocol: protocol, streaming: streaming} = s) do
     case Protocol.handle_copy_recv(msg, streaming, protocol) do
       {:ok, copies, protocol} ->
-        handle_data(copies, %{s | protocol: protocol})
+        dispatch_copy_batch(copies, %{s | protocol: protocol})
 
       :unknown ->
         %{state: {mod, mod_state}} = s
@@ -345,12 +355,27 @@ defmodule Electric.Postgres.ReplicationConnection do
 
   ## Helpers
 
-  defp handle_data([], s), do: {:keep_state, s}
+  @doc false
+  def dispatch_copy_batch([], s), do: {:keep_state, s}
 
-  defp handle_data([:copy_done | copies], %{state: {mod, mod_state}} = s) do
-    with {:keep_state, s} <-
+  def dispatch_copy_batch(copies, %{state: {mod, mod_state}} = s) do
+    s =
+      if function_exported?(mod, :handle_data_batch_start, 1) do
+        %{s | state: {mod, mod.handle_data_batch_start(mod_state)}}
+      else
+        s
+      end
+
+    handle_data(copies, s)
+  end
+
+  defp handle_data([], s), do: finish_data_batch(s)
+
+  defp handle_data([:copy_done | copies], s) do
+    with {:keep_state, %{state: {mod, mod_state}} = s} <- finish_data_batch(s),
+         {:keep_state, s} <-
            handle(mod, :handle_data, [:done, mod_state], nil, %{s | streaming: nil}) do
-      handle_data(copies, s)
+      dispatch_copy_batch(copies, s)
     end
   end
 
@@ -360,11 +385,28 @@ defmodule Electric.Postgres.ReplicationConnection do
         handle_data(copies, s)
 
       {:keep_state_and_pause, s} ->
-        # Callback requested pause — store remaining copies and stop processing.
-        {:keep_state, %{s | paused: true, buffered_copies: copies}}
+        # Flush any batch-deferred work (such as journal group commit) before pausing.
+        case finish_data_batch(s) do
+          {:keep_state, s} ->
+            {:keep_state, %{s | paused: true, buffered_copies: copies}}
+
+          {:keep_state_and_pause, s} ->
+            {:keep_state, %{s | paused: true, buffered_copies: copies}}
+
+          other ->
+            other
+        end
 
       other ->
         other
+    end
+  end
+
+  defp finish_data_batch(%{state: {mod, mod_state}} = s) do
+    if function_exported?(mod, :handle_data_batch_end, 1) do
+      handle(mod, :handle_data_batch_end, [mod_state], nil, s)
+    else
+      {:keep_state, s}
     end
   end
 
@@ -381,6 +423,9 @@ defmodule Electric.Postgres.ReplicationConnection do
       {:noreply, mod_state} ->
         {:keep_state, %{s | state: {mod, mod_state}}}
 
+      {:noreply, [], mod_state} ->
+        {:keep_state, %{s | state: {mod, mod_state}}}
+
       {:noreply, replies, mod_state} ->
         s = %{s | state: {mod, mod_state}}
 
@@ -388,6 +433,9 @@ defmodule Electric.Postgres.ReplicationConnection do
           :ok -> {:keep_state, s}
           {error, reason, protocol} -> reconnect_or_stop(error, reason, protocol, s)
         end
+
+      {:noreply_and_pause, [], mod_state} ->
+        {:keep_state_and_pause, %{s | state: {mod, mod_state}}}
 
       {:noreply_and_pause, replies, mod_state} ->
         s = %{s | state: {mod, mod_state}}
@@ -446,7 +494,12 @@ defmodule Electric.Postgres.ReplicationConnection do
        ) do
     s = %{s | buffered_copies: [], buffered_sock_msg: nil, overflow_sock_msgs: []}
 
-    case handle_data(copies, s) do
+    case dispatch_copy_batch(copies, s) do
+      {:keep_state, %{paused: true} = s} ->
+        # Callback paused again while processing remaining copies.
+        # Re-attach the socket message(s) for when we resume next time.
+        {:keep_state, %{s | buffered_sock_msg: sock_msg, overflow_sock_msgs: overflow}}
+
       {:keep_state, s} when sock_msg != nil ->
         # Re-inject the buffered socket message(s) in arrival order. If the copy
         # drain paused again, the paused clauses re-buffer them — one extra

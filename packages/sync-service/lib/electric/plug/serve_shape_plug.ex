@@ -482,6 +482,14 @@ defmodule Electric.Plug.ServeShapePlug do
     end
   end
 
+  defp handle_matches_definition?(
+         stack_id,
+         %{handle: handle, validated_shape_digest: digest}
+       )
+       when is_binary(handle) and is_binary(digest) do
+    ShapeStatus.validate_shape_handle_digest(stack_id, handle, digest) == :ok
+  end
+
   defp handle_matches_definition?(stack_id, %{handle: handle, shape_definition: %Shape{} = shape})
        when is_binary(handle) do
     Shapes.validate_shape_handle(stack_id, handle, shape) == :ok
@@ -657,10 +665,12 @@ defmodule Electric.Plug.ServeShapePlug do
   # Called both at span start (status not yet known: the rate hint is stamped as-is) and
   # at emit time, when the final attribute values overwrite the initial ones.
   defp add_span_attrs_from_conn(conn) do
-    conn
-    |> open_telemetry_attrs()
-    |> Map.merge(sample_rate_attrs(conn))
-    |> OpenTelemetry.add_span_attributes()
+    if OpenTelemetry.recording_span?() do
+      conn
+      |> open_telemetry_attrs()
+      |> Map.merge(sample_rate_attrs(conn))
+      |> OpenTelemetry.add_span_attributes()
+    end
 
     conn
   end

@@ -157,9 +157,21 @@ defmodule Electric.Replication.Eval.Parser do
           {:env, Env.t()}
           | {:refs, refs_map()}
           | {:params, %{String.t() => String.t()}}
+          | {:validate_live?, boolean()}
+          | {:collations, %{optional([String.t()]) => boolean() | nil}}
+          | {:default_collation_byte_order?, boolean()}
           | {:max_depth, pos_integer() | :infinity}
 
   @prefix_length String.length("SELECT 1 WHERE ")
+
+  # The longest query libpg_query reads, the prefix above included: it refuses 64 KB.
+  @max_query_bytes 65_535
+
+  @doc """
+  The longest where clause, in bytes, that the parser reads.
+  """
+  @spec max_where_bytes() :: pos_integer()
+  def max_where_bytes, do: @max_query_bytes - @prefix_length
 
   def validate_order_by(order_by, columns) do
     wrapper = "SELECT 1 ORDER BY #{order_by}"
@@ -391,31 +403,49 @@ defmodule Electric.Replication.Eval.Parser do
     params = Keyword.get(opts, :params, %{})
     refs = Keyword.get(opts, :refs, %{})
     env = Keyword.get(opts, :env, Env.new())
+    sublink_queries = Keyword.get(opts, :sublink_queries, %{})
 
-    case parse_where_stmt(ast, params, refs, env) do
-      {:ok, value, computed_params} ->
-        sublink_queries = Keyword.get(opts, :sublink_queries, %{})
+    env = %{
+      env
+      | collations: Keyword.get(opts, :collations, %{}),
+        default_collation_byte_order?: Keyword.get(opts, :default_collation_byte_order?, false)
+    }
 
-        {updated_query, qualified_sql} =
-          rebuild_query_with_substituted_parts(ast, {params, computed_params, sublink_queries})
+    env = parser_env(env, Keyword.get(opts, :validate_live?, true))
 
-        used_refs = find_refs(value)
+    context = %{
+      params: params,
+      refs: refs,
+      env: env
+    }
 
-        with :ok <- validate_refs_castable(used_refs, env) do
-          {:ok,
-           %Expr{
-             query: updated_query,
-             qualified_sql: qualified_sql,
-             eval: value,
-             returns: value.type,
-             used_refs: used_refs
-           }}
-        end
+    with {:ok, value, computed_params} <- parse_where_stmt(ast, context),
+         :ok <- validate_subquery_coalesce(value, sublink_queries, env) do
+      {updated_query, qualified_sql} =
+        rebuild_query_with_substituted_parts(ast, {params, computed_params, sublink_queries})
 
+      used_refs = find_refs(value)
+
+      with :ok <- validate_refs_castable(used_refs, env) do
+        {:ok,
+         %Expr{
+           query: updated_query,
+           qualified_sql: qualified_sql,
+           eval: value,
+           returns: value.type,
+           used_refs: used_refs
+         }}
+      end
+    else
       {:error, {loc, reason}} ->
         {:error, "At location #{max(loc - @prefix_length, 0)}: #{reason}"}
     end
   end
+
+  defp parser_env(env, true), do: env
+
+  # SQL-only subsets and reparsing stored clauses keep the previous literal handling.
+  defp parser_env(env, false), do: %{env | validate_live?: false}
 
   # Every reference to a column of the filtered row is cast from its replication-stream text
   # before the expression runs, and one uncastable reference fails that cast for the whole
@@ -520,11 +550,9 @@ defmodule Electric.Replication.Eval.Parser do
     end
   end
 
-  defp parse_where_stmt(stmt, params, refs, env) do
-    context = %{params: params, refs: refs, env: env}
-
+  defp parse_where_stmt(stmt, %{env: env} = context) do
     with {:ok, {ast, %{resolved_params: resolved_params}}} <- query_to_ast(stmt, context),
-         {:ok, result} <- reduce_ast(ast) do
+         {:ok, result} <- reduce_node(ast, env) do
       case result do
         %UnknownConst{} = unknown -> {:ok, infer_unknown(unknown), resolved_params}
         value -> {:ok, value, resolved_params}
@@ -593,30 +621,27 @@ defmodule Electric.Replication.Eval.Parser do
     )
   end
 
-  defp reduce_ast(ast) do
-    reduce_node(ast)
-  end
+  defp reduce_node(%Const{} = const, _env), do: {:ok, const}
+  defp reduce_node(%Ref{} = ref, _env), do: {:ok, ref}
+  defp reduce_node(%UnknownConst{} = unknown, _env), do: {:ok, unknown}
 
-  defp reduce_node(%Const{} = const), do: {:ok, const}
-  defp reduce_node(%Ref{} = ref), do: {:ok, ref}
-  defp reduce_node(%UnknownConst{} = unknown), do: {:ok, unknown}
-
-  defp reduce_node(%Array{elements: elements} = array) do
-    with {:ok, elements} <- Utils.map_while_ok(elements, &reduce_node/1) do
+  defp reduce_node(%Array{elements: elements} = array, env) do
+    with {:ok, elements} <- Utils.map_while_ok(elements, &reduce_node(&1, env)) do
       do_maybe_reduce(%{array | elements: elements})
     end
   end
 
-  defp reduce_node(%RowExpr{elements: elements} = row_expr) do
-    with {:ok, elements} <- Utils.map_while_ok(elements, &reduce_node/1) do
+  defp reduce_node(%RowExpr{elements: elements} = row_expr, env) do
+    with {:ok, elements} <- Utils.map_while_ok(elements, &reduce_node(&1, env)) do
       do_maybe_reduce(%{row_expr | elements: elements})
     end
   end
 
   defp reduce_node(
-         %Func{name: "coalesce", variadic_arg: 0, args: [%Array{} = variadic_args]} = func
+         %Func{name: "coalesce", variadic_arg: 0, args: [%Array{} = variadic_args]} = func,
+         env
        ) do
-    case reduce_coalesce_elements(variadic_args.elements, []) do
+    case reduce_coalesce_elements(variadic_args.elements, [], env) do
       {:ok, {:const, const}} ->
         {:ok, const}
 
@@ -631,19 +656,20 @@ defmodule Electric.Replication.Eval.Parser do
     end
   end
 
-  defp reduce_node(%Func{args: args} = func) do
-    with {:ok, args} <- Utils.map_while_ok(args, &reduce_node/1) do
+  defp reduce_node(%Func{args: args} = func, env) do
+    with {:ok, args} <- Utils.map_while_ok(args, &reduce_node(&1, env)),
+         :ok <- validate_folded_cast(func, args, env) do
       do_maybe_reduce(%{func | args: args})
     end
   end
 
-  defp reduce_coalesce_elements([], _reduced_prefix), do: {:ok, :all_nil}
+  defp reduce_coalesce_elements([], _reduced_prefix, _env), do: {:ok, :all_nil}
 
-  defp reduce_coalesce_elements([arg | rest], reduced_prefix) do
-    with {:ok, reduced_arg} <- reduce_node(arg) do
+  defp reduce_coalesce_elements([arg | rest], reduced_prefix, env) do
+    with {:ok, reduced_arg} <- reduce_node(arg, env) do
       case reduced_arg do
         %Const{value: nil} ->
-          reduce_coalesce_elements(rest, [reduced_arg | reduced_prefix])
+          reduce_coalesce_elements(rest, [reduced_arg | reduced_prefix], env)
 
         %Const{} = const ->
           {:ok, {:const, const}}
@@ -666,8 +692,8 @@ defmodule Electric.Replication.Eval.Parser do
   defp node_to_ast(%PgQuery.A_Const{val: {:sval, struct}, location: loc}, _, _, _),
     do: {:ok, %UnknownConst{value: Map.fetch!(struct, :sval), location: loc}}
 
-  defp node_to_ast(%PgQuery.A_Const{val: {kind, struct}, location: loc}, _, _, _),
-    do: make_const(kind, Map.fetch!(struct, kind), loc)
+  defp node_to_ast(%PgQuery.A_Const{val: {kind, struct}, location: loc}, _, _, %{env: env}),
+    do: make_const(kind, Map.fetch!(struct, kind), loc, env)
 
   defp node_to_ast(
          %PgQuery.A_ArrayExpr{location: loc},
@@ -762,7 +788,7 @@ defmodule Electric.Replication.Eval.Parser do
            args: [lower_idx, upper_idx],
            type: {:internal, :slice},
            name: "internal_slice",
-           implementation: &build_slice_structure/2
+           implementation: &__MODULE__.build_slice_structure/2
          }}
       else
         {:ok,
@@ -771,7 +797,7 @@ defmodule Electric.Replication.Eval.Parser do
            args: [upper_idx],
            type: {:internal, :index},
            name: "internal_index",
-           implementation: &build_index_structure/1
+           implementation: &__MODULE__.build_index_structure/1
          }}
       end
     end
@@ -949,7 +975,9 @@ defmodule Electric.Replication.Eval.Parser do
       end
 
     func =
-      if test.nulltesttype == :IS_NULL, do: &Kernel.is_nil/1, else: &(not Kernel.is_nil(&1))
+      if test.nulltesttype == :IS_NULL,
+        do: &Casting.pg_is_null/1,
+        else: &Casting.pg_is_not_null/1
 
     {:ok,
      %Func{
@@ -972,12 +1000,12 @@ defmodule Electric.Replication.Eval.Parser do
       if arg.type == :bool do
         func =
           case test.booltesttype do
-            :IS_TRUE -> &(&1 == true)
-            :IS_NOT_TRUE -> &(&1 != true)
-            :IS_FALSE -> &(&1 == false)
-            :IS_NOT_FALSE -> &(&1 != false)
-            :IS_UNKNOWN -> &(&1 == nil)
-            :IS_NOT_UNKNOWN -> &(&1 != nil)
+            :IS_TRUE -> &Casting.pg_is_true/1
+            :IS_NOT_TRUE -> &Casting.pg_is_not_true/1
+            :IS_FALSE -> &Casting.pg_is_false/1
+            :IS_NOT_FALSE -> &Casting.pg_is_not_false/1
+            :IS_UNKNOWN -> &Casting.pg_is_null/1
+            :IS_NOT_UNKNOWN -> &Casting.pg_is_not_null/1
           end
 
         {:ok,
@@ -1216,6 +1244,7 @@ defmodule Electric.Replication.Eval.Parser do
          {:ok, %{args: [lexpr_type, rexpr_type], returns: :bool} = concrete} <-
            Lookups.pick_concrete_operator_overload(choices, [lexpr, fake_rexpr], env),
          {:ok, args} <- cast_unknowns([lexpr, rexpr], [lexpr_type, {:array, rexpr_type}], env),
+         :ok <- validate_text_order(concrete, args, expr.location, env),
          {:ok, [lexpr, rexpr]} <- cast_implicit(args, [lexpr_type, {:array, rexpr_type}], env) do
       bool_array =
         concrete
@@ -1323,6 +1352,7 @@ defmodule Electric.Replication.Eval.Parser do
          {:ok, concrete} <- Lookups.pick_concrete_operator_overload(choices, args, env),
          :ok <- validate_comparable_elements(concrete, location, env),
          {:ok, args} <- cast_unknowns(args, concrete.args, env),
+         :ok <- validate_text_order(concrete, args, location, env),
          {:ok, args} <- cast_implicit(args, concrete.args, env) do
       {:ok, from_concrete(concrete, args)}
     else
@@ -1330,6 +1360,102 @@ defmodule Electric.Replication.Eval.Parser do
       :error -> {:error, {location, "Could not select an operator overload"}}
     end
   end
+
+  @text_ordering ~w("<" "<=" ">" ">=" greatest least)
+
+  defp validate_text_order(
+         %{name: name, args: types},
+         args,
+         location,
+         %{validate_live?: true} = env
+       )
+       when name in @text_ordering do
+    validate_byte_order(types, args, location, env, "text ordering")
+  end
+
+  defp validate_text_order(_concrete, _args, _location, _env), do: :ok
+
+  # A row-dependent COALESCE can pass a nondeterministic collation into a comparison in
+  # regenerated subquery SQL. Check it after folding constants, like the DNF planner did.
+  defp validate_subquery_coalesce(ast, queries, %{validate_live?: true} = env)
+       when map_size(queries) > 0 do
+    case Walker.reduce(ast, &validate_coalesce/3, nil, env) do
+      {:ok, nil} -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
+  defp validate_subquery_coalesce(_ast, _queries, _env), do: :ok
+
+  defp validate_coalesce(
+         %Func{name: "coalesce", type: type, args: [%Array{elements: args, location: location}]},
+         nil,
+         env
+       ) do
+    with :ok <- validate_byte_order([type], args, location, env, "COALESCE on text") do
+      {:ok, nil}
+    end
+  end
+
+  defp validate_coalesce(_node, nil, _env), do: {:ok, nil}
+
+  defp validate_byte_order(types, args, location, env, operation) do
+    if Enum.any?(types, &collatable_type?/1) and not byte_order?(args, env) do
+      {:error,
+       {location,
+        ~s|#{operation} needs byte order because Postgres uses the column's collation. To use byte order, add COLLATE "C" to the column|}}
+    else
+      :ok
+    end
+  end
+
+  defp collatable_type?({:array, type}), do: collatable_type?(type)
+  defp collatable_type?(type), do: type in [:text, :varchar, :bpchar, :name]
+
+  # An explicit collation takes precedence over column collations. Nondefault column
+  # collations take precedence over the database default.
+  defp byte_order?(args, env) do
+    case combined_collation(args, env.collations) do
+      :default -> env.default_collation_byte_order?
+      :explicit -> true
+      byte_order? -> byte_order?
+    end
+  end
+
+  defp combined_collation(args, collations),
+    do: Enum.reduce(args, :default, &merge_collations(collation(&1, collations), &2))
+
+  defp collation(%Ref{collation: collation}, _) when collation in ["C", "POSIX"], do: :explicit
+  defp collation(%Func{name: name}, _) when name in ["COLLATE C", "COLLATE POSIX"], do: :explicit
+
+  defp collation(%Ref{path: path, type: type}, collations) do
+    if collatable_type?(type) do
+      case Map.fetch(collations, path) do
+        {:ok, nil} -> :default
+        {:ok, byte_order?} -> byte_order?
+        :error -> false
+      end
+    else
+      :default
+    end
+  end
+
+  defp collation(%{type: type} = node, collations) do
+    if collatable_type?(type) do
+      args = Map.get(node, :args) || Map.get(node, :elements, [])
+      combined_collation(args, collations)
+    else
+      :default
+    end
+  end
+
+  defp collation(_node, _collations), do: :default
+
+  defp merge_collations(:explicit, _), do: :explicit
+  defp merge_collations(_, :explicit), do: :explicit
+  defp merge_collations(:default, other), do: other
+  defp merge_collations(other, :default), do: other
+  defp merge_collations(left, right), do: left and right
 
   # json, jsonb and bytea values are held as the text Postgres sent (their input functions are
   # no-ops), so no operator over them exists. The array operators are generic over the element
@@ -1355,11 +1481,12 @@ defmodule Electric.Replication.Eval.Parser do
   @bounded_constant_error "array constants with lower bounds other than 1 are not supported"
 
   defp explicit_cast_const(
-         %Const{type: type, value: value, meta: meta} = const,
+         %Const{type: type, value: value, location: loc, meta: meta} = const,
          target_type,
          %Env{} = env
        ) do
-    with {:ok, %Func{} = func} <- as_dynamic_cast(const, target_type, env) do
+    with :ok <- validate_cast_precision(value, target_type, loc, env),
+         {:ok, %Func{} = func} <- as_dynamic_cast(const, target_type, env) do
       case try_applying(%{func | args: [value]}) do
         {:ok, result_const} ->
           {:ok, %{result_const | meta: meta}}
@@ -1395,6 +1522,7 @@ defmodule Electric.Replication.Eval.Parser do
            find_available_functions(name, length(args), location, env),
          {:ok, concrete} <- Lookups.pick_concrete_function_overload(choices, args, env),
          {:ok, args} <- cast_unknowns(args, concrete.args, env),
+         :ok <- validate_text_order(concrete, args, location, env),
          {:ok, args} <- cast_implicit(args, concrete.args, env) do
       {:ok, from_concrete(concrete, args)}
     else
@@ -1504,6 +1632,8 @@ defmodule Electric.Replication.Eval.Parser do
          arg
 
        %{type: from_type} = arg, to_type ->
+         check_implicit_precision(arg, to_type, env)
+
          case Map.fetch(env.implicit_casts, {from_type, to_type}) do
            {:ok, :as_is} ->
              arg
@@ -1551,6 +1681,8 @@ defmodule Electric.Replication.Eval.Parser do
          end
 
        %{type: from_type} = arg, to_type ->
+         check_implicit_precision(arg, to_type, env)
+
          case Map.fetch!(env.implicit_casts, {from_type, to_type}) do
            :as_is ->
              arg
@@ -1569,6 +1701,19 @@ defmodule Electric.Replication.Eval.Parser do
     {:error, {_loc, _message}} = error -> error
   end
 
+  @max_exact_float64_integer 9_007_199_254_740_992
+
+  defp check_implicit_precision(
+         %Const{type: :int8, value: value, location: loc},
+         target,
+         %{validate_live?: true}
+       )
+       when target in [:numeric, :float4, :float8] and is_integer(value) and
+              abs(value) > @max_exact_float64_integer,
+       do: throw({:error, {loc, "int8 literal exceeds the exact float64 integer range"}})
+
+  defp check_implicit_precision(_arg, _target, _env), do: :ok
+
   defp cast_unknowns(processed_args, arg_list, env) do
     {:ok,
      Enum.zip_with(processed_args, arg_list, fn
@@ -1576,10 +1721,15 @@ defmodule Electric.Replication.Eval.Parser do
          %Const{type: type, value: nil, location: loc, meta: meta}
 
        %UnknownConst{value: value, location: loc, meta: meta}, type ->
-         case Env.parse_const(env, value, type) do
-           {:ok, %PgInterop.Array.Bounded{}} -> throw({:error, {loc, @bounded_constant_error}})
-           {:ok, value} -> %Const{type: type, location: loc, value: value, meta: meta}
+         with :ok <- validate_cast_precision(value, type, loc, env),
+              {:ok, value} <- Env.parse_const(env, value, type) do
+           if is_struct(value, PgInterop.Array.Bounded),
+             do: throw({:error, {loc, @bounded_constant_error}})
+
+           %Const{type: type, location: loc, value: value, meta: meta}
+         else
            :error -> throw({:error, {loc, "invalid syntax for type #{readable(type)}: #{value}"}})
+           {:error, _} = error -> throw(error)
          end
 
        arg, _ ->
@@ -1595,7 +1745,7 @@ defmodule Electric.Replication.Eval.Parser do
   defp infer_unknown(%UnknownConst{value: value, location: loc, meta: meta}),
     do: %Const{type: :text, value: value, location: loc, meta: meta}
 
-  defp make_const(kind, value, loc) do
+  defp make_const(kind, value, loc, env) do
     case {kind, value} do
       {:ival, value} when is_pg_int4(value) ->
         {:ok, %Const{type: :int4, value: value, location: loc}}
@@ -1604,7 +1754,7 @@ defmodule Electric.Replication.Eval.Parser do
         {:ok, %Const{type: :int8, value: value, location: loc}}
 
       {:fval, value} ->
-        make_numeric_const(value, loc)
+        make_numeric_const(value, loc, env)
 
       {:boolval, value} ->
         {:ok, %Const{type: :bool, value: value, location: loc}}
@@ -1620,7 +1770,7 @@ defmodule Electric.Replication.Eval.Parser do
   # pg_query's ival field is a 32-bit int and Postgres renders FCONST verbatim, so everything wider
   # than int4 arrives here as its literal text: bigints, exponents, a bare leading or trailing decimal
   # point, PG16 digit separators and radix prefixes.
-  defp make_numeric_const(literal, loc) do
+  defp make_numeric_const(literal, loc, env) do
     digits = String.replace(literal, "_", "")
 
     case parse_pg_integer(digits) do
@@ -1631,21 +1781,90 @@ defmodule Electric.Replication.Eval.Parser do
         {:ok, %Const{type: :int8, value: value, location: loc}}
 
       {:ok, value} ->
-        {:ok, %Const{type: :numeric, value: value * 1.0, location: loc}}
+        with :ok <- validate_numeric_precision(Integer.to_string(value), loc, env) do
+          {:ok, %Const{type: :numeric, value: value * 1.0, location: loc}}
+        end
 
       :error ->
-        case Float.parse(pad_decimal_point(digits)) do
-          {value, ""} ->
-            value = unsign_numeric_zero(value, digits)
-            {:ok, %Const{type: :numeric, value: value, location: loc}}
+        with :ok <- validate_numeric_precision(digits, loc, env) do
+          case Float.parse(pad_decimal_point(digits)) do
+            {value, ""} ->
+              value = unsign_numeric_zero(value, digits)
+              {:ok, %Const{type: :numeric, value: value, location: loc}}
 
-          _ ->
-            {:error, {loc, "unsupported numeric literal #{literal}"}}
+            _ ->
+              {:error, {loc, "unsupported numeric literal #{literal}"}}
+          end
         end
     end
   rescue
     ArithmeticError -> {:error, {loc, "numeric literal #{literal} is out of range"}}
   end
+
+  defp validate_numeric_precision(digits, loc, env) do
+    if env.validate_live? and numeric_text_precision_exceeded?(digits) do
+      numeric_precision_error(loc)
+    else
+      :ok
+    end
+  end
+
+  defp validate_cast_precision(value, :numeric, loc, env) when is_binary(value),
+    do: validate_numeric_precision(value, loc, env)
+
+  defp validate_cast_precision(
+         value,
+         {:array, :numeric} = type,
+         loc,
+         %{validate_live?: true} = env
+       )
+       when is_binary(value) do
+    case Env.parse_const(env, value, {:array, :text}) do
+      {:ok, array} -> validate_cast_precision(array, type, loc, env)
+      :error -> :ok
+    end
+  end
+
+  defp validate_cast_precision(array, {:array, :numeric}, loc, %{validate_live?: true})
+       when is_list(array) or is_struct(array, PgInterop.Array.Bounded) do
+    elements = array |> PgInterop.Array.elements() |> List.flatten()
+
+    if Enum.any?(elements, &numeric_text_precision_exceeded?/1) do
+      numeric_precision_error(loc)
+    else
+      :ok
+    end
+  end
+
+  defp validate_cast_precision(_value, _type, _loc, _env), do: :ok
+
+  defp validate_folded_cast(
+         %Func{type: :numeric, implementation: impl},
+         [%Const{value: value, location: loc}],
+         env
+       ) do
+    if impl == (&Casting.parse_numeric/1),
+      do: validate_cast_precision(value, :numeric, loc, env),
+      else: :ok
+  end
+
+  defp validate_folded_cast(
+         %Func{type: {:array, :numeric} = type, name: name},
+         [%Const{value: value, location: loc}],
+         env
+       )
+       when name in ["text_to_numeric[]", "text[]_to_numeric[]"],
+       do: validate_cast_precision(value, type, loc, env)
+
+  defp validate_folded_cast(_func, _args, _env), do: :ok
+
+  defp numeric_text_precision_exceeded?(value),
+    do: is_binary(value) and Casting.numeric_precision_exceeded?(String.trim(value))
+
+  defp numeric_precision_error(loc),
+    do:
+      {:error,
+       {loc, "numeric literal exceeds the 15 significant digits this service evaluates exactly"}}
 
   defp pad_decimal_point(digits) do
     digits
@@ -1902,11 +2121,13 @@ defmodule Electric.Replication.Eval.Parser do
   defp extract_base_type_name({:enum, type}), do: type
   defp extract_base_type_name(type), do: type
 
-  defp build_index_structure(index) do
+  @doc false
+  def build_index_structure(index) do
     {:index, index}
   end
 
-  defp build_slice_structure(lower_idx, upper_idx) do
+  @doc false
+  def build_slice_structure(lower_idx, upper_idx) do
     {:slice, lower_idx, upper_idx}
   end
 

@@ -142,6 +142,7 @@ defmodule Electric.Shapes.Consumer.Materializer do
         index: %{},
         tag_indices: %{},
         value_counts: %{},
+        link_values_dirty?: false,
         preserve_numeric_keys?: composite_numeric?(opts.materialized_type),
         pending_events: %{},
         offset: LogOffset.before_all(),
@@ -197,7 +198,7 @@ defmodule Electric.Shapes.Consumer.Materializer do
   def handle_continue({:read_stream, storage}, state) do
     state = read_history_up_to_subscribed(state, storage)
     write_link_values(state)
-    {:noreply, state}
+    {:noreply, %{state | link_values_dirty?: false}}
   catch
     :duplicate_key -> {:stop, duplicate_key_stop(state), state}
   end
@@ -493,11 +494,23 @@ defmodule Electric.Shapes.Consumer.Materializer do
 
           {state, merge_events(events, new_events),
            MapSet.union(txids, MapSet.new(Map.get(headers, :txids, []))),
-           MapSet.union(txids8, MapSet.new(Map.get(headers, :txids8, [])))}
+           MapSet.union(
+             txids8,
+             headers |> Map.get(:txids8, []) |> normalize_txids8() |> MapSet.new()
+           )}
       end)
 
     events = with_txids(events, txids, txids8)
     %{state | pending_events: merge_events(state.pending_events, events)}
+  end
+
+  defp normalize_txids8([]), do: []
+
+  defp normalize_txids8(ids) do
+    Enum.map(ids, fn
+      id when is_binary(id) -> String.to_integer(id)
+      id -> id
+    end)
   end
 
   defp with_txids(events, _txids, _txids8) when events == %{}, do: events
@@ -521,9 +534,11 @@ defmodule Electric.Shapes.Consumer.Materializer do
       end
     end
 
-    write_link_values(state)
+    if state.link_values_dirty? do
+      write_link_values(state)
+    end
 
-    %{state | pending_events: %{}}
+    %{state | pending_events: %{}, link_values_dirty?: false}
   end
 
   defp maybe_flush_pending_events(state, _commit?), do: state
@@ -586,11 +601,11 @@ defmodule Electric.Shapes.Consumer.Materializer do
     do: %{acc | move_in: ins ++ acc.move_in, move_out: outs ++ acc.move_out}
 
   defp apply_changes(changes, state) do
-    {{index, tag_indices}, {value_counts, _, events}} =
+    {{index, tag_indices}, {value_counts, _, events, dirty?}} =
       Enum.reduce(
         changes,
         {{state.index, state.tag_indices},
-         {state.value_counts, state.preserve_numeric_keys?, []}},
+         {state.value_counts, state.preserve_numeric_keys?, [], false}},
         fn
           %Changes.NewRecord{
             key: key,
@@ -599,8 +614,12 @@ defmodule Electric.Shapes.Consumer.Materializer do
             active_conditions: ac
           },
           {{index, tag_indices}, counts_and_events} ->
-            {value, original_string} = cast!(record, state)
             if is_map_key(index, key), do: throw(:duplicate_key)
+            key = copy_retained(key)
+            move_tags = copy_retained(move_tags)
+            {value, original_string} = cast!(record, state)
+            value = copy_retained(value)
+            original_string = copy_retained(original_string)
             included? = evaluate_inclusion(move_tags, ac)
 
             index =
@@ -642,6 +661,7 @@ defmodule Electric.Shapes.Consumer.Materializer do
 
             if columns_present or has_tag_updates or has_ac_update or pk_changed do
               old_entry = Map.fetch!(index, old_key)
+              stored_key = copy_retained(key)
 
               # When the primary key changes, re-index every existing tag for the new key.
               tags_to_remove =
@@ -650,7 +670,9 @@ defmodule Electric.Shapes.Consumer.Materializer do
                   else: removed_move_tags
 
               new_tags =
-                if has_tag_updates or move_tags != [], do: move_tags, else: old_entry.tags
+                if has_tag_updates or move_tags != [],
+                  do: copy_retained(move_tags),
+                  else: old_entry.tags
 
               new_ac = if ac != [], do: ac, else: old_entry.active_conditions
               new_included? = evaluate_inclusion(new_tags, new_ac)
@@ -658,16 +680,18 @@ defmodule Electric.Shapes.Consumer.Materializer do
               tag_indices =
                 tag_indices
                 |> remove_row_from_tag_indices(old_key, tags_to_remove)
-                |> add_row_to_tag_indices(key, new_tags)
+                |> add_row_to_tag_indices(stored_key, new_tags)
 
               if columns_present do
                 {value, original_string} = cast!(record, state)
+                value = copy_retained(value)
+                original_string = copy_retained(original_string)
                 old_value = old_entry.value
 
                 index =
                   index
                   |> Map.delete(old_key)
-                  |> Map.put(key, %{
+                  |> Map.put(stored_key, %{
                     value: value,
                     original_string: original_string,
                     tags: new_tags,
@@ -699,7 +723,7 @@ defmodule Electric.Shapes.Consumer.Materializer do
                 index =
                   index
                   |> Map.delete(old_key)
-                  |> Map.put(key, %{
+                  |> Map.put(stored_key, %{
                     old_entry
                     | tags: new_tags,
                       active_conditions: new_ac,
@@ -767,39 +791,61 @@ defmodule Electric.Shapes.Consumer.Materializer do
 
     events = Enum.group_by(events, &elem(&1, 0), &elem(&1, 1))
 
-    {%{state | index: index, value_counts: value_counts, tag_indices: tag_indices}, events}
+    {%{
+       state
+       | index: index,
+         value_counts: value_counts,
+         tag_indices: tag_indices,
+         link_values_dirty?: state.link_values_dirty? or dirty?
+     }, events}
   end
 
-  defp increment_value({value_counts, preserve?, events}, value, original_string) do
+  defp increment_value({value_counts, preserve?, events, dirty?}, value, original_string) do
     case Map.get(value_counts, value) do
       {count, original} ->
-        {Map.put(value_counts, value, {count + 1, original}), preserve?, events}
+        {Map.put(value_counts, value, {count + 1, original}), preserve?, events, dirty?}
 
       nil ->
         count = if preserve?, do: {1, original_string}, else: 1
 
         {Map.put(value_counts, value, count), preserve?,
-         [{:move_in, {value, original_string}} | events]}
+         [{:move_in, {value, original_string}} | events], true}
 
       count ->
-        {Map.put(value_counts, value, count + 1), preserve?, events}
+        {Map.put(value_counts, value, count + 1), preserve?, events, dirty?}
     end
   end
 
-  defp decrement_value({value_counts, preserve?, events}, value, original_string) do
+  defp decrement_value({value_counts, preserve?, events, dirty?}, value, original_string) do
     # If we're decrementing, it must have been added before
     case Map.fetch!(value_counts, value) do
       count when count == 1 or elem(count, 0) == 1 ->
         {Map.delete(value_counts, value), preserve?,
-         [{:move_out, {value, original_string}} | events]}
+         [{:move_out, {value, original_string}} | events], true}
 
       {count, original} ->
-        {Map.put(value_counts, value, {count - 1, original}), preserve?, events}
+        {Map.put(value_counts, value, {count - 1, original}), preserve?, events, dirty?}
 
       count ->
-        {Map.put(value_counts, value, count - 1), preserve?, events}
+        {Map.put(value_counts, value, count - 1), preserve?, events, dirty?}
     end
   end
+
+  # Detach retained sub-binaries from larger WAL packet binaries before storing them in
+  # long-lived materializer maps.
+  defp copy_retained(bin) when is_binary(bin), do: :binary.copy(bin)
+  defp copy_retained(list) when is_list(list), do: Enum.map(list, &copy_retained/1)
+
+  defp copy_retained(tuple) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> Enum.map(&copy_retained/1) |> List.to_tuple()
+
+  defp copy_retained(%PgInterop.Array.Bounded{elements: elements} = array),
+    do: %{array | elements: copy_retained(elements)}
+
+  defp copy_retained(%Eval.SublinkKey.Text{text: text} = key),
+    do: %{key | text: :binary.copy(text)}
+
+  defp copy_retained(other), do: other
 
   # Position-aware tag indexing: tags are "/" separated strings where each slot
   # corresponds to a DNF position. Non-empty slots are indexed as {pos, hash}.

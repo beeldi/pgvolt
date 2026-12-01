@@ -4,9 +4,11 @@ defmodule Electric.Replication.Eval.RunnerTest do
 
   import Support.DbSetup
 
+  alias Electric.Replication.Changes.{NewRecord, UpdatedRecord}
   alias Electric.Replication.Eval.Runner
   alias Electric.Replication.Eval.Parser
   alias Electric.Replication.Eval.SublinkKey
+  alias Electric.Shapes.{Shape, WhereClause}
   alias Support.PgExpressionGenerator
 
   describe "record_to_ref_values/3" do
@@ -84,6 +86,57 @@ defmodule Electric.Replication.Eval.RunnerTest do
                  "payload" => "\\x68656c6c6f",
                  "absent" => nil
                })
+    end
+  end
+
+  describe "numeric row filtering" do
+    test "includes inserts and updates with a 17-digit numeric value" do
+      relation = {"public", "employees"}
+
+      where =
+        Parser.parse_and_validate_expression!("salary <> 0", refs: %{["salary"] => :numeric})
+
+      shape = %Shape{root_table: relation, root_table_id: 1, where: where}
+      record = %{"id" => "1", "salary" => "0.33333333333333333", "name" => "Kim"}
+      updated_record = %{record | "name" => "Kai"}
+
+      insert = %NewRecord{relation: relation, record: record}
+
+      update = %UpdatedRecord{
+        relation: relation,
+        old_record: record,
+        record: updated_record,
+        changed_columns: MapSet.new(["name"])
+      }
+
+      assert {[^insert], [^update]} =
+               {Shape.convert_change(shape, insert), Shape.convert_change(shape, update)}
+    end
+
+    test "casts 17-digit text values the same way in new and restored clauses" do
+      refs = %{["text_col"] => :text}
+      record = %{"text_col" => "5.1234567890123456"}
+
+      clause = "pg_catalog.numeric(text_col) > 5"
+      created = Parser.parse_and_validate_expression!(clause, refs: refs)
+      restored = Parser.parse_and_validate_expression!(clause, refs: refs, validate_live?: false)
+
+      assert {{:ok, true}, {:ok, true}} =
+               {WhereClause.includes_record_result(created, record),
+                WhereClause.includes_record_result(restored, record)}
+    end
+
+    test "compares a long numeric value as a double and keeps it non-null" do
+      refs = %{["score"] => :numeric}
+      record = %{"score" => "0.1234567890123456"}
+
+      assert {:ok, %{["score"] => 0.1234567890123456}} =
+               Runner.record_to_ref_values(refs, record)
+
+      for {query, expected} <- [{"score > 0", true}, {"score IS NULL", false}] do
+        where = Parser.parse_and_validate_expression!(query, refs: refs)
+        assert {:ok, ^expected} = WhereClause.includes_record_result(where, record)
+      end
     end
   end
 
@@ -665,7 +718,7 @@ defmodule Electric.Replication.Eval.RunnerTest do
     defp execute_runner(clause) do
       try do
         clause
-        |> Parser.parse_and_validate_expression!()
+        |> Parser.parse_and_validate_expression!(default_collation_byte_order?: true)
         |> Runner.execute(%{})
       rescue
         err -> {:error, err}

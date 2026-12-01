@@ -15,7 +15,7 @@ defmodule Electric.Shapes.UnevaluableRowSignalTest do
   alias Electric.StackSupervisor.Telemetry
 
   @event [:electric, :shape, :unevaluable_row_excluded]
-  @refs %{["deletedAt"] => :timestamptz, ["value"] => :text}
+  @refs %{["deletedAt"] => :timestamptz, ["value"] => :text, ["score"] => :numeric}
 
   setup do
     test_pid = self()
@@ -54,6 +54,11 @@ defmodule Electric.Shapes.UnevaluableRowSignalTest do
 
     # Assert
     refute_receive {:unevaluable_row, _, _}, 100
+  end
+
+  test "stays quiet for a numeric row above the literal precision limit" do
+    assert includes?("score > 0", %{"score" => "0.1234567890123456"})
+    refute_receive {:unevaluable_row, _, _}
   end
 
   test "stays quiet for a row the predicate includes" do
