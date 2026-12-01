@@ -63,4 +63,68 @@ defmodule Electric.Postgres.ReplicationConnectionTest do
       assert ReplicationConnection.decode_lsn("-1/0") == :error
     end
   end
+
+  describe "data batch callbacks" do
+    defmodule BatchRecordingCallback do
+      use ReplicationConnection
+
+      @impl true
+      def init(test_pid), do: {:ok, %{test_pid: test_pid, batch: []}}
+
+      @impl true
+      def handle_data_batch_start(state) do
+        send(state.test_pid, :batch_start)
+        %{state | batch: []}
+      end
+
+      @impl true
+      def handle_data(<<"pause">>, state) do
+        send(state.test_pid, {:data, "pause"})
+        {:noreply_and_pause, [], %{state | batch: ["pause" | state.batch]}}
+      end
+
+      def handle_data(data, state) do
+        send(state.test_pid, {:data, data})
+        {:noreply, %{state | batch: [data | state.batch]}}
+      end
+
+      @impl true
+      def handle_data_batch_end(state) do
+        send(state.test_pid, {:batch_end, Enum.reverse(state.batch)})
+        {:noreply, %{state | batch: []}}
+      end
+    end
+
+    test "calls handle_data_batch_start and handle_data_batch_end around a copy batch" do
+      state = %ReplicationConnection{
+        state: {BatchRecordingCallback, %{test_pid: self(), batch: []}},
+        streaming: 500
+      }
+
+      assert {:keep_state, _state} =
+               ReplicationConnection.dispatch_copy_batch(["a", "b", "c"], state)
+
+      assert_received :batch_start
+      assert_received {:data, "a"}
+      assert_received {:data, "b"}
+      assert_received {:data, "c"}
+      assert_received {:batch_end, ["a", "b", "c"]}
+    end
+
+    test "calls handle_data_batch_end before pausing mid-batch and buffers remaining copies" do
+      state = %ReplicationConnection{
+        state: {BatchRecordingCallback, %{test_pid: self(), batch: []}},
+        streaming: 500
+      }
+
+      assert {:keep_state, %{paused: true, buffered_copies: ["c"]}} =
+               ReplicationConnection.dispatch_copy_batch(["a", "pause", "c"], state)
+
+      assert_received :batch_start
+      assert_received {:data, "a"}
+      assert_received {:data, "pause"}
+      assert_received {:batch_end, ["a", "pause"]}
+      refute_received {:data, "c"}
+    end
+  end
 end

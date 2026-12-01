@@ -59,9 +59,11 @@ defmodule Electric.Shapes.FilterDrainSymmetryTest do
   defp residue(%Filter{} = filter) do
     [
       shapes: filter.shapes_table,
+      shape_templates: filter.shape_templates_table,
       tables: filter.tables_table,
       where_cond: filter.where_cond_table,
       other_shapes: filter.other_shapes_table,
+      residuals: filter.residuals_table,
       eq_index: filter.eq_index_table,
       incl_index: filter.incl_index_table,
       incl_index_paths: filter.incl_index_paths_table,

@@ -34,6 +34,7 @@ defmodule Electric.Shapes.Api.Response do
     @electric_known_error_header,
     @retry_after_header
   ]
+  @electric_headers_csv Enum.join(@electric_headers, ",")
 
   defstruct [
     :handle,
@@ -118,6 +119,18 @@ defmodule Electric.Shapes.Api.Response do
 
   def final(%__MODULE__{} = response) do
     %{response | finalized?: true}
+  end
+
+  @doc false
+  def finalize_for_request(%__MODULE__{finalized?: true} = response, _request), do: response
+
+  def finalize_for_request(%__MODULE__{} = response, %Api.Request{new_changes_pid: pid})
+      when is_pid(pid) do
+    ensure_cleanup(response)
+  end
+
+  def finalize_for_request(%__MODULE__{} = response, %Api.Request{}) do
+    final(response)
   end
 
   # nginx's "client closed request" convention. It exists so server-side accounting
@@ -296,13 +309,163 @@ defmodule Electric.Shapes.Api.Response do
 
   @doc false
   @spec client_headers(t(), map()) :: %{binary() => binary()}
-  def client_headers(%__MODULE__{} = response, query_params \\ %{}) do
-    %Plug.Conn{method: "GET", query_params: query_params}
-    |> Plug.Conn.put_resp_content_type("application/json")
-    |> put_resp_headers(response)
-    |> Map.fetch!(:resp_headers)
-    |> Map.new()
+  def client_headers(response, query_params \\ %{})
+
+  def client_headers(%__MODULE__{response_type: :subset} = response, _query_params) do
+    %{
+      "cache-control" => "max-age=0, private, must-revalidate",
+      "content-type" => "application/json; charset=utf-8",
+      @electric_snapshot_header => "true"
+    }
+    |> map_put_source_positions(response)
+    |> map_put_cache_header("cache-control", "no-cache", response.api)
+    |> map_put_if(response.handle != nil, @electric_handle_header, response.handle)
+    |> map_put_schema(response)
+    |> map_put_offset(response)
+    |> map_put_known_error(response)
   end
+
+  def client_headers(%__MODULE__{} = response, query_params) do
+    %{
+      "cache-control" => "max-age=0, private, must-revalidate",
+      "content-type" => "application/json; charset=utf-8"
+    }
+    |> map_put_source_positions(response)
+    |> map_put_cache_headers(response)
+    |> map_put_cursor(response, query_params)
+    |> map_put_etag(response)
+    |> map_put_if(response.handle != nil, @electric_handle_header, response.handle)
+    |> map_put_schema(response)
+    |> map_put_if(response.up_to_date, @electric_up_to_date_header, "")
+    |> map_put_has_data(response)
+    |> map_put_offset(response)
+    |> map_put_known_error(response)
+    |> map_put_retry_after(response)
+    |> map_put_sse(response)
+  end
+
+  defp map_put_if(headers, true, key, value), do: Map.put(headers, key, value)
+  defp map_put_if(headers, false, _key, _value), do: headers
+
+  defp map_put_source_positions(headers, %__MODULE__{
+         status: status,
+         shape_definition: %Shape{source_positions: :full_xid, source_generation: generation},
+         params: %{source_positions: :full_xid}
+       })
+       when status in [200, 204, 304] and is_binary(generation) do
+    headers
+    |> Map.put(@electric_source_positions_header, "mvcc-full-xid-v1")
+    |> Map.put(@electric_source_generation_header, generation)
+  end
+
+  defp map_put_source_positions(headers, _response), do: headers
+
+  defp map_put_cache_header(headers, key, value, %{send_cache_headers?: true}),
+    do: Map.put(headers, key, value)
+
+  defp map_put_cache_header(headers, _key, _value, %{send_cache_headers?: false}), do: headers
+
+  defp map_put_cache_headers(headers, %__MODULE__{status: 409, api: api, handle: handle}) do
+    age = if is_nil(handle), do: 1, else: 60
+    map_put_cache_header(headers, "cache-control", "public, max-age=#{age}, must-revalidate", api)
+  end
+
+  defp map_put_cache_headers(headers, %__MODULE__{status: status, api: api})
+       when status >= 400 do
+    headers
+    |> map_put_cache_header("cache-control", "no-store", api)
+    |> map_put_cache_header("surrogate-control", "no-store", api)
+  end
+
+  defp map_put_cache_headers(headers, %__MODULE__{
+         params: %{offset: @before_all_offset},
+         api: api
+       }) do
+    map_put_cache_header(
+      headers,
+      "cache-control",
+      "public, max-age=604800, s-maxage=3600, stale-while-revalidate=2629746",
+      api
+    )
+  end
+
+  defp map_put_cache_headers(headers, %__MODULE__{
+         params: %{live: true, live_sse: true},
+         api: api
+       }) do
+    map_put_cache_header(
+      headers,
+      "cache-control",
+      "public, max-age=#{max(1, div(api.sse_timeout, 1000) - 1)}",
+      api
+    )
+  end
+
+  defp map_put_cache_headers(headers, %__MODULE__{params: %{live: true}, api: api}) do
+    map_put_cache_header(
+      headers,
+      "cache-control",
+      "public, max-age=5, stale-while-revalidate=5",
+      api
+    )
+  end
+
+  defp map_put_cache_headers(headers, %__MODULE__{params: %{live: false}, api: api}) do
+    map_put_cache_header(
+      headers,
+      "cache-control",
+      "public, max-age=#{api.max_age}, stale-while-revalidate=#{api.stale_age}",
+      api
+    )
+  end
+
+  defp map_put_cursor(headers, %__MODULE__{params: %{live: true}, api: api}, query_params) do
+    cursor =
+      api.long_poll_timeout
+      |> Utils.get_next_interval_timestamp(query_params["cursor"])
+      |> Integer.to_string()
+
+    Map.put(headers, @electric_cursor_header, cursor)
+  end
+
+  defp map_put_cursor(headers, _response, _query_params), do: headers
+
+  defp map_put_etag(headers, %__MODULE__{handle: nil}), do: headers
+  defp map_put_etag(headers, response), do: Map.put(headers, "etag", etag(response))
+
+  defp map_put_schema(headers, %__MODULE__{params: %{live: false}, status: 200} = response) do
+    Map.put(headers, @electric_schema_header, Api.encoded_schema(response))
+  end
+
+  defp map_put_schema(headers, _response), do: headers
+
+  defp map_put_has_data(headers, %__MODULE__{status: status}) when status >= 400, do: headers
+
+  defp map_put_has_data(headers, %__MODULE__{no_changes: true}),
+    do: Map.put(headers, @electric_has_data_header, "false")
+
+  defp map_put_has_data(headers, %__MODULE__{no_changes: false}),
+    do: Map.put(headers, @electric_has_data_header, "true")
+
+  defp map_put_offset(headers, %__MODULE__{offset: nil}), do: headers
+
+  defp map_put_offset(headers, %__MODULE__{offset: offset}),
+    do: Map.put(headers, @electric_offset_header, "#{offset}")
+
+  defp map_put_known_error(headers, %__MODULE__{known_error: nil}), do: headers
+
+  defp map_put_known_error(headers, %__MODULE__{known_error: known_error}),
+    do: Map.put(headers, @electric_known_error_header, "#{known_error}")
+
+  defp map_put_retry_after(headers, %__MODULE__{retry_after: nil}), do: headers
+
+  defp map_put_retry_after(headers, %__MODULE__{retry_after: seconds}),
+    do: Map.put(headers, @retry_after_header, "#{spread_retry_after(seconds)}")
+
+  defp map_put_sse(headers, %__MODULE__{params: %{live: true, live_sse: true}}),
+    do: Map.put(headers, "content-type", "text/event-stream")
+
+  defp map_put_sse(headers, _response), do: headers
 
   defp put_shape_handle_header(conn, %__MODULE__{handle: nil}) do
     conn
@@ -316,7 +479,7 @@ defmodule Electric.Shapes.Api.Response do
     Plug.Conn.put_resp_header(
       conn,
       @electric_schema_header,
-      response |> Api.schema() |> Jason.encode!()
+      Api.encoded_schema(response)
     )
   end
 
@@ -685,4 +848,7 @@ defmodule Electric.Shapes.Api.Response do
   end
 
   def electric_headers, do: @electric_headers
+
+  @doc false
+  def electric_headers_csv, do: @electric_headers_csv
 end

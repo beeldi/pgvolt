@@ -339,6 +339,21 @@ defmodule Support.TestUtils do
   end
 
   @doc """
+  A two-argument equality function local to a module version no longer loaded, as a shape the
+  catalog stored under another release holds one: calling it raises `BadFunctionError`.
+  """
+  def stale_function do
+    module = Module.concat(StaleFunctionProbe, "V#{System.unique_integer([:positive])}")
+    source = &"defmodule #{inspect(module)} do\n#{&1}\ndef equal, do: fn a, b -> a == b end\nend"
+    Code.compile_string(source.(""))
+    stored = :erlang.term_to_binary(module.equal())
+    :code.delete(module)
+    :code.purge(module)
+    Code.compile_string(source.("def changed, do: true"))
+    :erlang.binary_to_term(stored)
+  end
+
+  @doc """
   Register the calling process as a replication client to receive flush notifications.
   """
   def register_as_replication_client(stack_id) do

@@ -164,19 +164,32 @@ defmodule Electric.Postgres.Inspector.DirectInspector do
       attndims as array_dimensions,
       atttypmod as type_mod,
       attnotnull as not_null,
-      pg_collation.collisdeterministic AS deterministic_collation,
+      coll.collisdeterministic AS deterministic_collation,
       attgenerated != '' as is_generated,
       pg_type.typname as type,
       pg_type.typtype as type_kind, -- e.g. an enum is kind 'e'
       elem_pg_type.typname as array_type, -- type of the element inside the array or nil if it's not an array
       elem_pg_type.typtype as array_element_kind, -- the element's own kind, so an enum array stays an enum array
       format_type(pg_attribute.atttypid, pg_attribute.atttypmod) AS formatted_type,
-      array_position(indkey, attnum) as pk_position
+      array_position(indkey, attnum) as pk_position,
+      CASE coll.collprovider
+        WHEN 'd' THEN NULL -- the column inherits the database default
+        WHEN 'c' THEN coll.collcollate IN ('C', 'POSIX', 'C.UTF-8', 'C.utf8')
+        WHEN 'b' THEN to_jsonb(coll)->>'colllocale' IN ('C', 'POSIX', 'C.UTF-8', 'C.utf8')
+        ELSE false
+      END AS collation_byte_order,
+      -- The provider and builtin locale fields were added in different Postgres versions.
+      CASE coalesce(to_jsonb(db)->>'datlocprovider', 'c')
+        WHEN 'c' THEN db.datcollate IN ('C', 'POSIX', 'C.UTF-8', 'C.utf8')
+        WHEN 'b' THEN to_jsonb(db)->>'datlocale' IN ('C', 'POSIX', 'C.UTF-8', 'C.utf8')
+        ELSE false
+      END AS default_collation_byte_order
     FROM pg_class
     JOIN pg_namespace ON relnamespace = pg_namespace.oid
     JOIN pg_attribute ON attrelid = pg_class.oid AND attnum >= 0
     JOIN pg_type ON atttypid = pg_type.oid
-    LEFT JOIN pg_catalog.pg_collation ON attcollation = pg_collation.oid
+    JOIN pg_catalog.pg_database db ON db.datname = current_database()
+    LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = pg_attribute.attcollation
     LEFT JOIN pg_index ON indrelid = pg_class.oid AND indisprimary
     -- typelem is set on plenty of types that are not arrays -- point carries float8 in it --
     -- so joining on it alone reports a point column as an array of floats. typcategory 'A'

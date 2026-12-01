@@ -42,6 +42,7 @@ defmodule Electric.Shapes.Shape do
     locale: nil,
     localized_columns: [],
     localized_backing_columns: [],
+    bpchar_columns: [],
     shape_dependencies: [],
     shape_dependencies_handles: [],
     tag_structure: [],
@@ -187,6 +188,53 @@ defmodule Electric.Shapes.Shape do
   def composite_tag_encoding(%__MODULE__{} = shape),
     do: Map.get(shape, :composite_tag_encoding, :legacy)
 
+  @doc """
+  Whether every function the shape holds runs on the code loaded now.
+
+  The shape catalog stores a shape as an Erlang term, its where clause as the parser built it,
+  functions included. A local function runs only on the version of its module that built it, and
+  stored by a release whose module differed, it raises `BadFunctionError` once called. The
+  evaluation reads that raise as a row the clause excludes, so the shape would take no change
+  again, with nothing logged. An external function runs as long as its module exports it, and so
+  does a function a `Func` names by module, function and extra arguments.
+  """
+  @spec functions_loaded?(t()) :: boolean()
+  def functions_loaded?(%__MODULE__{} = shape), do: term_functions_loaded?(shape)
+
+  defp term_functions_loaded?(fun) when is_function(fun) do
+    case Function.info(fun, :type) do
+      {:type, :local} ->
+        {:module, module} = Function.info(fun, :module)
+        {:new_uniq, uniq} = Function.info(fun, :new_uniq)
+        Code.ensure_loaded?(module) and module.module_info(:md5) == uniq
+
+      {:type, :external} ->
+        {:module, module} = Function.info(fun, :module)
+        {:name, name} = Function.info(fun, :name)
+        {:arity, arity} = Function.info(fun, :arity)
+        Code.ensure_loaded?(module) and function_exported?(module, name, arity)
+    end
+  end
+
+  defp term_functions_loaded?(
+         %Parser.Func{implementation: {module, name, extra_args}, args: args} = func
+       ) do
+    Code.ensure_loaded?(module) and
+      function_exported?(module, name, length(args) + length(extra_args)) and
+      func |> Map.from_struct() |> term_functions_loaded?()
+  end
+
+  defp term_functions_loaded?([head | tail]),
+    do: term_functions_loaded?(head) and term_functions_loaded?(tail)
+
+  defp term_functions_loaded?(tuple) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> term_functions_loaded?()
+
+  defp term_functions_loaded?(map) when is_map(map),
+    do: map |> :maps.to_list() |> term_functions_loaded?()
+
+  defp term_functions_loaded?(_term), do: true
+
   def hash(%__MODULE__{} = shape) do
     {_comparable, hash} = comparable_hash(shape)
     hash
@@ -297,11 +345,21 @@ defmodule Electric.Shapes.Shape do
   def default_replica_mode, do: @default_replica
 
   def new(table, opts) when is_binary(table) and is_list(opts) do
+    new_for_table(table, opts, true)
+  end
+
+  @doc false
+  def parse_existing(table, opts) do
+    new_for_table(table, opts, false)
+  end
+
+  defp new_for_table(table, opts, validate_live?) do
     case Electric.Postgres.Identifiers.parse_relation(table) do
       {:ok, relation} ->
         opts
-        |> Keyword.put(:relation, relation)
-        |> new()
+        |> Map.new()
+        |> Map.put(:relation, relation)
+        |> new_from_opts(validate_live?)
 
       {:error, reason} ->
         {:error, {:table, [reason]}}
@@ -313,18 +371,20 @@ defmodule Electric.Shapes.Shape do
   # (including the root query)
   # Then for each subquery we create a shape struct, and put it into context so that next shape
   def new(opts) when is_list(opts) or is_map(opts) do
-    opts = Map.new(opts)
+    new_from_opts(Map.new(opts), true)
+  end
 
+  defp new_from_opts(opts, validate_live?) do
     if Map.get(opts, :select) do
       with {:ok, opts} <- make_opts_from_select(opts[:select], opts) do
-        make_new(Map.drop(opts, [:select]))
+        make_new(Map.drop(opts, [:select]), validate_live?)
       end
     else
-      make_new(opts)
+      make_new(opts, validate_live?)
     end
   end
 
-  defp make_new(opts) when is_list(opts) or is_map(opts) do
+  defp make_new(opts, validate_live?) do
     with {:ok, opts} <- NimbleOptions.validate(opts, @shape_schema),
          opts = Map.new(opts),
          :ok <- validate_source_positions(opts),
@@ -340,9 +400,8 @@ defmodule Electric.Shapes.Shape do
              supported_features,
              Map.put(opts, :queryable_columns, queryable_columns)
            ),
-         refs = Inspector.columns_to_expr(column_info),
          {:ok, where, shape_dependencies} <-
-           validate_where_clause(Map.get(opts, :where), opts, refs) do
+           validate_where_clause(Map.get(opts, :where), opts, column_info, validate_live?) do
       flags =
         [
           if(is_nil(Map.get(opts, :columns)) and is_nil(Map.get(opts, :queryable_columns)),
@@ -389,7 +448,8 @@ defmodule Electric.Shapes.Shape do
            localized_backing_columns(
              column_info,
              localized_columns(opts, selected_columns, column_info)
-           )
+           ),
+         bpchar_columns: bpchar_columns(column_info)
        }
        |> fill_tag_structure()}
     end
@@ -485,13 +545,15 @@ defmodule Electric.Shapes.Shape do
     }
   end
 
-  defp validate_where_clause(nil, _opts, _refs), do: {:ok, nil, []}
+  defp validate_where_clause(nil, _opts, _columns, _validate_live?), do: {:ok, nil, []}
 
-  defp validate_where_clause(where, %{inspector: inspector} = opts, refs) do
+  defp validate_where_clause(where, %{inspector: inspector} = opts, columns, validate_live?) do
+    refs = Inspector.columns_to_expr(columns)
+
     with {:ok, where} <- Parser.parse_query(where),
          {:ok, subqueries} <- Parser.extract_subqueries(where),
          {:ok, shape_dependencies, sublink_dependency_indexes} <-
-           build_shape_dependencies(subqueries, opts),
+           build_shape_dependencies(subqueries, opts, validate_live?),
          {:ok, dependency_refs} <- build_dependency_refs(shape_dependencies, inspector),
          all_refs =
            Map.merge(refs, expand_dependency_refs(dependency_refs, sublink_dependency_indexes)),
@@ -500,6 +562,13 @@ defmodule Electric.Shapes.Shape do
            Parser.validate_where_ast(where,
              params: opts[:params],
              refs: all_refs,
+             validate_live?: validate_live?,
+             collations:
+               Map.new(columns, fn column ->
+                 {[column.name], Map.get(column, :collation_byte_order, false)}
+               end),
+             default_collation_byte_order?:
+               Map.get(hd(columns), :default_collation_byte_order) == true,
              sublink_queries:
                expand_sublink_queries(shape_dependencies, sublink_dependency_indexes)
            ),
@@ -531,7 +600,7 @@ defmodule Electric.Shapes.Shape do
     end
   end
 
-  defp build_shape_dependencies(subqueries, opts) do
+  defp build_shape_dependencies(subqueries, opts, validate_live?) do
     # A dependency shape decides subquery membership, so it must read the stored value: projecting it would
     # compare on one language, and its table may carry no backing column at all.
     shared_opts =
@@ -555,7 +624,7 @@ defmodule Electric.Shapes.Shape do
              |> Map.put(:select, subquery)
              |> Map.put(:autofill_pk_select?, true)
              |> Map.put(:log_mode, :full)
-             |> new() do
+             |> new_from_opts(validate_live?) do
         # The row left of a subquery pairs with its select list in the order the list names its
         # columns, so a dependency keeps that order where a shape sorts its own.
         shape_dependency = %{shape_dependency | explicitly_selected_columns: columns}
@@ -849,6 +918,10 @@ defmodule Electric.Shapes.Shape do
     end)
   end
 
+  defp bpchar_columns(column_info) do
+    for %{name: name, type: type} <- column_info, type in ["bpchar", :bpchar], do: name
+  end
+
   @spec validate_relation(map(), term()) ::
           {:ok, Electric.oid_relation()} | {:error, {:table, [String.t()]}}
   defp validate_relation(%{relation: relation}, inspector) do
@@ -924,6 +997,23 @@ defmodule Electric.Shapes.Shape do
   end
 
   def convert_routed_change(
+        %__MODULE__{
+          tag_structure: [],
+          shape_dependencies: [],
+          where: nil,
+          locale: nil,
+          flags: %{selects_all_columns: true}
+        },
+        %Changes.UpdatedRecord{} = change
+      ) do
+    if MapSet.size(change.changed_columns) == 0 do
+      []
+    else
+      [%{change | move_tags: [], removed_move_tags: [], active_conditions: []}]
+    end
+  end
+
+  def convert_routed_change(
         %__MODULE__{tag_structure: [], shape_dependencies: []} = shape,
         change
       )
@@ -932,6 +1022,17 @@ defmodule Electric.Shapes.Shape do
       %{change | move_tags: [], active_conditions: []}
       |> filter_change_columns(shape)
     ]
+  end
+
+  def convert_routed_change(
+        %__MODULE__{tag_structure: [], shape_dependencies: []} = shape,
+        %Changes.UpdatedRecord{} = change
+      ) do
+    converted =
+      %{change | move_tags: [], removed_move_tags: [], active_conditions: []}
+      |> filter_change_columns(shape)
+
+    if should_keep_change?(converted), do: [converted], else: []
   end
 
   # Already converted by the router on behalf of this change's whole fan-out class. Membership and
@@ -1354,7 +1455,8 @@ defmodule Electric.Shapes.Shape do
       source_generation: Map.get(shape, :source_generation),
       locale: Map.get(shape, :locale),
       localized_columns: Map.get(shape, :localized_columns, []),
-      localized_backing_columns: Map.get(shape, :localized_backing_columns, [])
+      localized_backing_columns: Map.get(shape, :localized_backing_columns, []),
+      bpchar_columns: Map.get(shape, :bpchar_columns)
     }
   end
 
@@ -1402,7 +1504,8 @@ defmodule Electric.Shapes.Shape do
          source_generation: Map.get(data, "source_generation"),
          locale: Map.get(data, "locale"),
          localized_columns: Map.get(data, "localized_columns", []),
-         localized_backing_columns: Map.get(data, "localized_backing_columns", [])
+         localized_backing_columns: Map.get(data, "localized_backing_columns", []),
+         bpchar_columns: Map.get(data, "bpchar_columns")
        }
        |> fill_tag_structure()}
     end
@@ -1440,7 +1543,13 @@ defmodule Electric.Shapes.Shape do
         where ->
           refs = Inspector.columns_to_expr(column_info)
           {:ok, where} = Parser.parse_query(where)
-          Parser.validate_where_ast(where, params: Map.get(data, "params", %{}), refs: refs)
+
+          Parser.validate_where_ast(where,
+            params: Map.get(data, "params", %{}),
+            refs: refs,
+            validate_live?: false,
+            max_depth: :infinity
+          )
       end
 
     actual_selected_columns = selected_columns || Enum.map(column_info, & &1.name)

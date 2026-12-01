@@ -157,15 +157,27 @@ defmodule Electric.Shapes.Consumer do
     :ok
   end
 
-  def start_link(%{stack_id: stack_id, shape_handle: shape_handle} = _config) do
-    GenServer.start_link(__MODULE__, %{stack_id: stack_id, shape_handle: shape_handle},
+  def start_link(%{stack_id: stack_id, shape_handle: shape_handle} = config) do
+    GenServer.start_link(__MODULE__, config,
       name: name(stack_id, shape_handle),
       spawn_opt: Electric.StackConfig.spawn_opts(stack_id, :consumer)
     )
   end
 
   @impl GenServer
+  def init(%{stack_id: stack_id, shape_handle: shape_handle, shape: shape, opts: opts}) do
+    # Running initialization in `handle_continue/2` guarantees it completes before any
+    # mailbox message (`:handle_event`, `:await_snapshot_start`, relation changes) is
+    # dequeued, while still returning from `start_link/1` without blocking the supervisor.
+    {:ok, init_process(stack_id, shape_handle), {:continue, {:initialize_shape, shape, opts}}}
+  end
+
   def init(%{stack_id: stack_id, shape_handle: shape_handle}) do
+    # Two-step startup retained for callers that send `initialize_shape/3` separately.
+    {:ok, init_process(stack_id, shape_handle)}
+  end
+
+  defp init_process(stack_id, shape_handle) do
     activate_mocked_functions_from_test_process()
 
     Process.set_label({:consumer, shape_handle})
@@ -175,13 +187,14 @@ defmodule Electric.Shapes.Consumer do
     Logger.metadata(metadata)
     Electric.Telemetry.Sentry.set_tags_context(metadata)
 
-    # Shape initialization will be complete when we receive a message {:initialize_shape,
-    # <shape>, <shape_opts>} which the ShapeCache is expected to send as soon as this process
-    # is alive.
-    {:ok, State.new(stack_id, shape_handle)}
+    State.new(stack_id, shape_handle)
   end
 
   @impl GenServer
+  def handle_continue({:initialize_shape, shape, opts}, state) do
+    do_initialize_shape(shape, opts, state)
+  end
+
   def handle_continue(:stop_and_clean, state) do
     stop_and_clean(state)
   end
@@ -397,31 +410,14 @@ defmodule Electric.Shapes.Consumer do
     {:noreply, state, state.hibernate_after}
   end
 
+  # Concurrent cold-restore callers can both send :initialize_shape if they race on
+  # starting the consumer; ignore any duplicate once initialization has already run.
+  def handle_info({:initialize_shape, _shape, _opts}, %State{shape: %Shape{}} = state) do
+    {:noreply, state, state.hibernate_after}
+  end
+
   def handle_info({:initialize_shape, shape, opts}, state) do
-    %{stack_id: stack_id, shape_handle: shape_handle} = state
-
-    state = State.initialize_shape(state, shape, opts)
-
-    stack_storage = ShapeCache.Storage.for_stack(stack_id)
-    storage = ShapeCache.Storage.for_shape(shape_handle, stack_storage)
-
-    # TODO: Remove. Only needed for InMemoryStorage
-    case ShapeCache.Storage.start_link(storage) do
-      {:ok, _pid} -> :ok
-      :ignore -> :ok
-    end
-
-    case restore_checks(state, storage, opts.action) do
-      :removed ->
-        stop_and_clean(state)
-
-      :ok ->
-        writer = init_writer!(storage, shape, opts.action)
-
-        state = State.initialize(state, storage, writer)
-
-        finish_initialization(state, opts.action, Map.get(opts, :otel_ctx, nil))
-    end
+    do_initialize_shape(shape, opts, state)
   end
 
   def handle_info({ShapeCache.Storage, :flushed, flushed_offset}, state) do
@@ -586,7 +582,7 @@ defmodule Electric.Shapes.Consumer do
   defp consumer_can_suspend?(state) do
     is_snapshot_started(state) and not Shape.has_dependencies(state.shape) and
       not state.materializer_subscribed? and is_nil(state.deferred_materializer_subscription) and
-      is_nil(state.pending_txn) and state.txn_offset_mapping == [] and
+      is_nil(state.pending_txn) and State.txn_offset_mapping_empty?(state) and
       is_nil(state.pending_flush_offset) and is_nil(state.snapshotter)
   end
 
@@ -1032,8 +1028,13 @@ defmodule Electric.Shapes.Consumer do
   defp maybe_mark_last_change([], _commit), do: []
   defp maybe_mark_last_change(changes, nil), do: changes
 
-  defp maybe_mark_last_change(changes, _commit) do
-    [head | tail] = changes
+  defp maybe_mark_last_change(
+         [%Changes.PreparedChange{change: %{last?: true}} | _] = changes,
+         _commit
+       ),
+       do: changes
+
+  defp maybe_mark_last_change([head | tail], _commit) do
     # Only this shape's copy of the change is last, so the encoding prepared for the whole class
     # no longer describes it. Unwrapping drops it and this one change is re-encoded below.
     [%{converted(head) | last?: true} | tail]
@@ -1085,13 +1086,8 @@ defmodule Electric.Shapes.Consumer do
         "Processed the final fragment for transaction xid=#{txn.xid}, total_changes=#{txn.num_changes}"
       end)
 
-      %{
-        state
-        | writer: writer,
-          pending_txn: nil,
-          txn_offset_mapping:
-            state.txn_offset_mapping ++ [{state.latest_offset, txn_fragment.last_log_offset}]
-      }
+      %{state | writer: writer, pending_txn: nil}
+      |> State.push_txn_offset(state.latest_offset, txn_fragment.last_log_offset)
     else
       Logger.debug(fn ->
         "No relevant changes written in transaction xid=#{txn.xid}"
@@ -1199,7 +1195,13 @@ defmodule Electric.Shapes.Consumer do
 
         notification =
           if result.state.latest_offset != previous_offset do
-            {{previous_offset, result.state.latest_offset}, result.state.latest_offset}
+            changes_or_bounds =
+              case result.materializer_changes do
+                changes when is_list(changes) -> changes
+                _ -> {previous_offset, result.state.latest_offset}
+              end
+
+            {changes_or_bounds, result.state.latest_offset}
           end
 
         {result.state, notification, result.num_changes, result.total_size}
@@ -1463,30 +1465,14 @@ defmodule Electric.Shapes.Consumer do
   end
 
   defp consider_flushed(%State{} = state, log_offset) do
-    if state.txn_offset_mapping == [] do
+    if State.txn_offset_mapping_empty?(state) do
       # No relevant txns have been observed and unflushed, we can notify immediately
       ShapeLogCollector.notify_flushed(state.stack_id, state.shape_handle, log_offset)
       state
     else
       # We're looking to "relabel" the next flush to include this txn, so we're looking for the
       # boundary that has a highest boundary less than this offset
-      new_boundary = log_offset
-
-      {head, tail} =
-        Enum.split_while(
-          state.txn_offset_mapping,
-          &(LogOffset.compare(elem(&1, 1), new_boundary) == :lt)
-        )
-
-      case Enum.reverse(head) do
-        [] ->
-          # Nothing lower than this, any flush will advance beyond this txn point
-          state
-
-        [{offset, _} | rest] ->
-          # Found one to relabel the upper boundary to include this txn
-          %{state | txn_offset_mapping: Enum.reverse([{offset, new_boundary} | rest], tail)}
-      end
+      State.relabel_txn_offset_boundary(state, log_offset)
     end
   end
 
@@ -1554,21 +1540,55 @@ defmodule Electric.Shapes.Consumer do
     end
   end
 
+  defp do_initialize_shape(shape, opts, state) do
+    %{stack_id: stack_id, shape_handle: shape_handle} = state
+
+    state = State.initialize_shape(state, shape, opts)
+
+    stack_storage = ShapeCache.Storage.for_stack(stack_id)
+    storage = ShapeCache.Storage.for_shape(shape_handle, stack_storage)
+
+    # TODO: Remove. Only needed for InMemoryStorage
+    case ShapeCache.Storage.start_link(storage) do
+      {:ok, _pid} -> :ok
+      :ignore -> :ok
+    end
+
+    case restore_checks(state, storage, opts.action) do
+      :removed ->
+        stop_and_clean(state)
+
+      :ok ->
+        writer = init_writer!(storage, shape, opts.action)
+
+        state = State.initialize(state, storage, writer)
+
+        finish_initialization(state, opts.action, Map.get(opts, :otel_ctx, nil))
+    end
+  end
+
   defp finish_initialization(%State{} = state, action, otel_ctx) do
     if all_materializers_alive?(state) do
       case initialize_event_handler(state, action) do
         {:ok, state} ->
           Logger.debug("Writer for #{state.shape_handle} initialized")
 
-          # We start the snapshotter even if there's a snapshot because it also performs the call
-          # to PublicationManager.add_shape/3. We *could* do that call here and avoid spawning a
-          # process if the shape already has a snapshot but the current semantics rely on being able
-          # to wait for the snapshot asynchronously and if we called publication manager here it would
-          # block and prevent await_snapshot_start calls from adding snapshot subscribers.
+          # When restoring a shape whose snapshot is already started and whose root
+          # relation is already admitted in the publication, mark the snapshot started
+          # directly without spawning an ephemeral Snapshotter GenServer.
+          if action == :restore and
+               ShapeCache.Storage.snapshot_started?(state.storage) and
+               Electric.Replication.PublicationManager.RelationTracker.shape_admitted?(
+                 state.stack_id,
+                 state.shape_handle,
+                 state.shape
+               ) do
+            {:noreply, State.mark_snapshot_started(state), state.hibernate_after}
+          else
+            {:ok, pid} = start_snapshotter(state, otel_ctx)
 
-          {:ok, pid} = start_snapshotter(state, otel_ctx)
-
-          {:noreply, %{state | snapshotter: Process.monitor(pid, tag: :snapshotter_down)}}
+            {:noreply, %{state | snapshotter: Process.monitor(pid, tag: :snapshotter_down)}}
+          end
 
         {:error, state} ->
           stop_and_clean(state)

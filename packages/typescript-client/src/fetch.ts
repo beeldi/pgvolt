@@ -347,6 +347,62 @@ export async function retryOnBodyReadFailure<T>(
 
 const NO_BODY_STATUS_CODES = [201, 204, 205]
 
+const consumedResponseText = new WeakMap<Response, string>()
+const textEncoder =
+  typeof TextEncoder !== `undefined` ? new TextEncoder() : undefined
+
+function createConsumedResponse(text: string, res: Response): Response {
+  let consumed: Response
+  if (typeof ReadableStream !== `undefined` && textEncoder) {
+    // Encode to UTF-8 only if an external caller reads the Response body stream;
+    // internal callers read the already-decoded string via `readConsumedResponseText`.
+    let pending: string | undefined = text
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (pending && pending.length > 0) {
+            controller.enqueue(textEncoder.encode(pending))
+          }
+          pending = undefined
+          controller.close()
+        },
+        cancel() {
+          pending = undefined
+        },
+      },
+      { highWaterMark: 0 }
+    )
+    consumed = new Response(body, res)
+  } else {
+    consumed = new Response(text, res)
+  }
+  consumedResponseText.set(consumed, text)
+  return consumed
+}
+
+/**
+ * Reads the decoded text of a response produced by `consumeResponseBody`
+ * without re-encoding and re-decoding the body through a Response stream.
+ * Consumes and removes the cached entry on first read, and falls back to
+ * `res.text()` for responses not produced by `consumeResponseBody`.
+ */
+export async function readConsumedResponseText(res: Response): Promise<string> {
+  if (res.bodyUsed || res.body?.locked) {
+    consumedResponseText.delete(res)
+    return res.text()
+  }
+  const cached = consumedResponseText.get(res)
+  if (cached !== undefined) {
+    consumedResponseText.delete(res)
+    if (res.body) {
+      // Mark the response body consumed without pulling the lazy UTF-8 encoder.
+      res.body.cancel().catch(() => {})
+    }
+    return cached
+  }
+  return res.text()
+}
+
 export async function consumeResponseBody(
   res: Response,
   url: string,
@@ -366,7 +422,7 @@ export async function consumeResponseBody(
 
     const { text, complete } = await readBodyUpTo(res, maxBytes, onChunk)
     if (!complete) throw new ResponseTooLargeError(url, maxBytes)
-    return new Response(text, res)
+    return createConsumedResponse(text, res)
   } catch (err) {
     if (err instanceof ResponseTooLargeError) throw err
     if (signal?.aborted) {

@@ -77,18 +77,71 @@ defmodule ElectricTelemetry.ApplicationTelemetryTest do
 
         _ ->
           assert %{
-                   total_memory: _,
-                   available_memory: _,
+                   total_memory: total,
+                   available_memory: available,
                    buffered_memory: _,
                    cached_memory: _,
                    free_memory: _,
                    used_memory: _,
-                   resident_memory: _,
+                   resident_memory: resident,
                    total_swap: _,
                    free_swap: _,
                    used_swap: _
                  } = ApplicationTelemetry.get_system_memory_usage(%{})
+
+          assert resident == total - available
       end
+    end
+  end
+
+  describe "builtin_periodic_measurements single-pass process scan" do
+    test "schedules a single process-memory measurement emitting both memory and bin_memory events" do
+      {:ok, opts} =
+        ElectricTelemetry.validate_options(
+          instance_id: "test-instance",
+          version: "1.0.0",
+          reporters: []
+        )
+
+      measurements = ApplicationTelemetry.builtin_periodic_measurements(opts)
+
+      process_measurements =
+        Enum.filter(measurements, fn
+          {ApplicationTelemetry, fun, _args} ->
+            fun in [:process_memory, :process_bin_memory, :process_memory_stats]
+
+          _ ->
+            false
+        end)
+
+      assert [{ApplicationTelemetry, fun, args}] = process_measurements
+
+      test_pid = self()
+      handler_id = "single-pass-test-#{System.unique_integer([:positive])}"
+
+      :telemetry.attach_many(
+        handler_id,
+        [[:process, :memory], [:process, :bin_memory]],
+        fn event, measurements, metadata, _config ->
+          send(test_pid, {:telemetry_event, event, measurements, metadata})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      apply(ApplicationTelemetry, fun, args)
+
+      assert_receive {:telemetry_event, [:process, :memory], %{total: _}, %{process_type: _}}
+
+      assert_receive {:telemetry_event, [:process, :bin_memory],
+                      %{
+                        total: _,
+                        max_bin_count: _,
+                        avg_bin_count: _,
+                        max_ref_count: _,
+                        avg_ref_count: _
+                      }, %{process_type: _}}
     end
   end
 end

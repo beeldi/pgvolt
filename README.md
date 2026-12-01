@@ -139,7 +139,7 @@ Replace upstream's `electricsql/electric` image with PgVolt's published `linux/a
 services:
   pgvolt:
     # Drop-in replacement for electricsql/electric:1.8.0
-    image: ghcr.io/beeldi/pgvolt/sync-service:v1.8.0-pgvolt.1
+    image: ghcr.io/beeldi/pgvolt/sync-service:v1.8.0-pgvolt.2
     environment:
       DATABASE_URL: postgresql://postgres:password@postgres:5432/electric?sslmode=disable
       ELECTRIC_SECRET: your-secret

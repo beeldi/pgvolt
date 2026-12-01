@@ -2636,6 +2636,38 @@ defmodule Electric.ShapeCache.PureFileStorage do
     end
   end
 
+  # Fast finality probe for `Snapshot.stream_chunk_lines/2`: reads the ETS cache directly when
+  # present so an in-progress snapshot (where ETS holds `last_snapshot_chunk: nil`) never opens
+  # `last_snapshot_chunk.bin` on disk, and falls back to `snapshot_chunk_final?/2` when uncached
+  # or read-only.
+  @doc false
+  @spec cached_snapshot_chunk_final?(%__MODULE__{}, non_neg_integer()) :: boolean()
+  def cached_snapshot_chunk_final?(%__MODULE__{read_only?: true} = opts, chunk_num) do
+    try do
+      snapshot_chunk_final?(opts, chunk_num)
+    rescue
+      _ -> false
+    end
+  end
+
+  def cached_snapshot_chunk_final?(%__MODULE__{} = opts, chunk_num) do
+    case :ets.lookup_element(
+           opts.stack_ets,
+           opts.shape_handle,
+           storage_meta_key_pos(:last_snapshot_chunk)
+         ) do
+      %LogOffset{op_offset: last_chunk_num} -> chunk_num <= last_chunk_num
+      nil -> false
+    end
+  rescue
+    ArgumentError ->
+      try do
+        snapshot_chunk_final?(opts, chunk_num)
+      rescue
+        _ -> false
+      end
+  end
+
   # The record on disk, not the cache: the cache shows a snapshot's end from its last chunk's
   # marker, before the syncs and the record, and a snapshot killed or failing in between leaves
   # nothing on disk to resume from (`make_new_snapshot!/2`).
@@ -2732,10 +2764,10 @@ defmodule Electric.ShapeCache.PureFileStorage do
   defp open_file(opts, suffix, :json_file),
     do: File.open!(json_file(opts, suffix), [:append, :raw])
 
-  # We're opening the chunk file in sync mode because writes there are rare but we prefer for them
-  # to be atomic
+  # Chunk boundaries are datasynced in WriteLoop.sync_written/2 alongside json_file before any
+  # durable claim advances, avoiding per-write O_SYNC overhead.
   defp open_file(opts, suffix, :chunk_file),
-    do: File.open!(chunk_file(opts, suffix), [:append, :raw, :sync])
+    do: File.open!(chunk_file(opts, suffix), [:append, :raw])
 
   defp open_file(opts, suffix, :key_file), do: File.open!(key_file(opts, suffix), [:append, :raw])
 
@@ -3338,13 +3370,17 @@ defmodule Electric.ShapeCache.PureFileStorage do
       write_metadata!(opts, :last_persisted_txn_offset, last_persisted_txn_offset, true)
     end
 
-    update_persistence_cache(
+    # `last_written_txn_offset.bin` was already updated when these bytes were flushed to the OS
+    # (and `last_persisted_txn_offset.bin` now durably records this exact offset), so only refresh
+    # the in-memory metadata cache here without rewriting `last_written_txn_offset.bin`.
+    write_metadata_cache(
       opts,
-      last_persisted_txn_offset,
-      last_persisted_offset,
-      last_seen_txn_offset,
-      old_last_persisted_txn_offset
+      last_persisted_txn_offset: last_persisted_txn_offset,
+      last_persisted_offset: last_persisted_offset,
+      last_seen_txn_offset: last_seen_txn_offset
     )
+  rescue
+    ArgumentError -> true
   end
 
   @doc """

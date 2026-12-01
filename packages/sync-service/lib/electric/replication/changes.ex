@@ -463,7 +463,32 @@ defmodule Electric.Replication.Changes do
 
   def fill_key(%TruncatedRelation{} = tr, _pk), do: tr
 
-  def fill_key(%UpdatedRecord{old_record: old_record, record: new_record} = change, pk) do
+  def fill_key(
+        %UpdatedRecord{
+          relation: relation,
+          old_record: old_record,
+          record: new_record,
+          changed_columns: changed_columns
+        } = change,
+        [_ | _] = pk
+      )
+      when is_struct(changed_columns, MapSet) do
+    if pk_unchanged?(old_record, new_record, pk, changed_columns) do
+      %{change | key: build_key(relation, new_record, pk)}
+    else
+      fill_update_key(change, pk)
+    end
+  end
+
+  def fill_key(%UpdatedRecord{} = change, pk), do: fill_update_key(change, pk)
+
+  def fill_key(%NewRecord{relation: relation, record: record} = change, pk),
+    do: %{change | key: build_key(relation, record, pk)}
+
+  def fill_key(%DeletedRecord{relation: relation, old_record: old_record} = change, pk),
+    do: %{change | key: build_key(relation, old_record, pk)}
+
+  defp fill_update_key(%UpdatedRecord{old_record: old_record, record: new_record} = change, pk) do
     old_key = build_key(change.relation, old_record, pk)
     new_key = build_key(change.relation, new_record, pk)
 
@@ -472,11 +497,14 @@ defmodule Electric.Replication.Changes do
       else: %{change | old_key: old_key, key: new_key}
   end
 
-  def fill_key(%NewRecord{relation: relation, record: record} = change, pk),
-    do: %{change | key: build_key(relation, record, pk)}
-
-  def fill_key(%DeletedRecord{relation: relation, old_record: old_record} = change, pk),
-    do: %{change | key: build_key(relation, old_record, pk)}
+  defp pk_unchanged?(old_record, new_record, pk, changed_columns) do
+    if MapSet.size(changed_columns) > 0 do
+      not Enum.any?(pk, &MapSet.member?(changed_columns, &1))
+    else
+      is_map(old_record) and
+        Enum.all?(pk, fn col -> Map.fetch(old_record, col) == Map.fetch(new_record, col) end)
+    end
+  end
 
   defp prefix_from_rel({schema, table}),
     do: [?", escape_rel_component(schema), ?", ?., ?", escape_rel_component(table), ?"]
@@ -520,7 +548,8 @@ defmodule Electric.Replication.Changes do
       record: change.record,
       key: change.key,
       log_offset: change.log_offset,
-      active_conditions: change.active_conditions
+      active_conditions: change.active_conditions,
+      last?: change.last?
     }
   end
 
@@ -531,7 +560,8 @@ defmodule Electric.Replication.Changes do
       key: change.old_key || change.key,
       log_offset: change.log_offset,
       move_tags: change.move_tags,
-      active_conditions: change.active_conditions
+      active_conditions: change.active_conditions,
+      last?: change.last?
     }
   end
 

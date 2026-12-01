@@ -29,7 +29,7 @@ permissions:
 
 jobs:
   build_and_test:
-    name: 'Build and test sync-service, pg${{ matrix.postgres_version }}'
+    name: 'Build and test sync-service, pg${{ matrix.postgres_version }} (${{ matrix.partition }}/3)'
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     defaults:
       run:
@@ -38,9 +38,11 @@ jobs:
       fail-fast: false
       matrix:
         postgres_version: [18]
+        partition: [1, 2, 3]
     env:
       MIX_ENV: test
       MIX_TARGET: application
+      MIX_TEST_PARTITION: ${{ matrix.partition }}
       POSTGRES_VERSION: '${{ matrix.postgres_version }}0000'
     services:
       postgres:
@@ -81,10 +83,7 @@ jobs:
         run: docker exec --interactive ${{ job.services.postgres.id }} psql -d 'postgresql://postgres:password@localhost:5432/postgres?sslmode=disable' < dev/init.sql
 
       - &setup_beam
-        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
-        with:
-          version-type: strict
-          version-file: '.tool-versions'
+        uses: ./.github/actions/setup-beam
 
       - &cache_dependencies
         name: Cache dependencies
@@ -122,18 +121,25 @@ jobs:
       - name: Run tests
         # 120s per-test budget: the slow-tagged high-concurrency tests seed
         # thousands of shapes through unconsolidated protocol dispatch, which
-        # grazes the 60s default on 2-vCPU shared runners.
-        run: mix coveralls.json --include slow --timeout 120000 --cover --export-coverage test
+        # grazes the 60s default on 2-vCPU shared runners. Sharded into 3
+        # ExUnit partitions so each runner keeps wall-clock time and Postgres
+        # WAL volume well inside a single VM's budget.
+        run: mix coveralls.json --include slow --timeout 120000 --partitions 3 --cover --export-coverage test-p${{ matrix.partition }}
 
   perf_features_test:
-    name: 'Build and test sync-service with the perf features on, pg18'
+    name: 'Build and test sync-service with the perf features on, pg18 (${{ matrix.partition }}/3)'
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: packages/sync-service
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3]
     env:
       MIX_ENV: test
       MIX_TARGET: application
+      MIX_TEST_PARTITION: ${{ matrix.partition }}
       POSTGRES_VERSION: '180000'
       # Everything this fork adds ships off, so the default lane above only ever exercises the
       # code these features replace. Running the same suite with them on is what stops a test
@@ -177,7 +183,7 @@ jobs:
       - *compile_package
 
       - name: Run tests with the perf features on
-        run: mix test --include slow --timeout 120000
+        run: mix test --include slow --timeout 120000 --partitions 3
 
   oracle_property_test:
     name: 'Oracle property test, pg18'

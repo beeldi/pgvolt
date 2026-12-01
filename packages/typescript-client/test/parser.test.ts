@@ -428,4 +428,225 @@ describe(`Message parser`, () => {
       })
     ).toEqual([{ value: { a: [1, 2, 3] } }])
   })
+
+  it(`should not invoke Object.prototype methods for prototype-named column types`, () => {
+    const messages = JSON.stringify([
+      {
+        key: `"public"."employees"/"1"`,
+        headers: { operation: `insert` },
+        value: {
+          a: `hello`,
+          b: `world`,
+          c: `raw`,
+          d: `keep`,
+          e: `unchanged`,
+        },
+      },
+    ])
+    const schema = {
+      a: { type: `constructor` },
+      b: { type: `toString` },
+      c: { type: `valueOf` },
+      d: { type: `hasOwnProperty` },
+      e: { type: `__proto__` },
+    }
+
+    const parsed = parser.parse<Array<{ value: Record<string, unknown> }>>(
+      messages,
+      schema
+    )
+    expect(parsed[0].value).toEqual({
+      a: `hello`,
+      b: `world`,
+      c: `raw`,
+      d: `keep`,
+      e: `unchanged`,
+    })
+    expect(typeof parsed[0].value.a).toBe(`string`)
+  })
+
+  it(`should safely handle prototype-named columns outside and inside the schema`, () => {
+    const unlistedMessages = `[{"value":{"id":"42","constructor":"c","toString":"s","valueOf":"v","hasOwnProperty":"h","__proto__":"p"}}]`
+    const unlisted = parser.parse<Array<{ value: Record<string, unknown> }>>(
+      unlistedMessages,
+      { id: { type: `int4` } }
+    )
+    expect(unlisted[0].value.id).toBe(42)
+    expect(unlisted[0].value.constructor).toBe(`c`)
+    expect(unlisted[0].value.toString).toBe(`s`)
+    expect(unlisted[0].value.valueOf).toBe(`v`)
+    expect(unlisted[0].value.hasOwnProperty).toBe(`h`)
+    expect(
+      Object.getOwnPropertyDescriptor(unlisted[0].value, `__proto__`)?.value
+    ).toBe(`p`)
+    expect(Object.getPrototypeOf(unlisted[0].value)).toBe(Object.prototype)
+
+    const listedSchema = JSON.parse(
+      `{"constructor":{"type":"int4"},"toString":{"type":"bool"},"__proto__":{"type":"int4"}}`
+    )
+    const listedMessages = `[{"value":{"constructor":"7","toString":"t","__proto__":"9"}}]`
+    const listed = parser.parse<Array<{ value: Record<string, unknown> }>>(
+      listedMessages,
+      listedSchema
+    )
+    expect(listed[0].value.constructor).toBe(7)
+    expect(listed[0].value.toString).toBe(true)
+    expect(
+      Object.getOwnPropertyDescriptor(listed[0].value, `__proto__`)?.value
+    ).toBe(9)
+    expect(Object.getPrototypeOf(listed[0].value)).toBe(Object.prototype)
+  })
+
+  it(`should leave nested value and old_value objects untouched while transforming change rows`, () => {
+    const transformedRows: Array<Record<string, unknown>> = []
+    const customParser = new MessageParser(undefined, (row) => {
+      transformedRows.push({ ...row })
+      return row
+    })
+
+    const messages = JSON.stringify([
+      {
+        key: `"public"."employees"/"1"`,
+        headers: {
+          operation: `update`,
+          extra: {
+            value: { id: `999` },
+            old_value: { id: `888` },
+          },
+        },
+        value: {
+          id: `1`,
+          meta: JSON.stringify({ value: { id: `777` }, nested: { a: `1` } }),
+        },
+        old_value: {
+          id: `2`,
+        },
+      },
+      {
+        headers: { control: `up-to-date` },
+      },
+    ])
+
+    const parsed = customParser.parse<
+      Array<{
+        headers: Record<string, unknown>
+        value?: Record<string, unknown>
+        old_value?: Record<string, unknown>
+      }>
+    >(messages, {
+      id: { type: `int4` },
+      meta: { type: `jsonb` },
+    })
+
+    expect(parsed[0].value).toEqual({
+      id: 1,
+      meta: { value: { id: `777` }, nested: { a: `1` } },
+    })
+    expect(parsed[0].old_value).toEqual({ id: 2 })
+    expect(parsed[0].headers).toEqual({
+      operation: `update`,
+      extra: {
+        value: { id: `999` },
+        old_value: { id: `888` },
+      },
+    })
+    expect(parsed[1]).toEqual({ headers: { control: `up-to-date` } })
+    expect(transformedRows).toHaveLength(2)
+  })
+
+  it(`should support value, old_value, custom parser with additionalInfo, column transformer, SSE messages, snapshots, and non-array payloads`, () => {
+    const seenAdditionalInfo: Array<unknown> = []
+    const customParser = new MessageParser(
+      {
+        varchar: (val, additionalInfo) => {
+          seenAdditionalInfo.push(additionalInfo)
+          return val.toUpperCase()
+        },
+      },
+      (row) => {
+        const renamed: Record<string, unknown> = {}
+        for (const [k, v] of Object.entries(row)) {
+          renamed[k === `firm_id` ? `firmId` : k] = v
+        }
+        return renamed as typeof row
+      }
+    )
+
+    const schema = Object.freeze({
+      id: Object.freeze({ type: `int4`, not_null: true }),
+      firm_id: Object.freeze({ type: `int4`, not_null: true }),
+      name: Object.freeze({ type: `varchar`, max_length: 50, not_null: true }),
+    })
+
+    // Array message batch with both value and old_value
+    const batch = customParser.parse<
+      Array<{
+        value?: Record<string, unknown>
+        old_value?: Record<string, unknown>
+      }>
+    >(
+      JSON.stringify([
+        {
+          key: `"public"."employees"/"1"`,
+          headers: { operation: `update` },
+          value: { id: `10`, firm_id: `3`, name: `alice` },
+          old_value: { id: `10`, firm_id: `2`, name: `bob` },
+        },
+        { headers: { control: `up-to-date` } },
+      ]),
+      schema
+    )
+
+    expect(batch[0].value).toEqual({ id: 10, firmId: 3, name: `ALICE` })
+    expect(batch[0].old_value).toEqual({ id: 10, firmId: 2, name: `BOB` })
+    expect(batch[1]).toEqual({ headers: { control: `up-to-date` } })
+    expect(seenAdditionalInfo).toEqual([
+      { max_length: 50, not_null: true },
+      { max_length: 50, not_null: true },
+    ])
+
+    // Single SSE message object (reusing same cached schema)
+    const sseMsg = customParser.parse<{ value: Record<string, unknown> }>(
+      JSON.stringify({
+        key: `"public"."employees"/"2"`,
+        headers: { operation: `insert` },
+        value: { id: `11`, firm_id: `4`, name: `carol` },
+      }),
+      schema
+    )
+    expect(sseMsg.value).toEqual({ id: 11, firmId: 4, name: `CAROL` })
+
+    // Snapshot data path
+    const snap = customParser.parseSnapshotData<{
+      value: Record<string, unknown>
+      old_value?: Record<string, unknown>
+    }>(
+      [
+        {
+          key: `"public"."employees"/"3"`,
+          headers: { operation: `insert` },
+          value: { id: `12`, firm_id: `5`, name: `dave` },
+        },
+      ],
+      schema
+    )
+    expect(snap[0].value).toEqual({ id: 12, firmId: 5, name: `DAVE` })
+
+    // Another MessageParser sharing the same schema object stays isolated
+    const defaultInstance = new MessageParser()
+    const defaultOut = defaultInstance.parse<
+      Array<{ value: Record<string, unknown> }>
+    >(
+      JSON.stringify([{ value: { id: `1`, firm_id: `2`, name: `eve` } }]),
+      schema
+    )
+    expect(defaultOut[0].value).toEqual({ id: 1, firm_id: 2, name: `eve` })
+
+    // Non-array edge cases (proxy errors, primitives)
+    expect(customParser.parse(`null`, schema)).toBeNull()
+    expect(customParser.parse(`42`, schema)).toBe(42)
+    expect(customParser.parse(`{"error":"upstream"}`, schema)).toEqual({
+      error: `upstream`,
+    })
+  })
 })

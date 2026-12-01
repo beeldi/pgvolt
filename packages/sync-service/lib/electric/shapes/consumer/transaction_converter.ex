@@ -97,6 +97,9 @@ defmodule Electric.Shapes.Consumer.TransactionConverter do
       {[], written} ->
         {:ok, [], written}
 
+      {[%Changes.PreparedChange{change: %{last?: true}} | _] = changes, written} ->
+        {:ok, Enum.reverse(changes), written}
+
       {[last | rest], written} ->
         # Marking a change as last rewrites a header, so it can no longer use an encoding prepared
         # for a whole fan-out class -- only this shape's copy is last. Unwrapping drops the

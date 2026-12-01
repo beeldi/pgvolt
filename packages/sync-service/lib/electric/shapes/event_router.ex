@@ -177,34 +177,85 @@ defmodule Electric.Shapes.EventRouter do
     router = maybe_start_transaction(router, txn_fragment)
 
     {decisions, router} =
-      Enum.map_reduce(txn_fragment.changes, router, fn change, router ->
-        {affected_shapes, exact?} = find_affected_shapes_for_change(router, change)
-
-        # Sharing a conversion takes routing as membership. When routing could not evaluate
-        # a predicate it includes the shapes it could not rule out, so such a change goes to
-        # its consumers unprepared and is re-evaluated there, as it was before sharing.
-        {prepared_groups, prepared_ids, router} =
-          if exact? do
-            prepare_shared_changes(router, change, affected_shapes, txn_fragment)
-          else
-            {[], [], router}
-          end
-
-        unprepared =
-          case prepared_ids do
-            [] ->
-              MapSet.to_list(affected_shapes)
-
-            _ ->
-              affected_shapes |> MapSet.difference(MapSet.new(prepared_ids)) |> MapSet.to_list()
-          end
-
-        {{change, prepared_groups, unprepared}, router}
-      end)
+      route_changes(txn_fragment.changes, txn_fragment.commit != nil, router, txn_fragment, [])
 
     router = router |> maybe_end_transaction(txn_fragment) |> maybe_sync_arena(txn_fragment)
 
     {decisions, router}
+  end
+
+  defp route_changes([], _commit?, router, _txn_fragment, acc), do: {Enum.reverse(acc), router}
+
+  defp route_changes([change | rest], commit?, router, txn_fragment, acc) do
+    last_in_commit? = commit? and rest == []
+    {decision, router} = route_change(router, change, last_in_commit?, txn_fragment)
+    route_changes(rest, commit?, router, txn_fragment, [decision | acc])
+  end
+
+  defp route_change(
+         %EventRouter{fanout_classes: classes} = router,
+         %Changes.UpdatedRecord{} = change,
+         last_in_commit?,
+         txn_fragment
+       )
+       when classes != %{} do
+    {{both, move_in, move_out}, exact?} = Filter.route_update_exact(router.filter, change)
+    mid_txn = router.shapes_added_mid_txn
+
+    if exact? do
+      both = subtract_mid_txn(both, mid_txn)
+      move_in = subtract_mid_txn(move_in, mid_txn)
+      move_out = subtract_mid_txn(move_out, mid_txn)
+
+      {prepared_groups, unprepared, router} =
+        prepare_update_partitions(
+          router,
+          change,
+          both,
+          move_in,
+          move_out,
+          last_in_commit?,
+          txn_fragment
+        )
+
+      {{change, prepared_groups, unprepared}, router}
+    else
+      affected = subtract_mid_txn(both, mid_txn)
+      {{change, [], MapSet.to_list(affected)}, router}
+    end
+  end
+
+  defp route_change(router, change, last_in_commit?, txn_fragment) do
+    {affected_shapes, exact?} = find_affected_shapes_for_change(router, change)
+
+    # Sharing a conversion takes routing as membership. When routing could not evaluate
+    # a predicate it includes the shapes it could not rule out, so such a change goes to
+    # its consumers unprepared and is re-evaluated there, as it was before sharing.
+    {prepared_groups, prepared_ids, router} =
+      if exact? do
+        prep_change = mark_last(change, last_in_commit?)
+
+        prepare_shared_changes(
+          router,
+          prep_change,
+          last_in_commit?,
+          affected_shapes,
+          txn_fragment
+        )
+      else
+        {[], [], router}
+      end
+
+    unprepared =
+      case prepared_ids do
+        [] ->
+          MapSet.to_list(affected_shapes)
+
+        _ ->
+          affected_shapes |> MapSet.difference(MapSet.new(prepared_ids)) |> MapSet.to_list()
+      end
+
+    {{change, prepared_groups, unprepared}, router}
   end
 
   # Any ref a consumer can ever flush must be backed by durable arena bytes, so the arena is
@@ -241,29 +292,111 @@ defmodule Electric.Shapes.EventRouter do
 
   defp find_affected_shapes_for_change(router, change) do
     {affected, exact?} = Filter.affected_shapes_exact(router.filter, change)
-    {MapSet.difference(affected, router.shapes_added_mid_txn), exact?}
+    {subtract_mid_txn(affected, router.shapes_added_mid_txn), exact?}
+  end
+
+  defp subtract_mid_txn(shapes, mid_txn) do
+    if MapSet.size(mid_txn) == 0 or MapSet.size(shapes) == 0,
+      do: shapes,
+      else: MapSet.difference(shapes, mid_txn)
+  end
+
+  defp mark_last(change, false), do: change
+  defp mark_last(%Changes.NewRecord{} = change, true), do: %{change | last?: true}
+  defp mark_last(%Changes.UpdatedRecord{} = change, true), do: %{change | last?: true}
+  defp mark_last(%Changes.DeletedRecord{} = change, true), do: %{change | last?: true}
+  defp mark_last(change, true), do: change
+
+  defp prepare_update_partitions(
+         router,
+         change,
+         both,
+         move_in,
+         move_out,
+         last_in_commit?,
+         transaction
+       ) do
+    {groups, unprepared, router} =
+      prepare_partition(
+        router,
+        both,
+        fn -> mark_last(change, last_in_commit?) end,
+        last_in_commit?,
+        transaction,
+        [],
+        []
+      )
+
+    {groups, unprepared, router} =
+      prepare_partition(
+        router,
+        move_in,
+        fn -> change |> Changes.convert_update(to: :new_record) |> mark_last(last_in_commit?) end,
+        true,
+        transaction,
+        groups,
+        unprepared
+      )
+
+    prepare_partition(
+      router,
+      move_out,
+      fn ->
+        change |> Changes.convert_update(to: :deleted_record) |> mark_last(last_in_commit?)
+      end,
+      true,
+      transaction,
+      groups,
+      unprepared
+    )
+  end
+
+  defp prepare_partition(router, shapes, _change_fun, _custom?, _transaction, groups, unprepared)
+       when map_size(shapes.map) == 0 do
+    {groups, unprepared, router}
+  end
+
+  defp prepare_partition(router, shapes, change_fun, custom?, transaction, groups, unprepared) do
+    if MapSet.size(shapes) < 2 do
+      {groups, MapSet.to_list(shapes) ++ unprepared, router}
+    else
+      prep_change = change_fun.()
+
+      {part_groups, prepared_ids, router} =
+        prepare_shared_changes(router, prep_change, custom?, shapes, transaction)
+
+      part_unprepared =
+        case prepared_ids do
+          [] -> MapSet.to_list(shapes)
+          _ -> shapes |> MapSet.difference(MapSet.new(prepared_ids)) |> MapSet.to_list()
+        end
+
+      {part_groups ++ groups, part_unprepared ++ unprepared, router}
+    end
   end
 
   # Convert and encode once per fan-out class instead of once per participating shape.
   #
-  # Restricted to inserts and deletes, where a shape's membership is one boolean that routing has
-  # already decided, so every shape in a class converts the change identically. An update is not
-  # shareable on the routed set: routing unions the shapes matching the old record with those
-  # matching the new one, and a shape matching only the old sees a move-out delete while a shape
-  # matching only the new sees a move-in insert. Recovering that distinction means evaluating both
-  # records per shape, which is the work this is trying to avoid.
+  # Applies to inserts, deletes, and updates (whose exact matches are partitioned by
+  # `Filter.route_update_exact/2` into `both`, `move_in` -> insert, and `move_out` -> delete).
+  # When preparing the final change of a commit fragment, `prep_change` already carries
+  # `last?: true` so consumers matching that change keep the shared `PreparedChange` and
+  # arena ref without re-encoding.
   #
-  # A class is also only worth preparing when more than one shape is in it. For a single shape the
+  # A class is only worth preparing when more than one shape is in it. For a single shape the
   # work is identical either way, and doing it here would move it out of that shape's own consumer
   # and into the router, which is one process shared by every shape on the node.
   defp prepare_shared_changes(
          %EventRouter{fanout_classes: classes} = router,
-         change,
+         prep_change,
+         custom_prep_change?,
          shapes,
          transaction
        )
        when classes != %{} and
-              (is_struct(change, Changes.NewRecord) or is_struct(change, Changes.DeletedRecord)) do
+              (is_struct(prep_change, Changes.NewRecord) or
+                 is_struct(prep_change, Changes.DeletedRecord) or
+                 is_struct(prep_change, Changes.UpdatedRecord)) do
     shapes
     |> Enum.reduce(%{}, fn shape_id, groups ->
       case classes do
@@ -277,10 +410,11 @@ defmodule Electric.Shapes.EventRouter do
 
       {_class, shape_ids},
       {groups, prepared_ids, %EventRouter{prepare_mode: :deferred} = router} ->
-        {[{:prepare, shape_ids} | groups], shape_ids ++ prepared_ids, router}
+        marker = if custom_prep_change?, do: {:prepare, prep_change}, else: :prepare
+        {[{marker, shape_ids} | groups], shape_ids ++ prepared_ids, router}
 
       {_class, [representative | _] = shape_ids}, {groups, prepared_ids, router} = acc ->
-        case prepare_change(router, representative, change, transaction) do
+        case prepare_change(router, representative, prep_change, transaction) do
           nil ->
             acc
 
@@ -291,14 +425,16 @@ defmodule Electric.Shapes.EventRouter do
     end)
   end
 
-  defp prepare_shared_changes(router, _change, _shapes, _transaction), do: {[], [], router}
+  defp prepare_shared_changes(router, _change, _custom?, _shapes, _transaction),
+    do: {[], [], router}
 
   # `Filter.get_shape/2` returns nil for a shape id the filter no longer holds, and the rescue
   # in `prepare_change_for_shape/4` reads `shape.root_table` to build its message -- so a nil
   # shape would raise inside the rescue and take the router down, which is the one thing that
   # rescue exists to prevent. Fall back to per-shape conversion instead, as the deferred twin
   # in `RouterWorker.slice_group/4` already does.
-  defp prepare_change(%EventRouter{} = router, shape_id, change, transaction) do
+  @doc false
+  def prepare_change(%EventRouter{} = router, shape_id, change, transaction) do
     case Filter.get_shape(router.filter, shape_id) do
       nil -> nil
       shape -> prepare_change_for_shape(shape, change, transaction, router.payload_arena)

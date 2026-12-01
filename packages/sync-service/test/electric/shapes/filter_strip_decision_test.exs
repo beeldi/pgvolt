@@ -16,7 +16,7 @@ defmodule Electric.Shapes.FilterStripDecisionTest do
   @inspector StubInspector.new(
                tables: ["employees"],
                columns: [
-                 %{name: "id", type: "text", pk_position: 0},
+                 %{name: "id", type: "text", pk_position: 0, collation_byte_order: true},
                  %{name: "firmId", type: "text"},
                  %{name: "divisionId", type: "text"},
                  %{name: "deletedAt", type: "timestamptz"}
@@ -160,12 +160,12 @@ defmodule Electric.Shapes.FilterStripDecisionTest do
     assert_removed_with_its_tree(where)
   end
 
-  # Parsed at add because it names an interval, it gives its tree back, so it is rebuilt as any
-  # other clause.
+  # Parsed at add because it names `greatest` and intervals, it gives its tree back, so it is
+  # rebuilt as any other clause (a predecessor that kept every `greatest` clause fails here).
   test "a clause over an interval that this release reads the same is still rebuilt from its text" do
     {:ok, where} =
       Parser.parse_and_validate_expression(
-        ~s|"firmId" = 'F0' AND period IN (interval '1 day', interval '2 days')|,
+        ~s|"firmId" = 'F0' AND period = greatest(interval '29 days', interval '1 month')|,
         refs: %{["firmId"] => :text, ["period"] => :interval}
       )
 
@@ -225,6 +225,24 @@ defmodule Electric.Shapes.FilterStripDecisionTest do
 
   defp assert_removed_with_its_tree(where) do
     shape = %{Shape.new!("employees", inspector: @inspector) | where: where}
+    filter = Filter.add_shape(Filter.new(), :shape, shape)
+
+    assert %{where: %{eval: eval}} = Filter.get_shape(filter, :shape)
+    assert eval != :parse_from_query
+
+    Filter.remove_shape(filter, :shape)
+    assert Filter.active_shapes(filter) == []
+  end
+
+  # A shape keeps its clause normalised, `id<>'a'` as `id <> 'a'`, so the text its removal parses
+  # can be longer than the text it was created with.
+  test "a clause whose kept text is past the parser's input limit keeps its evaluated tree" do
+    where = Enum.map_join(1..5_000, " AND ", fn _ -> "id<>'a'" end)
+    shape = Shape.new!("employees", where: where, inspector: @inspector)
+
+    assert byte_size(where) <= Parser.max_where_bytes()
+    assert byte_size(shape.where.query) > Parser.max_where_bytes()
+
     filter = Filter.add_shape(Filter.new(), :shape, shape)
 
     assert %{where: %{eval: eval}} = Filter.get_shape(filter, :shape)

@@ -108,10 +108,20 @@ defmodule Electric.ShapeCache.PureFileStorage.KeyIndex do
   end
 
   def create_from_log(log_file_path, key_index_path, end_pos \\ :eof) do
-    LogFile.stream_entries(log_file_path, 0, end_pos)
-    |> Stream.map(fn {entry, pos} -> elem(make_entry(entry, pos), 0) end)
-    |> Stream.into(File.stream!(key_index_path, [:delayed_write]))
-    |> Stream.run()
+    file = File.open!(key_index_path, [:write, :raw, :delayed_write])
+
+    try do
+      LogFile.stream_entries(log_file_path, 0, end_pos)
+      |> Enum.each(fn {entry, pos} ->
+        IO.binwrite(file, elem(make_entry(entry, pos), 0))
+      end)
+    rescue
+      e ->
+        _ = File.close(file)
+        reraise e, __STACKTRACE__
+    end
+
+    :ok = File.close(file)
   end
 
   # By key, then by offset: a compaction sorts the new part of the log with the previous compacted
@@ -129,17 +139,28 @@ defmodule Electric.ShapeCache.PureFileStorage.KeyIndex do
   end
 
   def copy_adjusting_positions(source, target, starting_pos, adjustment) when adjustment <= 0 do
-    source
-    |> stream_for_actions(starting_pos)
-    |> Stream.map(fn {{key_size, key}, label, offset, op_type, start_pos, json_size} ->
-      make_entry(
-        {offset, key_size, key, op_type, 0, json_size, ""},
-        start_pos + adjustment,
-        label
-      )
-      |> elem(0)
-    end)
-    |> Stream.into(File.stream!(target, [:delayed_write]))
-    |> Stream.run()
+    file = File.open!(target, [:write, :raw, :delayed_write])
+
+    try do
+      source
+      |> stream_for_actions(starting_pos)
+      |> Enum.each(fn {{key_size, key}, label, offset, op_type, start_pos, json_size} ->
+        data =
+          make_entry(
+            {offset, key_size, key, op_type, 0, json_size, ""},
+            start_pos + adjustment,
+            label
+          )
+          |> elem(0)
+
+        IO.binwrite(file, data)
+      end)
+    rescue
+      e ->
+        _ = File.close(file)
+        reraise e, __STACKTRACE__
+    end
+
+    :ok = File.close(file)
   end
 end

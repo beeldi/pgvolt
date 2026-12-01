@@ -35,8 +35,13 @@ defmodule Support.TransactionConsumer do
 
             Enum.zip(received.changes, txn_fragment.changes)
             |> Enum.each(fn {received_change, expected_change} ->
-              assert Map.drop(unwrap_prepared(received_change), [:key, :old_key]) ==
-                       Map.drop(expected_change, [:key, :old_key])
+              drop_keys =
+                if match?(%Changes.PreparedChange{}, received_change),
+                  do: [:key, :old_key, :last?],
+                  else: [:key, :old_key]
+
+              assert Map.drop(unwrap_prepared(received_change), drop_keys) ==
+                       Map.drop(expected_change, drop_keys)
             end)
 
             txn_fragment.xid

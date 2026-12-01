@@ -298,5 +298,20 @@ defmodule Electric.Postgres.LogicalReplication.DecoderTest do
                bytes: 6
              }
     end
+
+    test "decodes tuple data with empty, multibyte UTF-8, nil, and unchanged toast columns" do
+      utf8 = "café😀"
+      large = String.duplicate("z", 512)
+
+      payload =
+        <<73, 24_576::32, ?N, 5::16, ?t, 0::32, ?t, byte_size(utf8)::32, utf8::binary, ?n, ?u, ?t,
+          byte_size(large)::32, large::binary>>
+
+      assert decode(payload) == %Insert{
+               relation_id: 24_576,
+               tuple_data: ["", utf8, nil, :unchanged_toast, large],
+               bytes: byte_size(utf8) + byte_size(large)
+             }
+    end
   end
 end

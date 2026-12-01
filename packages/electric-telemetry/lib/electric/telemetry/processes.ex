@@ -44,28 +44,52 @@ defmodule ElectricTelemetry.Processes do
   def top_bin_memory_by_type(proc_list_or_limit), do: top_by(:binary_mem, proc_list_or_limit)
   def top_bin_memory_by_type(proc_list, limit), do: top_by(:binary_mem, proc_list, limit)
 
+  def top_memory_and_bin_memory_by_type,
+    do: top_memory_and_bin_memory_by_type(Process.list(), @default_limit)
+
+  def top_memory_and_bin_memory_by_type({_, _} = limit),
+    do: top_memory_and_bin_memory_by_type(Process.list(), limit)
+
+  def top_memory_and_bin_memory_by_type(proc_list) when is_list(proc_list),
+    do: top_memory_and_bin_memory_by_type(proc_list, @default_limit)
+
+  def top_memory_and_bin_memory_by_type(proc_list, limit) when is_list(proc_list) do
+    groups = grouped_memory_stats(proc_list)
+
+    %{
+      memory: select_top(groups, :proc_mem, limit),
+      bin_memory: select_top(groups, :binary_mem, limit)
+    }
+  end
+
   def top_by(sort_key), do: top_by(sort_key, Process.list(), @default_limit)
   def top_by(sort_key, {_, _} = limit), do: top_by(sort_key, Process.list(), limit)
 
   def top_by(sort_key, proc_list) when is_list(proc_list),
     do: top_by(sort_key, proc_list, @default_limit)
 
-  defp top_by(sort_key, process_list, {:count, count})
-       when is_integer(count) and count > 0 do
+  defp top_by(sort_key, process_list, limit) do
     process_list
-    |> sorted_groups(sort_key)
+    |> grouped_memory_stats()
+    |> select_top(sort_key, limit)
+  end
+
+  defp select_top(groups, sort_key, {:count, count})
+       when is_integer(count) and count > 0 do
+    groups
+    |> sort_groups(sort_key)
     |> Enum.take(count)
   end
 
-  defp top_by(:proc_mem, process_list, {:mem_percent, percent})
+  defp select_top(groups, :proc_mem, {:mem_percent, percent})
        when is_valid_mem_percent(percent) do
     # :processes_used excludes memory allocated but not yet used by process heaps,
     # giving a more accurate baseline for the percentage calculation.
     total_process_memory = :erlang.memory(:processes_used)
     target = total_process_memory * percent / 100
 
-    process_list
-    |> sorted_groups(:proc_mem)
+    groups
+    |> sort_groups(:proc_mem)
     |> take_until_target(:proc_mem, target, @min_group_memory)
   end
 
@@ -73,34 +97,76 @@ defmodule ElectricTelemetry.Processes do
   # memory has to honour :mem_percent too. Per-process binary figures double-count a refc
   # binary shared across processes, so the percentage is measured against the VM-wide
   # :binary total (each shared binary counted once) rather than the summed per-group figures.
-  defp top_by(:binary_mem, process_list, {:mem_percent, percent})
+  defp select_top(groups, :binary_mem, {:mem_percent, percent})
        when is_valid_mem_percent(percent) do
     total_binary_memory = :erlang.memory(:binary)
     target = total_binary_memory * percent / 100
 
-    process_list
-    |> sorted_groups(:binary_mem)
+    groups
+    |> sort_groups(:binary_mem)
     |> take_until_target(:binary_mem, target, @min_group_memory)
   end
 
-  defp top_by(sort_key, process_list, {:at_least_bytes, low_cutoff})
+  defp select_top(groups, sort_key, {:at_least_bytes, low_cutoff})
        when is_integer(low_cutoff) and low_cutoff >= 0 do
-    process_list
-    |> sorted_groups(sort_key)
+    groups
+    |> sort_groups(sort_key)
     |> take_until_target(sort_key, :infinity, low_cutoff)
   end
 
-  defp sorted_groups(process_list, sort_key) do
+  defp grouped_memory_stats(process_list) do
     process_list
-    |> Enum.map(&type_and_memory/1)
-    |> Enum.reject(&(&1.type == :dead))
-    |> Enum.group_by(& &1.type)
-    |> Enum.map(fn {type, proc_infos} ->
-      proc_infos
-      |> mem_stats_for_procs()
-      |> Map.put(:type, type)
+    |> Enum.reduce(%{}, fn pid, acc ->
+      case info(pid) do
+        nil ->
+          acc
+
+        info ->
+          type = proc_type(pid, info)
+
+          if type == :dead do
+            acc
+          else
+            mem = memory_from_info(info)
+
+            Map.update(
+              acc,
+              type,
+              {mem.proc_mem, mem.binary_mem, mem.max_ref_count, mem.ref_count_sum,
+               mem.num_binaries, mem.num_binaries, 1},
+              fn {proc_mem, binary_mem, max_ref_count, ref_count_sum, max_num_binaries,
+                  num_binaries, num_procs} ->
+                {
+                  proc_mem + mem.proc_mem,
+                  binary_mem + mem.binary_mem,
+                  max(max_ref_count, mem.max_ref_count),
+                  ref_count_sum + mem.ref_count_sum,
+                  max(max_num_binaries, mem.num_binaries),
+                  num_binaries + mem.num_binaries,
+                  num_procs + 1
+                }
+              end
+            )
+          end
+      end
     end)
-    |> Enum.sort_by(&(-Map.fetch!(&1, sort_key)))
+    |> Enum.map(fn {type,
+                    {proc_mem, binary_mem, max_ref_count, ref_count_sum, max_num_binaries,
+                     num_binaries, num_procs}} ->
+      %{
+        type: type,
+        proc_mem: proc_mem,
+        binary_mem: binary_mem,
+        max_bin_count: max_num_binaries,
+        avg_bin_count: num_binaries / num_procs,
+        max_ref_count: max_ref_count,
+        avg_ref_count: if(num_binaries == 0, do: 0, else: ref_count_sum / num_binaries)
+      }
+    end)
+  end
+
+  defp sort_groups(groups, sort_key) do
+    Enum.sort_by(groups, &(-Map.fetch!(&1, sort_key)))
   end
 
   defp take_until_target(proc_groups, sort_key, target, low_cutoff) do
@@ -122,43 +188,6 @@ defmodule ElectricTelemetry.Processes do
       end)
 
     Enum.reverse(selected_groups)
-  end
-
-  defp mem_stats_for_procs(proc_infos) when is_list(proc_infos) do
-    {proc_mem, binary_mem, max_ref_count, ref_count_sum, max_num_binaries, num_binaries,
-     num_procs} =
-      Enum.reduce(proc_infos, {0, 0, 0, 0, 0, 0, 0}, fn map,
-                                                        {proc_mem, binary_mem, max_ref_count,
-                                                         ref_count_sum, max_num_binaries,
-                                                         num_binaries, num_procs} ->
-        {
-          proc_mem + map.proc_mem,
-          binary_mem + map.binary_mem,
-          max(max_ref_count, map.max_ref_count),
-          ref_count_sum + map.ref_count_sum,
-          max(max_num_binaries, map.num_binaries),
-          num_binaries + map.num_binaries,
-          num_procs + 1
-        }
-      end)
-
-    %{
-      proc_mem: proc_mem,
-      binary_mem: binary_mem,
-      max_bin_count: max_num_binaries,
-      avg_bin_count: num_binaries / num_procs,
-      max_ref_count: max_ref_count,
-      avg_ref_count: if(num_binaries == 0, do: 0, else: ref_count_sum / num_binaries)
-    }
-  end
-
-  defp type_and_memory(pid) do
-    info = info(pid)
-    type = proc_type(pid, info)
-
-    info
-    |> memory_from_info()
-    |> Map.put(:type, type)
   end
 
   defp info(pid, expanded? \\ true) do

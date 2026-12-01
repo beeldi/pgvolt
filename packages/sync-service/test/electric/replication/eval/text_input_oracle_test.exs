@@ -166,9 +166,9 @@ defmodule Electric.Replication.Eval.TextInputOracleTest do
     end
   end
 
-  test "two numerics Postgres calls different are the same value here", %{pool: pool} do
-    left = "12345678901234567890.12345"
-    right = "12345678901234567890.12346"
+  test "rounds a long numeric to the same double as a distinct short numeric", %{pool: pool} do
+    left = "0.10000000000000001"
+    right = "0.1"
 
     {:ok, postgres} =
       in_pinned_session(pool, fn conn ->
@@ -176,10 +176,8 @@ defmodule Electric.Replication.Eval.TextInputOracleTest do
       end)
 
     refute postgres
-
-    assert Env.parse_const(@env, left, :numeric) == Env.parse_const(@env, right, :numeric),
-           "`numeric(text)` delegates to the float8 parser, so anything past a double's precision " <>
-             "collapses -- fail-open on the row path, unlike every other divergence here"
+    assert {:ok, 0.1} = Env.parse_const(@env, left, :numeric)
+    assert {:ok, 0.1} = Env.parse_const(@env, right, :numeric)
   end
 
   test "float4 narrows to single precision, so it is not equal to the float8 of the same literal",

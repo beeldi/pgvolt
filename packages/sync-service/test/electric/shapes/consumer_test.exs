@@ -2979,7 +2979,7 @@ defmodule Electric.Shapes.ConsumerTest do
       offset = LogOffset.new(Lsn.from_integer(300), 0)
 
       :sys.replace_state(consumer_pid, fn state ->
-        %{state | txn_offset_mapping: [{offset, offset}]}
+        %{state | txn_offset_mapping: :queue.from_list([{offset, offset}])}
       end)
 
       # The armed suspend timer fires but the consumer must refuse to suspend while
@@ -2988,7 +2988,10 @@ defmodule Electric.Shapes.ConsumerTest do
       assert Process.alive?(consumer_pid)
 
       # Once the flush is confirmed and notified, the next suspend cycle goes through.
-      :sys.replace_state(consumer_pid, fn state -> %{state | txn_offset_mapping: []} end)
+      :sys.replace_state(consumer_pid, fn state ->
+        %{state | txn_offset_mapping: :queue.new()}
+      end)
+
       send(consumer_pid, {:configure_suspend, 5, 5, 10})
 
       assert_receive {:DOWN, ^ref, :process, ^consumer_pid, {:shutdown, :suspend}}
@@ -3129,6 +3132,56 @@ defmodule Electric.Shapes.ConsumerTest do
 
       assert :ok = Materializer.wait_until_ready(materializer_opts)
       assert Materializer.get_link_values(materializer_opts) == MapSet.new([1, 2])
+    end
+
+    test "delivers live committed changes to subscribed materializer in memory without reading storage",
+         ctx do
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape1, ctx.stack_id)
+      :started = ShapeCache.await_snapshot_start(shape_handle, ctx.stack_id)
+
+      materializer_opts = %{stack_id: ctx.stack_id, shape_handle: shape_handle}
+
+      materializer_pid =
+        start_link_supervised!(
+          {Materializer,
+           Map.merge(materializer_opts, %{
+             storage: ctx.storage,
+             columns: ["id"],
+             materialized_type: {:array, :int8}
+           })}
+        )
+
+      assert :ok = Materializer.wait_until_ready(materializer_opts)
+
+      test_pid = self()
+
+      Repatch.patch(
+        Electric.ShapeCache.Storage,
+        :get_log_stream,
+        [mode: :shared],
+        fn min_offset, max_offset, opts ->
+          send(test_pid, {:storage_get_log_stream, min_offset, max_offset})
+          Repatch.super(Electric.ShapeCache.Storage.get_log_stream(min_offset, max_offset, opts))
+        end
+      )
+
+      Repatch.allow(self(), materializer_pid)
+
+      lsn = Lsn.from_integer(20)
+
+      txn =
+        complete_txn_fragment(12, lsn, [
+          %Changes.NewRecord{
+            relation: {"public", "test_table"},
+            record: %{"id" => "42"},
+            log_offset: LogOffset.new(lsn, 0)
+          }
+        ])
+
+      assert :ok = ShapeLogCollector.handle_event(txn, ctx.stack_id)
+
+      assert Materializer.get_link_values(materializer_opts) == MapSet.new([42])
+      refute_received {:storage_get_log_stream, _, _}
     end
 
     test "a shape holding whole transactions is removed when one goes over the buffer limit",
@@ -3685,9 +3738,25 @@ defmodule Electric.Shapes.ConsumerTest do
         collector = ctx.stack_id |> ShapeLogCollector.name() |> GenServer.whereis()
         crashing_consumer = Consumer.whereis(ctx.stack_id, shape_handle2)
         crash_ref = Process.monitor(crashing_consumer)
+        parent = self()
 
         # The real removal chain runs inside the collector here, not a stub: the consumer for
-        # shape2 raises while it writes the commit, and nothing else is patched.
+        # shape2 raises while it writes the commit, and its own async termination cleanup is
+        # gated so only the collector's synchronous removal can clear the still-present shape.
+        Repatch.patch(
+          ShapeCache.ShapeCleaner,
+          :handle_writer_termination,
+          [mode: :shared],
+          fn stack_id, handle, reason ->
+            if handle == shape_handle2,
+              do: :ok,
+              else:
+                Repatch.real(
+                  ShapeCache.ShapeCleaner.handle_writer_termination(stack_id, handle, reason)
+                )
+          end
+        )
+
         Repatch.patch(ShapeCache.Storage, :append_to_log!, [mode: :shared], fn items, writer ->
           if self() == crashing_consumer,
             do: raise("write failed"),
@@ -3703,20 +3772,28 @@ defmodule Electric.Shapes.ConsumerTest do
 
         Repatch.allow(self(), crashing_consumer)
 
-        if unquote(busy_catalog?) do
-          # The collector's first catalog write meets a connection held past its checkout
-          # deadline, as a storm of shape requests can hold it.
-          calls = :atomics.new(1, [])
+        collector_calls = :atomics.new(1, [])
 
-          Repatch.patch(ShapeCache.ShapeStatus, :remove_shape, [mode: :shared], fn stack_id,
-                                                                                   handle ->
-            if self() == collector and :atomics.add_get(calls, 1, 1) == 1,
-              do: exit({:timeout, {NimblePool, :checkout, [:shape_db]}}),
-              else: Repatch.real(ShapeCache.ShapeStatus.remove_shape(stack_id, handle))
-          end)
+        Repatch.patch(ShapeCache.ShapeStatus, :remove_shape, [mode: :shared], fn stack_id,
+                                                                                 handle ->
+          if self() == collector and handle == shape_handle2 do
+            attempt = :atomics.add_get(collector_calls, 1, 1)
 
-          Repatch.allow(self(), collector)
-        end
+            if unquote(busy_catalog?) and attempt == 1 do
+              # The collector's first catalog write meets a connection held past its checkout
+              # deadline, as a storm of shape requests can hold it.
+              exit({:timeout, {NimblePool, :checkout, [:shape_db]}})
+            else
+              result = Repatch.real(ShapeCache.ShapeStatus.remove_shape(stack_id, handle))
+              send(parent, {:collector_remove_shape, attempt, result})
+              result
+            end
+          else
+            Repatch.real(ShapeCache.ShapeStatus.remove_shape(stack_id, handle))
+          end
+        end)
+
+        Repatch.allow(self(), collector)
 
         lsn = Lsn.from_integer(10)
 
@@ -3741,7 +3818,11 @@ defmodule Electric.Shapes.ConsumerTest do
         assert_receive {:DOWN, ^crash_ref, :process, ^crashing_consumer, {%RuntimeError{}, _}},
                        @receive_timeout
 
-        # Removed by the time the collector returned, and the collector survived doing it.
+        # Removed by the collector itself (still present when its call ran), and the collector
+        # survived doing it. In the busy-catalog variant, the collector retried past the timeout.
+        expected_attempt = if unquote(busy_catalog?), do: 2, else: 1
+        assert_received {:collector_remove_shape, ^expected_attempt, :ok}
+        assert :atomics.get(collector_calls, 1) >= expected_attempt
         assert :error = Shapes.fetch_shape_by_handle(ctx.stack_id, shape_handle2)
         assert collector == ctx.stack_id |> ShapeLogCollector.name() |> GenServer.whereis()
 
@@ -4690,6 +4771,139 @@ defmodule Electric.Shapes.ConsumerTest do
       Electric.Shapes.Consumer.set_gc_heap_threshold(ctx.stack_id, 123)
       assert :ok = Electric.Shapes.Consumer.set_gc_heap_threshold(ctx.stack_id, nil)
       assert nil == Electric.StackConfig.lookup(ctx.stack_id, :consumer_gc_heap_threshold, nil)
+    end
+  end
+
+  describe "restored consumer skipping ephemeral Snapshotter" do
+    @describetag :tmp_dir
+
+    setup do
+      %{inspector: @base_inspector, pool: nil}
+    end
+
+    setup [
+      :with_registry,
+      :with_pure_file_storage,
+      :with_shape_status,
+      :with_lsn_tracker,
+      :with_log_chunking,
+      :with_persistent_kv,
+      :with_async_deleter,
+      :with_shape_cleaner,
+      :with_shape_log_collector,
+      :with_status_monitor
+    ]
+
+    setup ctx do
+      alias Electric.Replication.PublicationManager.{Configurator, RelationTracker}
+
+      Repatch.patch(
+        Configurator,
+        :configure_publication,
+        [mode: :shared],
+        fn stack_id, {_rev, filters} ->
+          for oid_rel <- filters do
+            RelationTracker.notify_relation_configuration_result(
+              oid_rel,
+              {:ok, :configured},
+              stack_id: stack_id
+            )
+          end
+
+          :ok
+        end
+      )
+
+      start_supervised!(%{
+        id: RelationTracker,
+        start:
+          {RelationTracker, :start_link,
+           [
+             [
+               stack_id: ctx.stack_id,
+               publication_name: "skip_snapshotter_test_pub",
+               persistent_kv: ctx.persistent_kv,
+               refresh_period: 60_000
+             ]
+           ]},
+        restart: :temporary
+      })
+
+      Repatch.allow(self(), RelationTracker.name(ctx.stack_id))
+
+      patch_snapshotter(fn parent, shape_handle, _shape, %{snapshot_fun: snapshot_fun} ->
+        GenServer.cast(parent, {:pg_snapshot_known, shape_handle, {10, 11, [10]}})
+        GenServer.cast(parent, {:snapshot_started, shape_handle})
+        snapshot_fun.([])
+      end)
+
+      Support.ComponentSetup.with_shape_cache(ctx)
+    end
+
+    test "skips spawning Snapshotter when shape is already admitted, and falls back when not",
+         ctx do
+      alias Electric.Replication.PublicationManager.RelationTracker
+
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape1, ctx.stack_id)
+      assert :started = ShapeCache.await_snapshot_start(shape_handle, ctx.stack_id)
+
+      # Wait for the initial Snapshotter to exit, then suspend the consumer.
+      consumer_pid = Consumer.whereis(ctx.stack_id, shape_handle)
+      assert wait_until(fn -> is_nil(:sys.get_state(consumer_pid).snapshotter) end)
+
+      ref = Process.monitor(consumer_pid)
+
+      :ok =
+        Consumer.stop(
+          ctx.stack_id,
+          shape_handle,
+          Electric.ShapeCache.ShapeCleaner.consumer_suspend_reason()
+        )
+
+      assert_receive {:DOWN, ^ref, :process, ^consumer_pid, {:shutdown, :suspend}}
+      assert wait_until(fn -> is_nil(Consumer.whereis(ctx.stack_id, shape_handle)) end)
+
+      test_pid = self()
+
+      Support.TestUtils.activate_mocks_for_descendant_procs(Electric.Shapes.Consumer)
+
+      Repatch.patch(
+        Shapes.DynamicConsumerSupervisor,
+        :start_snapshotter,
+        [mode: :shared],
+        fn stack_id, config ->
+          send(test_pid, {:snapshotter_started, config.shape_handle})
+          Repatch.real(Shapes.DynamicConsumerSupervisor.start_snapshotter(stack_id, config))
+        end
+      )
+
+      # Relation is already committed and handle is tracked -> skip Snapshotter on restore!
+      {:ok, restored_pid} = ShapeCache.start_consumer_for_handle(shape_handle, ctx.stack_id)
+      assert :started = GenServer.call(restored_pid, :await_snapshot_start)
+      refute_receive {:snapshotter_started, ^shape_handle}
+      assert is_nil(:sys.get_state(restored_pid).snapshotter)
+
+      # Now revoke readiness (table out of publication), suspend, and restore -> MUST spawn Snapshotter!
+      RelationTracker.take_relations_out_of_publication(
+        [{@shape1.root_table_id, @shape1.root_table}],
+        stack_id: ctx.stack_id
+      )
+
+      ref2 = Process.monitor(restored_pid)
+
+      :ok =
+        Consumer.stop(
+          ctx.stack_id,
+          shape_handle,
+          Electric.ShapeCache.ShapeCleaner.consumer_suspend_reason()
+        )
+
+      assert_receive {:DOWN, ^ref2, :process, ^restored_pid, {:shutdown, :suspend}}
+      assert wait_until(fn -> is_nil(Consumer.whereis(ctx.stack_id, shape_handle)) end)
+
+      {:ok, restored_pid2} = ShapeCache.start_consumer_for_handle(shape_handle, ctx.stack_id)
+      assert_receive {:snapshotter_started, ^shape_handle}
+      assert :started = GenServer.call(restored_pid2, :await_snapshot_start)
     end
   end
 

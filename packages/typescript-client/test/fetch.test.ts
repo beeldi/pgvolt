@@ -22,6 +22,7 @@ import {
   consumeResponseBody,
   observeResponseBodyChunks,
   parseRetryAfterHeader,
+  readConsumedResponseText,
   retryOnBodyReadFailure,
 } from '../src/fetch'
 import {
@@ -1560,6 +1561,73 @@ describe(`consumeResponseBody size limit`, () => {
     const consumed = await consumeResponseBody(response, url, undefined, 10)
 
     expect(await consumed.text()).toBe(`é`.repeat(5))
+  })
+})
+
+describe(`readConsumedResponseText`, () => {
+  const url = `https://example.com/v1/shape?offset=-1`
+
+  it(`returns the cached text from consumeResponseBody without re-decoding via Response.text()`, async () => {
+    const payload = `[{"value":{"name":"é 😀"}}]`
+    const consumed = await consumeResponseBody(
+      new Response(payload, {
+        status: 200,
+        headers: { 'content-type': `application/json` },
+      }),
+      url
+    )
+    const textSpy = vi.spyOn(consumed, `text`)
+
+    expect(await readConsumedResponseText(consumed)).toBe(payload)
+    expect(textSpy).not.toHaveBeenCalled()
+    expect(consumed.bodyUsed).toBe(true)
+  })
+
+  it(`consumes the cached entry once and rejects subsequent reads`, async () => {
+    const consumed = await consumeResponseBody(
+      new Response(`[{"value":{"id":"1"}}]`, { status: 200 }),
+      url
+    )
+
+    expect(await readConsumedResponseText(consumed)).toBe(
+      `[{"value":{"id":"1"}}]`
+    )
+    await expect(readConsumedResponseText(consumed)).rejects.toThrow()
+    await expect(consumed.text()).rejects.toThrow()
+  })
+
+  it(`still lets external callers read consumed.text() directly and rejects a later cached read`, async () => {
+    const payload = `external é 😀`
+    const consumed = await consumeResponseBody(
+      new Response(payload, { status: 200 }),
+      url
+    )
+
+    expect(await consumed.text()).toBe(payload)
+    expect(consumed.bodyUsed).toBe(true)
+    await expect(readConsumedResponseText(consumed)).rejects.toThrow()
+  })
+
+  it(`handles empty response bodies via both readConsumedResponseText and Response.text()`, async () => {
+    const consumed1 = await consumeResponseBody(
+      new Response(``, { status: 200 }),
+      url
+    )
+    expect(await readConsumedResponseText(consumed1)).toBe(``)
+
+    const consumed2 = await consumeResponseBody(
+      new Response(``, { status: 200 }),
+      url
+    )
+    expect(await consumed2.text()).toBe(``)
+  })
+
+  it(`falls back to Response.text() for responses not created by consumeResponseBody`, async () => {
+    const plain = new Response(`plain body`, { status: 200 })
+    const textSpy = vi.spyOn(plain, `text`)
+
+    expect(await readConsumedResponseText(plain)).toBe(`plain body`)
+    expect(textSpy).toHaveBeenCalledOnce()
   })
 })
 

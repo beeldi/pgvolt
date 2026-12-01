@@ -183,6 +183,77 @@ defmodule Electric.Shapes.SharedConversionE2eTest do
     run_shared_conversion_scenario(ctx)
   end
 
+  @tag collector_flags: [
+         router_shards: 4,
+         shared_conversion: true,
+         shared_payload_arena: true,
+         worker_prepare: true,
+         shared_fragment_blocks: true,
+         ack_after_journal: false
+       ]
+  test "worker_prepare with shared_payload_arena and 4 shards encodes once and uses one arena writer",
+       ctx do
+    # Pick 4 handles guaranteed to land on all 4 distinct router shards.
+    handles_by_shard =
+      Enum.reduce_while(1..500, %{}, fn i, acc ->
+        handle = "shape-shard-#{i}"
+        shard = :erlang.phash2(handle, 4)
+        acc = Map.put_new(acc, shard, handle)
+        if map_size(acc) == 4, do: {:halt, acc}, else: {:cont, acc}
+      end)
+
+    assert map_size(handles_by_shard) == 4
+    handles = Map.values(handles_by_shard)
+
+    shape_map =
+      handles
+      |> Enum.with_index()
+      |> Map.new(fn {handle, idx} ->
+        {handle,
+         Shape.new!("public.employees",
+           where: ~s|"firmId" = 'F0' AND "divisionId" IN ('B0-0','B0-#{idx + 1}')|,
+           inspector: @inspector
+         )}
+      end)
+
+    patch_shape_status(fetch_shape_by_handle: fn _, h -> Map.fetch(shape_map, h) end)
+
+    Support.TestUtils.patch_snapshotter(fn consumer, handle, _shape, %{snapshot_fun: snap} ->
+      GenServer.cast(consumer, {:pg_snapshot_known, handle, {100, 101, []}})
+      snap.([])
+      GenServer.cast(consumer, {:snapshot_started, handle})
+    end)
+
+    Support.TestUtils.activate_mocks_for_descendant_procs(Shapes.Consumer)
+    Support.TestUtils.activate_mocks_for_descendant_procs(ShapeCache.ShapeCleaner)
+
+    Enum.each(shape_map, fn {handle, shape} -> start_consumer!(ctx, handle, shape) end)
+
+    {Electric.ShapeCache.PureFileStorage, %{base_path: base_path}} = ctx.storage
+    arena_dir = Path.join(base_path, "payload-arena")
+
+    # Only ONE arena generation file should be opened (owned by the collector, not 4 worker arenas).
+    assert length(File.ls!(arena_dir)) == 1
+
+    lsn = Lsn.from_integer(1_000)
+    txn_changes = Enum.map(0..5, fn i -> change(i, "B0-0", lsn, i) end)
+
+    :ok =
+      ShapeLogCollector.handle_event(
+        txn_fragment(701, lsn, txn_changes, has_begin?: true, has_commit?: true),
+        ctx.stack_id
+      )
+
+    # All 4 shapes on 4 different shards receive byte-identical logs from the single arena file.
+    assert length(File.ls!(arena_dir)) == 1
+    [first_lines | other_lines] = Enum.map(handles, &log_lines(ctx, &1))
+    assert length(first_lines) == 6
+
+    for lines <- other_lines do
+      assert lines == first_lines
+    end
+  end
+
   defp run_shared_conversion_scenario(ctx) do
     # Arrange
     # Same fan-out class (same table, both filtered, all columns, same pk/replica/mode),
@@ -218,6 +289,7 @@ defmodule Electric.Shapes.SharedConversionE2eTest do
     record_blocks = fn lines ->
       Enum.each(lines, fn
         %Changes.FramedBlock{count: count} -> send(test_pid, {:framed_block, self(), count})
+        {_offset, key, _op, json, _ref} -> send(test_pid, {:arena_line, self(), key, json})
         _line -> :ok
       end)
     end
@@ -288,6 +360,27 @@ defmodule Electric.Shapes.SharedConversionE2eTest do
         ctx.stack_id
       )
 
+    # Txn 3: an update matching both shapes in the class (single-pass + shared update +
+    # commit-tail last?: true preservation).
+    lsn3 = Lsn.from_integer(3_000)
+    old_row0 = row(0, "B0-0")
+    new_row0 = Map.put(old_row0, "note", "updated-n0")
+
+    txn3_update =
+      Changes.UpdatedRecord.new(
+        relation: {"public", "employees"},
+        old_record: old_row0,
+        record: new_row0,
+        log_offset: LogOffset.new(lsn3, 0),
+        key: ~s|"public"."employees"/"eq-0"|
+      )
+
+    :ok =
+      ShapeLogCollector.handle_event(
+        txn_fragment(503, lsn3, [txn3_update], has_begin?: true, has_commit?: true),
+        ctx.stack_id
+      )
+
     # Assert
     assert Electric.Shapes.ConsumerRegistry.active_consumer_count(ctx.stack_id) == 2,
            "a consumer died during publication — the destroyed-shapes bug is back"
@@ -295,42 +388,51 @@ defmodule Electric.Shapes.SharedConversionE2eTest do
     a1_lines = log_lines(ctx, "shape-a1")
     a2_lines = log_lines(ctx, "shape-a2")
 
-    assert length(a1_lines) == 24
-    assert length(a2_lines) == 20
+    assert length(a1_lines) == 25
+    assert length(a2_lines) == 21
 
-    # Every line a2 holds must be byte-identical to a1's line for the same row: shared rows
-    # were encoded once for the whole class, and each txn's final row (11 and 111, in both
-    # perimeters) is re-encoded per shape for its last-marker yet must come out identical.
-    a1_by_key = Map.new(a1_lines, fn line -> {Jason.decode!(line)["key"], line} end)
+    # Every line a2 holds must be byte-identical to a1's line for the same (key, op): shared
+    # rows — including commit-tail rows (11, 111) and the shared update (0) — are encoded once
+    # for the whole class and must match the default path byte-for-byte.
+    line_id = fn line ->
+      decoded_line = Jason.decode!(line)
+      {decoded_line["key"], decoded_line["headers"]["operation"]}
+    end
+
+    a1_by_id = Map.new(a1_lines, fn line -> {line_id.(line), line} end)
 
     Enum.each(a2_lines, fn line ->
-      key = Jason.decode!(line)["key"]
-      assert Map.fetch!(a1_by_key, key) == line
+      assert Map.fetch!(a1_by_id, line_id.(line)) == line
     end)
 
     decoded = Enum.map(a1_lines, &Jason.decode!/1)
+    {insert_items, [update_item]} = Enum.split(decoded, 24)
 
     # eq-999 is the journaled row: its presence would mean the boot replay never consumed
     # the journal and the collector accepted the transaction a second time.
-    assert Enum.map(decoded, & &1["value"]["id"]) ==
+    assert Enum.map(insert_items, & &1["value"]["id"]) ==
              Enum.map(Enum.to_list(0..11) ++ Enum.to_list(100..111), &"eq-#{&1}")
 
-    Enum.each(decoded, fn item ->
+    Enum.each(insert_items, fn item ->
       %{"value" => %{"id" => "eq-" <> i, "divisionId" => b, "firmId" => "F0"}} = item
       assert b == division.(rem(String.to_integer(i), 100))
       assert item["headers"]["operation"] == "insert"
     end)
 
-    assert Enum.map(decoded, & &1["headers"]["txids"]) ==
+    assert update_item["headers"]["operation"] == "update"
+    assert update_item["headers"]["txids"] == [503]
+    assert update_item["headers"]["last"] == true
+    assert update_item["value"] == %{"id" => "eq-0", "note" => "updated-n0"}
+
+    assert Enum.map(insert_items, & &1["headers"]["txids"]) ==
              List.duplicate([501], 12) ++ List.duplicate([502], 12)
 
-    # Exactly the final change of each transaction carries the last-marker, in both logs —
-    # the marker is per shape, so a prepared encoding must never leak into it.
+    # Exactly the final change of each transaction carries the last-marker, in both logs.
     assert decoded
            |> Enum.map(&(&1["headers"]["last"] == true))
            |> Enum.with_index()
            |> Enum.filter(&elem(&1, 0))
-           |> Enum.map(&elem(&1, 1)) == [11, 23]
+           |> Enum.map(&elem(&1, 1)) == [11, 23, 24]
 
     a2_decoded = Enum.map(a2_lines, &Jason.decode!/1)
 
@@ -338,13 +440,49 @@ defmodule Electric.Shapes.SharedConversionE2eTest do
            |> Enum.map(&(&1["headers"]["last"] == true))
            |> Enum.with_index()
            |> Enum.filter(&elem(&1, 0))
-           |> Enum.map(&elem(&1, 1)) == [9, 19]
+           |> Enum.map(&elem(&1, 1)) == [9, 19, 20]
 
     expected_blocks = expected_framed_blocks(ctx)
 
     assert framed_block_appends(handles_by_consumer, length(expected_blocks)) == expected_blocks
 
     refute_received {:framed_block, _consumer, _count}
+
+    # With shared payload arena + shared conversion enabled, every commit-tail change
+    # (row 11 in single-fragment Txn 1, row 111 in multi-fragment Txn 2, and update row 0 in
+    # Txn 3) must retain its arena ref without being unwrapped and re-encoded per consumer.
+    flags = collector_flags(ctx)
+
+    if flags[:shared_conversion] and flags[:shared_payload_arena] do
+      arena_last_keys =
+        collect_arena_last_keys(handles_by_consumer)
+
+      expected_last_keys =
+        for handle <- ["shape-a1", "shape-a2"],
+            key <- [
+              ~s|"public"."employees"/"eq-11"|,
+              ~s|"public"."employees"/"eq-111"|,
+              ~s|"public"."employees"/"eq-0"|
+            ],
+            do: {handle, key}
+
+      assert Enum.sort(arena_last_keys) == Enum.sort(expected_last_keys)
+    end
+  end
+
+  defp collect_arena_last_keys(handles_by_consumer, acc \\ []) do
+    receive do
+      {:arena_line, consumer, key, json} ->
+        if Jason.decode!(json)["headers"]["last"] == true do
+          collect_arena_last_keys(handles_by_consumer, [
+            {Map.fetch!(handles_by_consumer, consumer), key} | acc
+          ])
+        else
+          collect_arena_last_keys(handles_by_consumer, acc)
+        end
+    after
+      0 -> acc
+    end
   end
 
   # Each transaction's run of six identical-membership changes is framed once for the class,

@@ -7,24 +7,25 @@ defmodule Electric.Shapes.Filter.WhereCondition do
   being on the same branch.
 
   Each WhereCondition is identified by a unique condition id and stores:
-  - `index_keys`: MapSet of {field_key, operation} tuples for indexed conditions, kept in
-    the filter's `where_cond_table` as `{condition_id, index_keys}`
-  - `other_shapes`: the where clauses of non-optimised shapes, kept in the filter's
+  - `index_keys`: list of `{field_key, operation}` tuples for indexed conditions, kept lazily in
+    the filter's `where_cond_table` as `{condition_id, index_keys}` only when non-empty
+  - `other_shapes`: the interned residual clause ids of non-optimised shapes, kept in the filter's
     `other_shapes_table` (a `:duplicate_bag` keyed on the condition id) as one row per shape:
-    `{condition_id, shape_id, branch_key, where_clause}`. One row per shape means an add writes
-    its own clause and nothing else (a single aggregate row would be copied out of ETS and back
-    on every add and remove), and the condition id as the key means routing still reads a node's
-    clauses in one lookup.
+    `{condition_id, shape_id, branch_key, clause_id}`. Each non-nil residual expression is
+    canonicalised and reference-counted once per table in `filter.residuals_table` rather than
+    copied onto every branch row.
 
   The logic for specific indexes (equality, inclusion) is handled by dedicated modules that also use ETS.
   """
 
   alias Electric.Replication.Eval.Expr
   alias Electric.Replication.Eval.Parser
+  alias Electric.Replication.Eval.Parser.Array
   alias Electric.Replication.Eval.Parser.Const
   alias Electric.Replication.Eval.Parser.Func
   alias Electric.Replication.Eval.Parser.Ref
   alias Electric.Replication.Eval.Parser.RowExpr
+  alias Electric.Replication.Eval.Parser.UnknownConst
   alias Electric.Replication.PostgresInterop.Casting
   alias Electric.Shapes.Filter
   alias Electric.Shapes.Filter.Index
@@ -33,9 +34,7 @@ defmodule Electric.Shapes.Filter.WhereCondition do
 
   require Logger
 
-  def init(%Filter{where_cond_table: table}, condition_id) do
-    :ets.insert(table, {condition_id, MapSet.new()})
-  end
+  def init(%Filter{}, _condition_id), do: :ok
 
   @doc """
   Returns `true` when the WHERE clause can use the filter's indexed routing
@@ -65,15 +64,25 @@ defmodule Electric.Shapes.Filter.WhereCondition do
   @max_inclusion_elements 256
 
   def add_shape(%Filter{} = filter, condition_id, shape_id, where_clause) do
-    add_shape(filter, condition_id, shape_id, where_clause, 1)
+    add_shape(filter, condition_id, shape_id, where_clause, nil)
   end
 
   @doc false
   # `add_shape/4` with `optimise(where_clause)` already run
   def add_optimised_shape(%Filter{} = filter, condition_id, shape_id, where_clause, optimisation),
-    do: add_optimised_shape(filter, condition_id, shape_id, where_clause, optimisation, 1)
+    do: add_optimised_shape(filter, condition_id, shape_id, where_clause, optimisation, nil)
 
   @doc false
+  def add_shape(
+        %Filter{other_shapes_table: table},
+        condition_id,
+        shape_id,
+        {:interned_clause, clause_id},
+        branch_key
+      ) do
+    :ets.insert(table, {condition_id, shape_id, branch_key, clause_id})
+  end
+
   def add_shape(%Filter{} = filter, condition_id, shape_id, where_clause, branch_key) do
     optimisation = optimise_where(where_clause)
     add_optimised_shape(filter, condition_id, shape_id, where_clause, optimisation, branch_key)
@@ -84,26 +93,92 @@ defmodule Electric.Shapes.Filter.WhereCondition do
       :not_optimised ->
         add_shape_to_other_shapes(filter, condition_id, shape_id, branch_key, where_clause)
 
-      {:or, disjuncts} ->
-        disjuncts
-        |> Enum.with_index()
-        |> Enum.each(fn {disjunct, index} ->
-          add_shape(filter, condition_id, shape_id, disjunct, {branch_key, index})
-        end)
+      {:or, branches, shared_residual} ->
+        shared_clause_id =
+          case shared_residual do
+            nil ->
+              nil
+
+            expr ->
+              case count_shared_branches(branches, 0) do
+                0 -> nil
+                count -> intern_residual(filter, expr, count)
+              end
+          end
+
+        add_or_branches(
+          branches,
+          filter,
+          condition_id,
+          shape_id,
+          branch_key,
+          shared_clause_id,
+          0
+        )
 
       %{operation: _} = optimisation ->
         add_shape_to_index(filter, condition_id, shape_id, optimisation, branch_key)
     end
   end
 
+  defp add_or_branches([], _filter, _condition_id, _shape_id, _branch_key, _shared_id, _index),
+    do: :ok
+
+  defp add_or_branches(
+         [branch | rest],
+         filter,
+         condition_id,
+         shape_id,
+         branch_key,
+         shared_id,
+         index
+       ) do
+    child_bk = child_branch_key(branch_key, index)
+
+    case branch do
+      %{operation: _, and_where: :shared_residual} = optimisation ->
+        add_shape_to_index(
+          filter,
+          condition_id,
+          shape_id,
+          %{optimisation | and_where: {:interned_clause, shared_id}},
+          child_bk
+        )
+
+      %{operation: _} = optimisation ->
+        add_shape_to_index(filter, condition_id, shape_id, optimisation, child_bk)
+
+      {:expr, expr} ->
+        add_shape(filter, condition_id, shape_id, expr, child_bk)
+    end
+
+    add_or_branches(rest, filter, condition_id, shape_id, branch_key, shared_id, index + 1)
+  end
+
+  defp count_shared_branches([], acc), do: acc
+
+  defp count_shared_branches([%{and_where: :shared_residual} | rest], acc),
+    do: count_shared_branches(rest, acc + 1)
+
+  defp count_shared_branches([_ | rest], acc), do: count_shared_branches(rest, acc)
+
+  defp child_branch_key(nil, index), do: index
+  defp child_branch_key(parent, index), do: {parent, index}
+
   defp add_shape_to_other_shapes(
-         %Filter{other_shapes_table: table},
+         %Filter{other_shapes_table: table} = filter,
          condition_id,
          shape_id,
          branch_key,
          where_clause
        ) do
-    :ets.insert(table, {condition_id, shape_id, branch_key, where_clause})
+    clause_id =
+      case where_clause do
+        nil -> nil
+        %Expr{} = expr -> intern_residual(filter, expr, 1)
+      end
+
+    :ets.insert(table, {condition_id, shape_id, branch_key, clause_id})
   end
 
   defp add_shape_to_index(
@@ -113,9 +188,17 @@ defmodule Electric.Shapes.Filter.WhereCondition do
          optimisation,
          branch_key
        ) do
-    [{_, index_keys}] = :ets.lookup(table, condition_id)
     key = {optimisation.field, optimisation.operation}
-    :ets.insert(table, {condition_id, MapSet.put(index_keys, key)})
+
+    case :ets.lookup(table, condition_id) do
+      [] ->
+        :ets.insert(table, {condition_id, [key]})
+
+      [{_, index_keys}] ->
+        unless key in index_keys do
+          :ets.insert(table, {condition_id, [key | index_keys]})
+        end
+    end
 
     Index.add_shape(filter, condition_id, shape_id, optimisation, branch_key)
   end
@@ -180,16 +263,30 @@ defmodule Electric.Shapes.Filter.WhereCondition do
   # built here, so it keeps the real implementation and types and still evaluates correctly if it
   # is ever reached outside the index.
   defp optimise_where(
-         %Func{name: ~s("&&"), args: [%Ref{}, %Const{value: values} = const]} = overlap
+         %Func{name: ~s("&&"), args: [%Ref{} = ref, %Const{value: values} = const]} = overlap
        )
        when is_list(values) and values != [] and
               length(values) <= @max_distributed_disjuncts do
-    {:or,
-     values
-     |> Enum.uniq()
-     |> Enum.map(fn value ->
-       where_expr(%{overlap | args: [hd(overlap.args), %{const | value: [value]}]})
-     end)}
+    branches =
+      values
+      |> Enum.uniq()
+      |> Enum.map(fn value ->
+        case ref do
+          %Ref{path: [field], type: type} ->
+            case inclusion_optimisation(field, type, [value]) do
+              :not_optimised ->
+                {:expr, where_expr(%{overlap | args: [ref, %{const | value: [value]}]})}
+
+              optimisation ->
+                optimisation
+            end
+
+          _ ->
+            {:expr, where_expr(%{overlap | args: [ref, %{const | value: [value]}]})}
+        end
+      end)
+
+    {:or, branches, nil}
   end
 
   # const = ANY(array_ref) → reuse @> index with [const] as single-element array
@@ -263,7 +360,7 @@ defmodule Electric.Shapes.Filter.WhereCondition do
 
   defp analyse(%Func{args: args} = func) do
     case optimise_where(func) do
-      {:or, _} = optimisation -> {optimisation, false}
+      {:or, _, _} = optimisation -> {optimisation, false}
       optimisation -> {optimisation, {:unwalked, args}}
     end
   end
@@ -292,11 +389,22 @@ defmodule Electric.Shapes.Filter.WhereCondition do
         :not_optimised
 
       disjuncts ->
-        if Enum.all?(disjuncts, &(optimise_where(&1) != :not_optimised)) do
-          {:or, Enum.map(disjuncts, &where_expr/1)}
-        else
-          :not_optimised
-        end
+        optimise_or_disjuncts(disjuncts, [])
+    end
+  end
+
+  defp optimise_or_disjuncts([], acc), do: {:or, Enum.reverse(acc), nil}
+
+  defp optimise_or_disjuncts([disjunct | rest], acc) do
+    case optimise_where(disjunct) do
+      :not_optimised ->
+        :not_optimised
+
+      %{operation: _} = optimisation ->
+        optimise_or_disjuncts(rest, [optimisation | acc])
+
+      {:or, _, _} ->
+        optimise_or_disjuncts(rest, [{:expr, where_expr(disjunct)} | acc])
     end
   end
 
@@ -313,11 +421,23 @@ defmodule Electric.Shapes.Filter.WhereCondition do
       # Distribution is refused when it would multiply out: the disjunct count is bounded and the
       # residual carries no `or` this optimiser would itself distribute, otherwise
       # `a IN (n) AND b IN (m)` fans out to n*m branches.
-      {{:or, disjuncts}, _} ->
-        distribute_and_over_or(disjuncts, right, right_distributable, :residual_right)
+      {{:or, branches, shared_residual}, _} ->
+        distribute_and_over_or(
+          branches,
+          shared_residual,
+          right,
+          right_distributable,
+          :residual_right
+        )
 
-      {_, {:or, disjuncts}} ->
-        distribute_and_over_or(disjuncts, left, left_distributable, :residual_left)
+      {_, {:or, branches, shared_residual}} ->
+        distribute_and_over_or(
+          branches,
+          shared_residual,
+          left,
+          left_distributable,
+          :residual_left
+        )
 
       _ ->
         :not_optimised
@@ -339,20 +459,41 @@ defmodule Electric.Shapes.Filter.WhereCondition do
   # unindexed, which is where upstream leaves every such clause.
   @max_distributed_nodes 16_384
 
-  defp distribute_and_over_or(disjuncts, residual, distributable, side) do
+  defp distribute_and_over_or(branches, existing_shared, residual, distributable, side) do
     if distributable?(distributable) and
-         nodes_left(residual, div(@max_distributed_nodes, length(disjuncts))) >= 0 do
-      {:or,
-       Enum.map(disjuncts, fn disjunct ->
-         case side do
-           :residual_right -> merge_and_where(disjunct, residual)
-           :residual_left -> merge_and_where(residual, disjunct)
-         end
-       end)}
+         nodes_left(residual, div(@max_distributed_nodes, length(branches))) >= 0 do
+      case drop_true(residual) do
+        nil ->
+          {:or, branches, existing_shared}
+
+        clean_residual ->
+          merged_shared = merge_side(existing_shared, clean_residual, side)
+
+          new_branches =
+            Enum.map(branches, fn
+              %{operation: _, and_where: nil} = optimisation ->
+                %{optimisation | and_where: :shared_residual}
+
+              %{operation: _, and_where: :shared_residual} = optimisation ->
+                optimisation
+
+              %{operation: _, and_where: branch_and} = optimisation ->
+                %{optimisation | and_where: merge_side(branch_and, clean_residual, side)}
+
+              {:expr, expr} ->
+                {:expr, merge_side(expr, clean_residual, side)}
+            end)
+
+          {:or, new_branches, merged_shared}
+      end
     else
       :not_optimised
     end
   end
+
+  defp merge_side(nil, residual, _side), do: normalise_where(residual)
+  defp merge_side(left, right, :residual_right), do: merge_conjuncts(left, right)
+  defp merge_side(right, left, :residual_left), do: merge_conjuncts(left, right)
 
   # The budget less the nodes of the tree, an array constant counting one node per element. Counting
   # stops once the budget is spent.
@@ -480,29 +621,54 @@ defmodule Electric.Shapes.Filter.WhereCondition do
   Returns `:deleted` if the condition is now empty and was deleted,
   or `:ok` if the condition still has shapes.
   """
-  @spec remove_shape(Filter.t(), reference(), String.t(), Expr.t() | nil) :: :deleted | :ok
+  @spec remove_shape(Filter.t(), Filter.condition_id(), term(), Expr.t() | nil) :: :deleted | :ok
   def remove_shape(%Filter{} = filter, condition_id, shape_id, where_clause) do
-    remove_shape(filter, condition_id, shape_id, where_clause, 1)
+    remove_shape(filter, condition_id, shape_id, where_clause, nil)
   end
 
   @doc false
+  def remove_shape(%Filter{} = filter, condition_id, shape_id, :interned_clause, branch_key) do
+    remove_shape_from_other_shapes(filter, condition_id, shape_id, branch_key)
+  end
+
   def remove_shape(%Filter{} = filter, condition_id, shape_id, where_clause, branch_key) do
     case optimise_where(where_clause) do
       :not_optimised ->
         remove_shape_from_other_shapes(filter, condition_id, shape_id, branch_key)
 
-      {:or, disjuncts} ->
-        disjuncts
-        |> Enum.with_index()
-        |> Enum.each(fn {disjunct, index} ->
-          _ = remove_shape(filter, condition_id, shape_id, disjunct, {branch_key, index})
-        end)
-
+      {:or, branches, _shared_residual} ->
+        remove_or_branches(branches, filter, condition_id, shape_id, branch_key, 0)
         condition_status(filter, condition_id)
 
       %{operation: _} = optimisation ->
         remove_shape_from_index(filter, condition_id, shape_id, optimisation, branch_key)
     end
+  end
+
+  defp remove_or_branches([], _filter, _condition_id, _shape_id, _branch_key, _index), do: :ok
+
+  defp remove_or_branches([branch | rest], filter, condition_id, shape_id, branch_key, index) do
+    child_bk = child_branch_key(branch_key, index)
+
+    case branch do
+      %{operation: _, and_where: :shared_residual} = optimisation ->
+        _ =
+          remove_shape_from_index(
+            filter,
+            condition_id,
+            shape_id,
+            %{optimisation | and_where: :interned_clause},
+            child_bk
+          )
+
+      %{operation: _} = optimisation ->
+        _ = remove_shape_from_index(filter, condition_id, shape_id, optimisation, child_bk)
+
+      {:expr, expr} ->
+        _ = remove_shape(filter, condition_id, shape_id, expr, child_bk)
+    end
+
+    remove_or_branches(rest, filter, condition_id, shape_id, branch_key, index + 1)
   end
 
   defp remove_shape_from_other_shapes(
@@ -512,14 +678,19 @@ defmodule Electric.Shapes.Filter.WhereCondition do
          branch_key
        ) do
     # the ids are compared as constants: a shape id may be any term, a match variable included
-    :ets.select_delete(table, [
-      {{condition_id, :"$1", :"$2", :_},
-       [
-         {:andalso, {:"=:=", :"$1", {:const, shape_id}}, {:"=:=", :"$2", {:const, branch_key}}}
-       ], [true]}
-    ])
+    guard = [
+      {:andalso, {:"=:=", :"$1", {:const, shape_id}}, {:"=:=", :"$2", {:const, branch_key}}}
+    ]
 
-    delete_condition_if_empty(filter, condition_id)
+    clause_ids = :ets.select(table, [{{condition_id, :"$1", :"$2", :"$3"}, guard, [:"$3"]}])
+    :ets.select_delete(table, [{{condition_id, :"$1", :"$2", :_}, guard, [true]}])
+
+    Enum.each(clause_ids, fn
+      nil -> :ok
+      clause_id -> release_residual(filter, clause_id)
+    end)
+
+    condition_status(filter, condition_id)
   end
 
   defp remove_shape_from_index(
@@ -533,12 +704,17 @@ defmodule Electric.Shapes.Filter.WhereCondition do
       :deleted ->
         case :ets.lookup(table, condition_id) do
           [] ->
-            :deleted
+            condition_status(filter, condition_id)
 
           [{_, index_keys}] ->
             key = {optimisation.field, optimisation.operation}
-            :ets.insert(table, {condition_id, MapSet.delete(index_keys, key)})
-            delete_condition_if_empty(filter, condition_id)
+
+            case List.delete(index_keys, key) do
+              [] -> :ets.delete(table, condition_id)
+              remaining -> :ets.insert(table, {condition_id, remaining})
+            end
+
+            condition_status(filter, condition_id)
         end
 
       :ok ->
@@ -546,37 +722,24 @@ defmodule Electric.Shapes.Filter.WhereCondition do
     end
   end
 
-  defp condition_status(%Filter{where_cond_table: table}, condition_id) do
-    case :ets.lookup(table, condition_id) do
-      [] -> :deleted
-      [_] -> :ok
-    end
-  end
-
-  defp delete_condition_if_empty(%Filter{where_cond_table: table} = filter, condition_id) do
-    case :ets.lookup(table, condition_id) do
-      [] ->
-        :deleted
-
-      [{_, index_keys}] ->
-        if MapSet.size(index_keys) == 0 and not has_other_shapes?(filter, condition_id) do
-          :ets.delete(table, condition_id)
-          :deleted
-        else
-          :ok
-        end
-    end
-  end
-
-  defp has_other_shapes?(%Filter{other_shapes_table: table}, condition_id) do
-    :ets.member(table, condition_id)
+  defp condition_status(
+         %Filter{where_cond_table: table, other_shapes_table: other_shapes_table},
+         condition_id
+       ) do
+    if :ets.member(table, condition_id) or :ets.member(other_shapes_table, condition_id),
+      do: :ok,
+      else: :deleted
   end
 
   def affected_shapes(%Filter{} = filter, condition_id, record) do
-    MapSet.union(
-      indexed_shapes_affected(filter, condition_id, record),
-      other_shapes_affected(filter, condition_id, record)
-    )
+    indexed = indexed_shapes_affected(filter, condition_id, record)
+    other = other_shapes_affected(filter, condition_id, record)
+
+    cond do
+      MapSet.size(indexed) == 0 -> other
+      MapSet.size(other) == 0 -> indexed
+      true -> MapSet.union(indexed, other)
+    end
   rescue
     error ->
       Logger.error("""
@@ -590,40 +753,128 @@ defmodule Electric.Shapes.Filter.WhereCondition do
   end
 
   defp indexed_shapes_affected(%Filter{where_cond_table: table} = filter, condition_id, record) do
-    OpenTelemetry.with_child_span(
-      "filter.filter_using_indexes",
-      [],
-      fn ->
-        [{_, index_keys}] = :ets.lookup(table, condition_id)
-        OpenTelemetry.add_span_attributes(index_count: MapSet.size(index_keys))
+    case :ets.lookup(table, condition_id) do
+      [] ->
+        MapSet.new()
 
-        index_keys
-        |> Enum.map(fn {field, operation} ->
-          Index.affected_shapes(filter, condition_id, field, operation, record)
-        end)
-        |> Enum.reduce(MapSet.new(), &MapSet.union(&1, &2))
-      end
-    )
+      [{_, [{field, operation}]}] ->
+        OpenTelemetry.with_child_span(
+          "filter.filter_using_indexes",
+          [index_count: 1],
+          fn ->
+            Index.affected_shapes(filter, condition_id, field, operation, record)
+          end
+        )
+
+      [{_, index_keys}] ->
+        OpenTelemetry.with_child_span(
+          "filter.filter_using_indexes",
+          [index_count: length(index_keys)],
+          fn ->
+            Enum.reduce(index_keys, MapSet.new(), fn {field, operation}, acc ->
+              shapes = Index.affected_shapes(filter, condition_id, field, operation, record)
+              if MapSet.size(acc) == 0, do: shapes, else: MapSet.union(acc, shapes)
+            end)
+          end
+        )
+    end
   end
 
   defp other_shapes_affected(
-         %Filter{subquery_index: index, other_shapes_table: table},
+         %Filter{
+           subquery_index: index,
+           other_shapes_table: table,
+           residuals_table: residuals_table
+         },
          condition_id,
          record
        ) do
-    other_shapes = :ets.lookup(table, condition_id)
+    case :ets.lookup(table, condition_id) do
+      [] ->
+        MapSet.new()
 
-    OpenTelemetry.with_child_span(
-      "filter.filter_other_shapes",
-      [shape_count: length(other_shapes)],
-      fn ->
-        for {_condition_id, shape_id, _branch_key, where} <- other_shapes,
-            other_shape_matches?(index, shape_id, where, record),
-            into: MapSet.new() do
-          shape_id
+      other_shapes ->
+        OpenTelemetry.with_child_span(
+          "filter.filter_other_shapes",
+          [shape_count: length(other_shapes)],
+          fn ->
+            eval_other_shapes(other_shapes, residuals_table, index, record, %{}, MapSet.new())
+          end
+        )
+    end
+  end
+
+  defp eval_other_shapes([], _residuals_table, _index, _record, _cache, acc), do: acc
+
+  defp eval_other_shapes(
+         [{_condition_id, shape_id, _branch_key, nil} | rest],
+         residuals_table,
+         index,
+         record,
+         cache,
+         acc
+       ) do
+    eval_other_shapes(rest, residuals_table, index, record, cache, MapSet.put(acc, shape_id))
+  end
+
+  defp eval_other_shapes(
+         [{_condition_id, shape_id, _branch_key, clause_id} | rest],
+         residuals_table,
+         index,
+         record,
+         cache,
+         acc
+       ) do
+    case cache do
+      %{^clause_id => true} ->
+        eval_other_shapes(rest, residuals_table, index, record, cache, MapSet.put(acc, shape_id))
+
+      %{^clause_id => false} ->
+        eval_other_shapes(rest, residuals_table, index, record, cache, acc)
+
+      _ ->
+        case :ets.lookup(residuals_table, {:id, clause_id}) do
+          [{_, where, _refcount, false, _scope}] ->
+            matched? = eval_pure_residual(where, record)
+            cache = Map.put(cache, clause_id, matched?)
+            acc = if matched?, do: MapSet.put(acc, shape_id), else: acc
+            eval_other_shapes(rest, residuals_table, index, record, cache, acc)
+
+          [{_, where, _refcount, true, _scope}] ->
+            acc =
+              if other_shape_matches?(index, shape_id, where, record),
+                do: MapSet.put(acc, shape_id),
+                else: acc
+
+            eval_other_shapes(rest, residuals_table, index, record, cache, acc)
+
+          [] ->
+            Filter.mark_routing_inexact()
+
+            eval_other_shapes(
+              rest,
+              residuals_table,
+              index,
+              record,
+              cache,
+              MapSet.put(acc, shape_id)
+            )
         end
-      end
-    )
+    end
+  end
+
+  @doc false
+  def no_subquery_member(_ref, _value), do: false
+
+  defp eval_pure_residual(where, record) do
+    case WhereClause.includes_record_result(where, record, &__MODULE__.no_subquery_member/2) do
+      {:ok, included?} ->
+        included?
+
+      :error ->
+        Filter.mark_routing_inexact()
+        true
+    end
   end
 
   defp other_shape_matches?(index, shape_id, where, record) do
@@ -639,6 +890,122 @@ defmodule Electric.Shapes.Filter.WhereCondition do
         Filter.mark_routing_inexact()
         true
     end
+  end
+
+  # Intern a residual clause once per table condition (`filter.active_table_id`), stripping AST
+  # byte-offset `:location` fields and `query` text so identical residuals placed at different
+  # positions (e.g. after variable-length IN lists) share a single ETS entry and evaluate once
+  # per distinct clause per leaf node.
+  defp intern_residual(
+         %Filter{residuals_table: table, active_table_id: scope} = filter,
+         %Expr{} = where_clause,
+         count
+       ) do
+    {canonical_expr, has_sublink?} = canonicalize_residual(where_clause)
+    expr_key = {:expr, scope, canonical_expr}
+
+    case :ets.lookup(table, expr_key) do
+      [{_, clause_id}] ->
+        :ets.update_counter(table, {:id, clause_id}, {3, count})
+        clause_id
+
+      [] ->
+        clause_id = Filter.next_condition_id(filter)
+
+        :ets.insert(table, [
+          {{:id, clause_id}, canonical_expr, count, has_sublink?, scope},
+          {expr_key, clause_id}
+        ])
+
+        clause_id
+    end
+  end
+
+  defp release_residual(%Filter{residuals_table: table}, clause_id) do
+    case :ets.update_counter(table, {:id, clause_id}, {3, -1}) do
+      0 ->
+        case :ets.take(table, {:id, clause_id}) do
+          [{{:id, ^clause_id}, expr, 0, _has_sublink?, scope}] ->
+            :ets.delete(table, {:expr, scope, expr})
+
+          _ ->
+            :ok
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp canonicalize_residual(%Expr{eval: eval, used_refs: used_refs, returns: returns}) do
+    {canonical_eval, has_sublink?} = canonicalize_eval(eval, false)
+    has_sublink? = has_sublink? or has_sublink_ref?(used_refs)
+
+    {%Expr{eval: canonical_eval, used_refs: used_refs, returns: returns, query: nil},
+     has_sublink?}
+  end
+
+  defp has_sublink_ref?(used_refs) when is_map(used_refs) do
+    Enum.any?(used_refs, fn
+      {["$sublink" | _], _} -> true
+      _ -> false
+    end)
+  end
+
+  defp canonicalize_eval(%Const{} = node, has_sublink?),
+    do: {%{node | location: 0}, has_sublink?}
+
+  defp canonicalize_eval(%UnknownConst{} = node, has_sublink?),
+    do: {%{node | location: 0}, has_sublink?}
+
+  defp canonicalize_eval(%Ref{path: ["$sublink" | _]} = node, _has_sublink?),
+    do: {%{node | location: 0}, true}
+
+  defp canonicalize_eval(%Ref{} = node, has_sublink?),
+    do: {%{node | location: 0}, has_sublink?}
+
+  defp canonicalize_eval(%Func{name: name, args: args} = node, has_sublink?) do
+    has_sublink? = has_sublink? or name == "sublink_membership_check"
+    {canonical_args, has_sublink?} = canonicalize_list(args, has_sublink?, [])
+    {%{node | location: 0, args: canonical_args}, has_sublink?}
+  end
+
+  defp canonicalize_eval(%RowExpr{elements: elements} = node, has_sublink?) do
+    {canonical_elements, has_sublink?} = canonicalize_list(elements, has_sublink?, [])
+    {%{node | location: 0, elements: canonical_elements}, has_sublink?}
+  end
+
+  defp canonicalize_eval(%Array{elements: elements} = node, has_sublink?) do
+    {canonical_elements, has_sublink?} = canonicalize_list(elements, has_sublink?, [])
+    {%{node | location: 0, elements: canonical_elements}, has_sublink?}
+  end
+
+  defp canonicalize_eval(node, has_sublink?) when is_map(node) do
+    Enum.reduce(node, {node, has_sublink?}, fn
+      {:location, _}, {map, sub?} ->
+        {Map.put(map, :location, 0), sub?}
+
+      {key, value}, {map, sub?} ->
+        {canonical_value, sub?} = canonicalize_eval(value, sub?)
+        {Map.put(map, key, canonical_value), sub?}
+    end)
+  end
+
+  defp canonicalize_eval(list, has_sublink?) when is_list(list),
+    do: canonicalize_list(list, has_sublink?, [])
+
+  defp canonicalize_eval(tuple, has_sublink?) when is_tuple(tuple) do
+    {list, has_sublink?} = canonicalize_list(Tuple.to_list(tuple), has_sublink?, [])
+    {List.to_tuple(list), has_sublink?}
+  end
+
+  defp canonicalize_eval(leaf, has_sublink?), do: {leaf, has_sublink?}
+
+  defp canonicalize_list([], has_sublink?, acc), do: {Enum.reverse(acc), has_sublink?}
+
+  defp canonicalize_list([head | tail], has_sublink?, acc) do
+    {canonical_head, has_sublink?} = canonicalize_eval(head, has_sublink?)
+    canonicalize_list(tail, has_sublink?, [canonical_head | acc])
   end
 
   defp subquery_field_key(%Ref{path: [field]}), do: {:ok, field}
@@ -666,22 +1033,26 @@ defmodule Electric.Shapes.Filter.WhereCondition do
         %Filter{where_cond_table: table, other_shapes_table: other_shapes_table} = filter,
         condition_id
       ) do
-    case :ets.lookup(table, condition_id) do
-      [] ->
-        MapSet.new()
+    index_shapes =
+      case :ets.lookup(table, condition_id) do
+        [] ->
+          MapSet.new()
 
-      [{_, index_keys}] ->
-        index_shapes =
+        [{_, index_keys}] ->
           Enum.reduce(index_keys, MapSet.new(), fn {field, operation}, acc ->
             MapSet.union(acc, Index.all_shape_ids(filter, condition_id, field, operation))
           end)
+      end
 
-        other_shape_ids =
-          other_shapes_table
-          |> :ets.select([{{condition_id, :"$1", :_, :_}, [], [:"$1"]}])
-          |> MapSet.new()
+    other_shape_ids =
+      other_shapes_table
+      |> :ets.select([{{condition_id, :"$1", :_, :_}, [], [:"$1"]}])
+      |> MapSet.new()
 
-        MapSet.union(index_shapes, other_shape_ids)
+    cond do
+      MapSet.size(index_shapes) == 0 -> other_shape_ids
+      MapSet.size(other_shape_ids) == 0 -> index_shapes
+      true -> MapSet.union(index_shapes, other_shape_ids)
     end
   end
 end

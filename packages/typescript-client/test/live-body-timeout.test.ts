@@ -28,6 +28,7 @@ function slowBodyResponse(opts: {
   chunks: number
   gapMs: number
   stallAfter?: number
+  onChunk?: (sent: number) => void
 }): Response {
   const size = Math.ceil(opts.text.length / opts.chunks)
   const encoder = new TextEncoder()
@@ -46,6 +47,7 @@ function slowBodyResponse(opts: {
               encoder.encode(opts.text.slice(start, start + size))
             )
             sent++
+            opts.onChunk?.(sent)
           }
           resolve()
         }, opts.gapMs)
@@ -148,23 +150,45 @@ describe(`Live request body watchdog`, () => {
   })
 
   it(`still aborts a live body that stops arriving part way`, async () => {
+    const liveRequestTimeoutMs = 120
     const harness = new MockFetchHarness()
-    harness.onFallback((input) =>
-      input.toString().includes(`live=true`)
-        ? slowBodyResponse({
-            text: insertThenUpToDate,
-            chunks: 10,
-            gapMs: 20,
-            stallAfter: 3,
-          })
-        : upToDateResponse()
-    )
+    let liveRequests = 0
+    let chunksSent = 0
+    let lastChunkAt = 0
+    let abortedAt = 0
+    harness.onFallback((input, init) => {
+      if (!input.toString().includes(`live=true`)) return upToDateResponse()
+      const requestNumber = ++liveRequests
+      if (requestNumber === 1) {
+        init?.signal?.addEventListener(
+          `abort`,
+          () => {
+            abortedAt = performance.now()
+          },
+          { once: true }
+        )
+        // Three chunks spaced 60ms apart take ~180ms (> 120ms timeout), so the
+        // body only reaches the stall if each chunk re-arms the watchdog, and
+        // the abort must land liveRequestTimeoutMs after the third chunk.
+        return slowBodyResponse({
+          text: insertThenUpToDate,
+          chunks: 10,
+          gapMs: 60,
+          stallAfter: 3,
+          onChunk: (sent) => {
+            chunksSent = sent
+            lastChunkAt = performance.now()
+          },
+        })
+      }
+      return stallingBodyResponse()
+    })
     const stream = new ShapeStream({
       url: `http://localhost:3000/v1/shape`,
       params: { table: `test_table` },
       fetchClient: harness.fetchClient,
       signal: aborter.signal,
-      liveRequestTimeoutMs: 100,
+      liveRequestTimeoutMs,
     })
 
     stream.subscribe(() => {})
@@ -178,6 +202,12 @@ describe(`Live request body watchdog`, () => {
         expect(live[0]?.init?.signal?.reason).toBe(`live-request-timeout`)
       },
       { timeout: 3000 }
+    )
+
+    expect(chunksSent).toBe(3)
+    expect(abortedAt).toBeGreaterThan(0)
+    expect(abortedAt - lastChunkAt).toBeGreaterThanOrEqual(
+      liveRequestTimeoutMs - 15
     )
   })
 })

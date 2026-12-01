@@ -47,7 +47,10 @@ defmodule Electric.Replication.Eval.Env do
   @type basic_type :: atom()
 
   @type cast_key :: {from :: basic_type(), to :: basic_type()}
-  @type cast_function :: {module :: module(), function :: atom()}
+  @type cast_function ::
+          {module :: module(), function :: atom()}
+          | {module :: module(), function :: atom(), extra_args :: [term()]}
+          | fun()
   @type implicit_cast_function :: cast_function() | :as_is
   @type cast_registry :: %{required(cast_key()) => cast_function()}
   @type implicit_cast_registry :: %{required(cast_key()) => implicit_cast_function()}
@@ -70,12 +73,19 @@ defmodule Electric.Replication.Eval.Env do
         }
   @type funcs :: %{required(func_id()) => [func(), ...]}
 
-  defstruct funcs: __MODULE__.KnownFunctions.known_functions(),
-            operators: __MODULE__.KnownFunctions.known_operators(),
-            explicit_casts: __MODULE__.ExplicitCasts.known(),
-            implicit_casts: __MODULE__.ImplicitCasts.known(),
-            known_basic_types: __MODULE__.BasicTypes.known(),
-            allow_enums: false
+  @default_struct_fields [
+    funcs: __MODULE__.KnownFunctions.known_functions(),
+    operators: __MODULE__.KnownFunctions.known_operators(),
+    explicit_casts: __MODULE__.ExplicitCasts.known(),
+    implicit_casts: __MODULE__.ImplicitCasts.known(),
+    known_basic_types: __MODULE__.BasicTypes.known(),
+    allow_enums: false,
+    validate_live?: true,
+    collations: %{},
+    default_collation_byte_order?: false
+  ]
+
+  defstruct @default_struct_fields
 
   @type t() :: %__MODULE__{
           funcs: funcs(),
@@ -83,10 +93,14 @@ defmodule Electric.Replication.Eval.Env do
           explicit_casts: cast_registry(),
           implicit_casts: implicit_cast_registry(),
           known_basic_types: basic_type_registry(),
-          allow_enums: boolean()
+          allow_enums: boolean(),
+          validate_live?: boolean(),
+          collations: %{optional([String.t()]) => boolean() | nil},
+          default_collation_byte_order?: boolean()
         }
 
   @struct_keys [:funcs, :explicit_casts, :implicit_casts, :known_basic_types, :operators]
+  @default_env Map.new([{:__struct__, __MODULE__} | @default_struct_fields])
 
   @type env_property ::
           {:funcs, funcs()}
@@ -99,8 +113,11 @@ defmodule Electric.Replication.Eval.Env do
   Create a new environment with known defaults, merging in provided keys
   """
   @spec new(list(env_property())) :: t()
-  def new(additions \\ []) do
-    Enum.reduce(@struct_keys, %__MODULE__{}, fn key, struct ->
+  def new(additions \\ [])
+  def new([]), do: @default_env
+
+  def new(additions) do
+    Enum.reduce(@struct_keys, @default_env, fn key, struct ->
       Map.update!(struct, key, &Map.merge(&1, Keyword.get(additions, key, %{})))
     end)
   end
@@ -311,7 +328,7 @@ defmodule Electric.Replication.Eval.Env do
   defp find_cast_in_function(env, {:array, to_type}) do
     with {:ok, [%{args: [:text], implementation: impl}]} <-
            Map.fetch(env.funcs, {"#{to_type}", 1}) do
-      {:ok, &PgInterop.Array.parse(&1, impl)}
+      {:ok, {PgInterop.Array, :parse, [impl]}}
     end
   end
 

@@ -22,7 +22,7 @@ additions and performance switches are opt-in and off by default.
 | **Fixes & improvements**            |                                 121 | Itemized under [Fixes and improvements](#fixes-and-improvements): `23` where-clause and subquery parity, `24` storage and compaction durability, `23` replication and restart recovery, `12` shape catalog, `8` change routing, `4` HTTP API, `4` logging/telemetry, `2` release image, `15` TypeScript client, `6` Elixir client.                                                                                                                                                                        |
 | **Default behaviour differences**   |                                  47 | Always-on changes documented under [Default behaviour that differs from upstream](#default-behaviour-that-differs-from-upstream), plus `17` migration notes (`12` upstream-to-fork, `5` fork-to-upstream) under [Before you switch](#before-you-switch).                                                                                                                                                                                                                                                  |
 | **Performance & scale**             |             Always-on + 10 switches | Always-on speedups preventing WAL stalls, boot OOMs, and deploy hangs (`23.3 ms` to `6.0 µs` multi-tenant filter routing, `4.2 s` to `17 ms` wide fan-out, `489.3 MB` to `2.9 MB` boot fold RAM, `4x` smaller compressed catalog, `>10x` cold-cache open, `>3x` parallel restore, `14 min` to `1.1 s` graceful shutdown), plus `10` opt-in high-scale and failover switches (`6-8x` faster write-storm WAL catch-up, zero-resync replica promotion; see [Performance and scale](#performance-and-scale)). |
-| **New configuration options**       |                                  26 | New `ELECTRIC_*` options added in `runtime.exs` and documented in [fork/docs/sync/api/config.md](docs/sync/api/config.md) (`10` opt-in switches, `1` arena-reclaim threshold, and `15` operational, resilience, and security options), alongside newly documented `ELECTRIC_LIVE_DASHBOARD_PORT` and changed default `RELEASE_DISTRIBUTION=none`.                                                                                                                                                         |
+| **New configuration options**       |                                  27 | New `ELECTRIC_*` options added in `runtime.exs` and documented in [fork/docs/sync/api/config.md](docs/sync/api/config.md) (`10` opt-in switches, `1` arena-reclaim threshold, and `16` operational, resilience, and security options), alongside newly documented `ELECTRIC_LIVE_DASHBOARD_PORT` and changed default `RELEASE_DISTRIBUTION=none`.                                                                                                                                                         |
 | **Experimental HTTP API additions** |                                   7 | Opt-in endpoints and parameters documented in [packages/sync-service/README.md](../packages/sync-service/README.md): subset snapshot row cap, full transaction provenance, live-request multiplexing, locale-projected columns, covered LSN wait, shape generation reclaim, and read-only health probes (`/v1/health?require=read_only`).                                                                                                                                                                 |
 | **Verification added**              | 162 test files, formal verification | `152` test files (plus `1` fixture module) in `sync-service`, `6` in `typescript-client`, `2` in `elixir-client`, `1` in `electric-telemetry`, `1` Lux suite in `integration-tests`, plus TLC-checked TLA+ formal verification (`ReplicationFlush.tla`, `SubqueryMoves.tla`) under [fork/tla](tla/README.md).                                                                                                                                                                                             |
 
@@ -182,12 +182,20 @@ From this fork back to upstream:
 - `COLLATE "C"` and `COLLATE "POSIX"`, unqualified or in `pg_catalog`, are accepted. Electric
   compares text byte by byte, which is what they mean. Other collations, a `C` in another schema
   among them, are refused with an explicit error.
+- Text ordering in new shape filters requires a byte-order collation. Add `COLLATE "C"` to a
+  column that uses locale ordering.
 - A cast with a type modifier, such as `varchar(2)`, `timestamp(0)` or `interval '...' day`, is
   refused. Electric would compare the value before Postgres rounds or cuts it. A precision of 6
   on a time or a timestamp changes no value and is accepted.
 - Numeric literals of every form Postgres accepts are parsed: integers past int4, exponents,
   `.5`, `1.`, digit separators and radix prefixes. Integers are typed int4, int8 or numeric as
   Postgres types them. Upstream answered some of these with a 500.
+- New shape filters return HTTP 400 for numeric literals with more than 15 significant digits and
+  implicit conversions of bigint literals outside the exact float64 integer range (±2^53). In the
+  normal double range, a `numeric` row value with up to 15 significant digits compares exactly
+  against an accepted numeric literal. Longer row values round to the nearest double as upstream
+  does, so they can compare equal to a literal that differs past the 15th digit. Numeric arithmetic
+  still uses binary floating point and can differ from Postgres decimal arithmetic.
 - More literal forms are accepted with their Postgres meaning: boolean spellings such as `'yes'`
   and `'1'`, numbers padded with whitespace, `'12:30'::time`, day-time intervals such as
   `'04:05:06'`, `ago`, and `<` and `>` between intervals.
@@ -253,6 +261,14 @@ From this fork back to upstream:
   snapshot's first chunk when only the start marker is missing). With file storage, a shape
   removed concurrently while an incoming change restores its consumer is no longer recreated under
   its old handle.
+- The shape catalog opens SQLite with `PRAGMA synchronous = NORMAL` by default instead of
+  upstream's `OFF`, protecting the catalog against corruption on an abrupt host crash. Set
+  `ELECTRIC_SHAPE_DB_SYNCHRONOUS=OFF` to restore upstream's unsynced mode.
+- The shape catalog uses schema version 5: `shapes` is a `STRICT, WITHOUT ROWID` table keyed on
+  `handle`, redundant handle-only and covering indexes are removed, and `source_positions` is
+  stored in a dedicated column with a partial index so full-provenance invalidation stays
+  index-only. Because the catalog version increases from 4 to 5, an upgrade rebuilds the catalog
+  and deletes the older catalog directory once the stack is active.
 - The shape catalog's write buffer gives up on an operation after 100 failed attempts, and new
   shapes are refused while 100,000 operations are queued.
 - Compaction keeps the previous generation of a shape's log until the next compaction, and
@@ -385,13 +401,34 @@ dropped from one that includes it.
   matches a NULL array element.
 - A schema change evaluates only the shapes of its table.
 - The router stores a shape's where clause as text and parses it again on removal, which lowers
-  its memory per shape.
+  its memory per shape; clauses whose normalized text exceeds the SQL parser's input limit keep
+  their parsed clause so removal does not fail.
+- Identical filter residual clauses and shape metadata templates are interned per table in ETS,
+  empty leaf entries are omitted from `where_cond_table`, equality index rows are compacted,
+  shared residual evaluation is deduplicated per leaf node, and routing-memo invalidation uses
+  O(1) generations instead of table scans.
+- Commit-tail changes and updates reuse shared prepared payloads across matching shapes,
+  non-filter updates evaluate shape filters once, `LIKE`/`ILIKE` evaluation runs in linear time
+  without compiling regular expressions, and snapshot queries avoid unnecessary `pg_typeof` casts
+  and extra transaction round trips.
 - Replies to a broadcast are collected in the order they arrive.
+- With `ELECTRIC_ROUTER_SHARDS` above 1, the log collector pre-slices targeted fragments and
+  relations per shard once instead of letting each shard re-hash every handle, and deduplicates
+  multi-shard payload preparation and arena writes across shards when `ELECTRIC_WORKER_PREPARE` is
+  on.
 
 ### Storage
 
 - A failed sync stops the shape's writer instead of acknowledging bytes that never reached the
   disk.
+- `PureFileStorage` skips redundant `last_written_txn_offset.bin` rewrites when global persistence
+  updates only the in-memory watermark, opens `chunk_file` without `O_SYNC` and datasyncs it
+  alongside the log before advancing the durable claim, uses raw buffered and delayed-write I/O
+  with 64 KiB tail reads during compaction, and reads finalized snapshot chunks in 64 KiB blocks
+  instead of line by line.
+- With `ELECTRIC_SHARED_PAYLOAD_ARENA` on, the payload arena rolls generations at 64 MiB, reclaims
+  closed unreferenced generations online once consumers advance past them, and resolves consecutive
+  same-generation references with vectored `:file.pread/2` calls.
 - A read error while streaming a log raises instead of ending the stream early, so indexes and
   compactions are no longer built from a truncated log.
 - Damage found while serving a read, a log shorter than its index, and a snapshot chunk that
@@ -467,9 +504,28 @@ dropped from one that includes it.
   live one.
 - A removed shape keeps the reason it was removed, and requests report it.
 - The expiry check schedules its next run before it removes shapes, so it keeps its period.
+- When a multi-entry write-buffer batch hits a non-contention SQLite error, it isolates entries
+  with savepoints so healthy operations commit immediately while only failing entries retry or
+  dead-letter, and subsequent operations for a failing handle are deferred in order.
 
 ### Replication and restarts
 
+- With `ELECTRIC_ACK_AFTER_JOURNAL` on, consecutive commits delivered in one replication copy
+  batch share a single journal write, `datasync`, and slot acknowledgement without rolling past
+  trailing uncommitted frames. Sealed journal generations write a checksummed `.meta` sidecar so
+  boot provenance checks, replay, and reclaim reuse one generation summary without re-scanning
+  sealed `.bin` files.
+- Boot replay of the transaction journal survives a Postgres restart instead of stopping the
+  service: the log collector stays up (not ready) and retries every second until Postgres answers,
+  skipping generations reclaimed durably meanwhile and stopping only on an unexpected gap.
+- With `full_xid_source_positions` on, provenance anchor fetches run in a dedicated monitored
+  process (instead of the stack task supervisor) and retry on failure or timeout until the 30 s
+  refresh deadline rather than immediately restarting replication and shapes.
+- Restoring shapes from the catalog checks every stored where-clause function against the loaded
+  code and drops any shape carrying an unrunnable local function so it is rebuilt cleanly instead
+  of silently dropping live rows. Where-clause boolean tests (`IS NULL`, `IS NOT NULL`,
+  `IS TRUE`, etc.), array subscripts, and text-to-array casts are now stored as named module
+  functions so shapes stored from this release on survive future parser releases.
 - An exit of the shape log collector, the shape cache or another process of the shape subsystem
   stops the service, and the next start reads the replication slot again. Upstream starts the
   subsystem again in place while the replication connection stays up, and Postgres resends
@@ -563,17 +619,24 @@ dropped from one that includes it.
 - A request with two `Origin` headers gets `*` instead of crashing.
 - The `columns` parameter is split in linear time.
 - With a long-poll timeout under one second, the live cursor still moves past the client's.
+- Encoded `electric-schema` JSON headers are cached in `EtsInspector` with generation-based
+  invalidation, SSE responses batch writes and clean up lifecycle timers, subset responses stream,
+  admission control sheds overload faster, and HTTP/1 trace context does not leak across reused
+  connections.
 
 ### Logging and telemetry
 
+- Opt-in `ELECTRIC_LOG_FORMAT=json` emits single-line structured JSON log entries with native
+  `severity` (`DEBUG` through `EMERGENCY`) and ANSI codes stripped (`text` remains the default).
 - Flush-stall challenges and removals log each shape's offsets, stall age, writer and deferral
   count.
 - At restore, shapes filtering on a type Electric cannot parse are logged, since they match no
   live change.
 - Debug logs say which schema change removed a table's shapes.
 - `electric-telemetry`: CPU metrics no longer crash with no processor reported, a failed disk
-  reading is skipped, the binary memory report honours `:mem_percent`, and the message-queue
-  monitor forgets dead processes.
+  reading is skipped, the binary memory report honours `:mem_percent`, the message-queue monitor
+  forgets dead processes, process telemetry scans processes in one pass, and the inverted Linux
+  `resident_memory` gauge is fixed.
 
 ### Release image
 
@@ -608,6 +671,9 @@ dropped from one that includes it.
   body fails with `ResponseTooLargeError`. Over SSE, messages held for an up-to-date or for slow
   subscribers count towards it, and passing it closes the connection. An error body is read up to
   1 MiB.
+- Message parsing replaces the recursive `JSON.parse` reviver with a flat post-parse walk,
+  per-schema compiled row transformers with prototype-safe lookups, and cached consumed response
+  text.
 
 ### Elixir client
 
@@ -617,5 +683,8 @@ dropped from one that includes it.
 - Array columns pass through the value mapper.
 - Request logs redact credentials in headers, parameters and the endpoint.
 - HTTP/1 framing errors are retried.
+- Response chunks accumulate via O(N) iodata with a pre-append size check, retry backoff exponents
+  are clamped to avoid bignum allocations, and `Retry-After` waits include bounded positive jitter
+  (up to 10%, capped at 5 s).
 - `max_response_bytes` (256 MiB by default) limits a response body as received and after gzip
   decompression, and fails the request with `ResponseTooLargeError` without a retry.

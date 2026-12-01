@@ -55,6 +55,8 @@ defmodule Electric.Replication.ShapeLogCollector.Restore do
     * `independent`: those shapes, all of them shapes without dependencies;
     * `relations`: those shapes by root table, `{oid, name}`, for the partitions;
     * `subquery`: the handles of the shapes with dependencies and of their dependencies;
+    * `unloaded`: the handles of the shapes holding a function of code no longer loaded, see
+      `Shape.functions_loaded?/1`, and of their dependencies;
     * `uncastable`: the shapes added filtering on a column Electric cannot cast, and those columns;
     * `deferred`: the shapes left to the collector, each with whether it is in the routing state;
     * `routing_state`: the routing state of every shape read but the deferred ones not in it.
@@ -68,6 +70,7 @@ defmodule Electric.Replication.ShapeLogCollector.Restore do
           independent: MapSet.t(Electric.shape_handle()),
           relations: %{Electric.oid_relation() => MapSet.t(Electric.shape_handle())},
           subquery: MapSet.t(Electric.shape_handle()),
+          unloaded: MapSet.t(Electric.shape_handle()),
           uncastable: [{non_neg_integer(), Electric.shape_handle(), list()}],
           deferred: [{non_neg_integer(), Electric.shape_handle(), Shape.t(), boolean()}],
           routing_state: ShapeStatus.routing_state()
@@ -235,6 +238,7 @@ defmodule Electric.Replication.ShapeLogCollector.Restore do
       independent: MapSet.new(Map.keys(owners)),
       relations: relations,
       subquery: MapSet.new(Enum.flat_map(results, & &1.subquery)),
+      unloaded: MapSet.new(Enum.flat_map(results, & &1.unloaded)),
       uncastable: results |> Enum.flat_map(& &1.uncastable) |> Enum.sort(),
       deferred: results |> Enum.flat_map(& &1.deferred) |> Enum.sort_by(&elem(&1, 0)),
       routing_state:
@@ -252,6 +256,7 @@ defmodule Electric.Replication.ShapeLogCollector.Restore do
       relations: %{},
       fanout: %{},
       subquery: [],
+      unloaded: [],
       uncastable: [],
       deferred: [],
       count: 0
@@ -284,8 +289,16 @@ defmodule Electric.Replication.ShapeLogCollector.Restore do
   end
 
   defp restore_row(context, index, {seq, handle, oid, encoded}, acc) do
-    case decode(encoded) do
-      %Shape{root_table_id: ^oid} = shape ->
+    shape = decode(encoded)
+
+    cond do
+      # Kept out of the routing and dropped once the read is over, with its dependencies as a
+      # shape with dependencies is: its clause would exclude every row from now on. Before the
+      # analysis, which must not run a function of code no longer loaded either.
+      not Shape.functions_loaded?(shape) ->
+        %{acc | unloaded: [handle | shape.shape_dependencies_handles] ++ acc.unloaded}
+
+      shape.root_table_id == oid ->
         # the analysis of the shape's clause, which takes most of a shape's restore, run once for
         # both its routing state and the filter
         analysis = Filter.analyse_shape(shape)
@@ -299,7 +312,7 @@ defmodule Electric.Replication.ShapeLogCollector.Restore do
 
         restore_shape(context, index, {seq, handle, shape, analysis}, acc)
 
-      shape ->
+      true ->
         defer(acc, seq, handle, shape, false)
     end
   end

@@ -627,4 +627,37 @@ defmodule Electric.Shapes.Filter.Indexes.SubqueryIndexTest do
              "routing grew with member rows: #{small} -> #{large} reductions"
     end
   end
+
+  describe "retained binary detachment" do
+    test "add_value copies sub-binaries so ETS does not pin oversized parent binaries", %{
+      filter: filter,
+      table: table,
+      condition_id: condition_id
+    } do
+      padding = :binary.copy("x", 10_000)
+      raw_handle = padding <> String.duplicate("h", 80) <> padding
+      raw_val = padding <> String.duplicate("v", 80) <> padding
+
+      handle_sub = binary_part(raw_handle, 10_000, 80)
+      val_sub = binary_part(raw_val, 10_000, 80)
+
+      assert :binary.referenced_byte_size(handle_sub) > 10_000
+      assert :binary.referenced_byte_size(val_sub) > 10_000
+
+      register_node_shape(filter, table, condition_id, handle_sub, type: :text)
+      SubqueryIndex.add_value(table, handle_sub, @subquery_ref, 0, val_sub)
+
+      [{_, stored_handle}] =
+        :ets.select(table, [{{{:handle_id, :"$1"}, :_}, [], [:"$1"]}])
+        |> Enum.map(&{:ok, &1})
+
+      assert :binary.referenced_byte_size(stored_handle) == byte_size(handle_sub)
+
+      [stored_val] =
+        :ets.select(table, [{{{:membership, :_, 0, :"$1"}, true}, [], [:"$1"]}])
+
+      assert stored_val == val_sub
+      assert :binary.referenced_byte_size(stored_val) == byte_size(val_sub)
+    end
+  end
 end

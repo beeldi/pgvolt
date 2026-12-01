@@ -12,6 +12,7 @@ defmodule Electric.Shapes.Consumer.Effects do
   alias Electric.Replication.Changes
   alias Electric.Replication.LogOffset
   alias Electric.ShapeCache
+  alias Electric.Shapes.Consumer.State
   alias Electric.Shapes.Consumer.Subqueries.MoveBroadcast
   alias Electric.Shapes.Querying
   alias Electric.Shapes.Shape
@@ -99,18 +100,37 @@ defmodule Electric.Shapes.Consumer.Effects do
           state: term(),
           num_changes: non_neg_integer(),
           total_size: non_neg_integer(),
-          pending_written_offset: LogOffset.t() | nil
+          pending_written_offset: LogOffset.t() | nil,
+          materializer_changes: [term()] | :fallback | :not_collected
         }
 
   @spec execute([t()], term(), keyword()) :: execution_result()
   def execute(effects, state, _opts \\ []) when is_list(effects) do
-    Enum.reduce(
-      effects,
-      %{state: state, num_changes: 0, total_size: 0, pending_written_offset: nil},
-      fn effect, acc ->
-        execute_effect(effect, acc)
-      end
-    )
+    initial_materializer_changes =
+      if Map.get(state, :materializer_subscribed?, false), do: [], else: :not_collected
+
+    result =
+      Enum.reduce(
+        effects,
+        %{
+          state: state,
+          num_changes: 0,
+          total_size: 0,
+          pending_written_offset: nil,
+          materializer_changes: initial_materializer_changes
+        },
+        fn effect, acc ->
+          execute_effect(effect, acc)
+        end
+      )
+
+    case result.materializer_changes do
+      chunks when is_list(chunks) ->
+        %{result | materializer_changes: chunks |> Enum.reverse() |> List.flatten()}
+
+      _ ->
+        result
+    end
   end
 
   defp execute_effect(%AppendChanges{changes: [], xid: _}, acc), do: acc
@@ -128,7 +148,8 @@ defmodule Electric.Shapes.Consumer.Effects do
       | state: state,
         num_changes: acc.num_changes + line_count(lines),
         total_size: acc.total_size + total_size,
-        pending_written_offset: state.latest_offset
+        pending_written_offset: state.latest_offset,
+        materializer_changes: collect_materializer_changes(acc.materializer_changes, changes)
     }
   end
 
@@ -146,7 +167,8 @@ defmodule Electric.Shapes.Consumer.Effects do
       | state: state,
         num_changes: acc.num_changes + 1,
         total_size: acc.total_size + byte_size(encoded),
-        pending_written_offset: state.latest_offset
+        pending_written_offset: state.latest_offset,
+        materializer_changes: collect_materializer_control(acc.materializer_changes, message)
     }
   end
 
@@ -188,7 +210,9 @@ defmodule Electric.Shapes.Consumer.Effects do
       | state: state,
         num_changes: acc.num_changes + row_count + 1,
         total_size: acc.total_size + row_bytes + byte_size(snapshot_end),
-        pending_written_offset: state.latest_offset
+        pending_written_offset: state.latest_offset,
+        materializer_changes:
+          if(is_list(acc.materializer_changes), do: :fallback, else: acc.materializer_changes)
     }
   end
 
@@ -197,11 +221,7 @@ defmodule Electric.Shapes.Consumer.Effects do
 
     state =
       if acc.pending_written_offset do
-        %{
-          state
-          | txn_offset_mapping:
-              state.txn_offset_mapping ++ [{acc.pending_written_offset, log_offset}]
-        }
+        State.push_txn_offset(state, acc.pending_written_offset, log_offset)
       else
         consider_flushed(state, log_offset)
       end
@@ -368,27 +388,60 @@ defmodule Electric.Shapes.Consumer.Effects do
   defp consider_flushed(state, log_offset) do
     alias Electric.Replication.ShapeLogCollector
 
-    if state.txn_offset_mapping == [] do
+    if State.txn_offset_mapping_empty?(state) do
       ShapeLogCollector.notify_flushed(state.stack_id, state.shape_handle, log_offset)
       state
     else
-      new_boundary = log_offset
-
-      {head, tail} =
-        Enum.split_while(
-          state.txn_offset_mapping,
-          &(LogOffset.compare(elem(&1, 1), new_boundary) == :lt)
-        )
-
-      case Enum.reverse(head) do
-        [] ->
-          state
-
-        [{offset, _} | rest] ->
-          %{state | txn_offset_mapping: Enum.reverse([{offset, new_boundary} | rest], tail)}
-      end
+      State.relabel_txn_offset_boundary(state, log_offset)
     end
   end
+
+  defp collect_materializer_changes(chunks, changes) when is_list(chunks) do
+    case unwrap_for_materializer(changes, []) do
+      {:ok, unwrapped} -> [unwrapped | chunks]
+      :fallback -> :fallback
+    end
+  end
+
+  defp collect_materializer_changes(other, _changes), do: other
+
+  defp unwrap_for_materializer([], acc), do: {:ok, Enum.reverse(acc)}
+  defp unwrap_for_materializer([%Changes.FramedBlock{} | _], _acc), do: :fallback
+
+  defp unwrap_for_materializer([%Changes.PreparedChange{change: change} | rest], acc),
+    do: unwrap_for_materializer(rest, [change | acc])
+
+  defp unwrap_for_materializer([change | rest], acc),
+    do: unwrap_for_materializer(rest, [change | acc])
+
+  defp collect_materializer_control(
+         chunks,
+         %{headers: %{event: event} = headers} = message
+       )
+       when is_list(chunks) and event in ["move-in", "move-out"] do
+    normalized =
+      case Map.get(headers, :txids8) do
+        txids8 when is_list(txids8) ->
+          %{
+            message
+            | headers: %{
+                headers
+                | txids8:
+                    Enum.map(txids8, fn
+                      id when is_binary(id) -> String.to_integer(id)
+                      id -> id
+                    end)
+              }
+          }
+
+        _ ->
+          message
+      end
+
+    [[normalized] | chunks]
+  end
+
+  defp collect_materializer_control(other, _message), do: other
 
   defp line_count(lines) do
     Enum.reduce(lines, 0, fn

@@ -1022,7 +1022,8 @@ defmodule Electric.Shapes.ShapeTest do
           "item" => [
             %{name: "id", pk_position: 0},
             %{name: "x", type: "int4", type_id: {23, -1}},
-            %{name: "y"}
+            %{name: "y"},
+            %{name: "w"}
           ],
           "rel" => [
             %{name: "a", pk_position: 0},
@@ -1048,8 +1049,63 @@ defmodule Electric.Shapes.ShapeTest do
                ["$sublink", "1"] => {:array, {:row, [:text, :int4]}}
              }
 
+      # Reversed select list with mismatched LHS types: before keeping select-list order,
+      # `SELECT z, a` sorted to `["a", "z"]` (text, int4) and wrongly matched `(y, x)`.
+      assert {:error, {:where, _}} =
+               Shape.new("item", inspector: inspector, where: "(y, x) IN (SELECT z, a FROM rel)")
+
       assert {:error, {:where, _}} =
                Shape.new("item", inspector: inspector, where: "(x, y) IN (SELECT a, z FROM rel)")
+
+      # Single-column and already-sorted composite subqueries keep the exact dependency columns,
+      # rebuilt SQL and Shape.comparable/1 identity that main produced (preserving handles).
+      assert {:ok, %Shape{where: single_where, shape_dependencies: [single_dep]} = single_shape} =
+               Shape.new("item", inspector: inspector, where: "y IN (SELECT a FROM rel)")
+
+      assert single_where.query == "y IN (SELECT a FROM public.rel)"
+      assert single_dep.selected_columns == ["a"]
+      assert single_dep.explicitly_selected_columns == ["a"]
+
+      expected_single_dep =
+        Shape.new!("rel", inspector: inspector, columns: ["a"], autofill_pk_select?: true)
+
+      assert Shape.comparable(single_dep) == Shape.comparable(expected_single_dep)
+
+      assert Shape.comparable(single_shape) ==
+               {:shape, {single_shape.root_table_id, {"public", "item"}}, ["id"],
+                {:eval_expr, "y IN (SELECT a FROM public.rel)", :bool}, ["id", "w", "x", "y"],
+                ["id", "w", "x", "y"], [:selects_all_columns], :default, :full}
+
+      assert {:ok, %Shape{where: sorted_where, shape_dependencies: [sorted_dep]} = sorted_shape} =
+               Shape.new("item",
+                 inspector: inspector,
+                 where: "(y, x) IN (SELECT a, z FROM rel)"
+               )
+
+      assert sorted_where.query == "(y, x) IN (SELECT a, z FROM public.rel)"
+      assert sorted_dep.selected_columns == ["a", "z"]
+      assert sorted_dep.explicitly_selected_columns == ["a", "z"]
+
+      expected_sorted_dep =
+        Shape.new!("rel", inspector: inspector, columns: ["a", "z"], autofill_pk_select?: true)
+
+      assert Shape.comparable(sorted_dep) == Shape.comparable(expected_sorted_dep)
+
+      assert Shape.comparable(sorted_shape) ==
+               {:shape, {sorted_shape.root_table_id, {"public", "item"}}, ["id"],
+                {:eval_expr, "(y, x) IN (SELECT a, z FROM public.rel)", :bool},
+                ["id", "w", "x", "y"], ["id", "w", "x", "y"], [:selects_all_columns], :default,
+                :full}
+
+      # Repeated columns in a subquery's SELECT list are refused rather than silently collapsed.
+      for repeated <- [
+            "(y, w) IN (SELECT a, a FROM rel)",
+            "y IN (SELECT a, a FROM rel)",
+            "(y, x, w) IN (SELECT a, z, a FROM rel)"
+          ] do
+        assert {:error, {:columns, _}} =
+                 Shape.new("item", inspector: inspector, where: repeated)
+      end
     end
   end
 
@@ -1120,6 +1176,140 @@ defmodule Electric.Shapes.ShapeTest do
                })
     end
   end
+
+  describe "functions_loaded?/1" do
+    setup do
+      inspector =
+        Support.StubInspector.new(
+          tables: [{1, {"public", "the_table"}}],
+          columns: [
+            %{name: "id", type: "int8", pk_position: 0},
+            %{name: "deleted_at", type: "timestamptz"},
+            %{name: "name", type: "text"}
+          ]
+        )
+
+      %{
+        inspector: inspector,
+        shape:
+          Shape.new!("the_table", where: "id = 1 AND deleted_at IS NULL", inspector: inspector)
+      }
+    end
+
+    test "is true for a shape the parser built on the code loaded now", %{shape: shape} do
+      assert Shape.functions_loaded?(shape)
+
+      assert shape
+             |> :erlang.term_to_binary()
+             |> :erlang.binary_to_term()
+             |> Shape.functions_loaded?()
+    end
+
+    test "is false for a shape holding a local function of a module version no longer loaded",
+         %{shape: shape} do
+      stale = Support.TestUtils.stale_function()
+      assert_raise BadFunctionError, fn -> stale.(1, 1) end
+
+      refute Shape.functions_loaded?(put_in(shape.where.eval.implementation, stale))
+    end
+
+    test "is false for a shape holding an external function no module exports", %{shape: shape} do
+      missing = :erlang.make_fun(StaleFunctionProbe.Missing, :equal, 2)
+
+      refute Shape.functions_loaded?(put_in(shape.where.eval.implementation, missing))
+    end
+
+    test "is false for an array cast naming a function its module no longer exports",
+         %{inspector: inspector} do
+      shape = Shape.new!("the_table", where: "name::int4[] = '{1}'", inspector: inspector)
+
+      missing =
+        update_in(shape.where.eval.args, fn [%Parser.Func{} = cast | rest] ->
+          {module, _name, extra_args} = cast.implementation
+          [%{cast | implementation: {module, :parse_removed, extra_args}} | rest]
+        end)
+
+      assert Shape.functions_loaded?(shape)
+      refute Shape.functions_loaded?(missing)
+    end
+
+    test "finds a stale function in a dependency's clause too", %{shape: shape} do
+      stale = Support.TestUtils.stale_function()
+      dependency = put_in(shape.where.eval.implementation, stale)
+
+      refute Shape.functions_loaded?(%{shape | shape_dependencies: [dependency]})
+    end
+  end
+
+  describe "stored functions" do
+    setup do
+      inspector =
+        Support.StubInspector.new(
+          tables: [{1, {"public", "the_table"}}],
+          columns: [
+            %{name: "id", type: "int8", pk_position: 0},
+            %{name: "deleted_at", type: "timestamptz"},
+            %{name: "flag", type: "bool"},
+            %{name: "name", type: "text"},
+            %{name: "amount", type: "numeric"},
+            %{name: "position", type: "int4"},
+            %{name: "numbers", array_type: "int4"},
+            %{name: "tags", array_type: "text"}
+          ]
+        )
+
+      %{inspector: inspector}
+    end
+
+    for where <- [
+          "deleted_at IS NULL",
+          "deleted_at IS NOT NULL",
+          "flag IS TRUE",
+          "flag IS NOT TRUE",
+          "flag IS FALSE",
+          "flag IS NOT FALSE",
+          "flag IS UNKNOWN",
+          "flag IS NOT UNKNOWN",
+          "numbers[position] = 1",
+          "numbers[1:position] = '{1,2}'",
+          "name::int4[] = '{1}'",
+          "id = 1 OR flag",
+          "id = 1 AND NOT flag",
+          "name LIKE 'a%'",
+          "id IN (1, 2)",
+          "id = ANY('{1,2}')",
+          "coalesce(name, 'x') = 'x'",
+          "tags @> '{a}'",
+          "upper(name) = 'A'",
+          "amount > 1.5",
+          "deleted_at > '2024-01-01 00:00:00+00'"
+        ] do
+      test "#{where} stores only functions named by module, which the next release still runs",
+           %{inspector: inspector} do
+        shape = Shape.new!("the_table", where: unquote(where), inspector: inspector)
+
+        assert local_functions(shape) == []
+        assert Shape.functions_loaded?(shape)
+      end
+    end
+  end
+
+  # A local function runs only on the build of its module that made it, so a stored shape holding
+  # one stops working at the next release that recompiles that module.
+  defp local_functions(fun) when is_function(fun) do
+    case Function.info(fun, :type) do
+      {:type, :local} -> [{Function.info(fun, :module), Function.info(fun, :name)}]
+      {:type, :external} -> []
+    end
+  end
+
+  defp local_functions([head | tail]), do: local_functions(head) ++ local_functions(tail)
+
+  defp local_functions(tuple) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> local_functions()
+
+  defp local_functions(map) when is_map(map), do: map |> :maps.to_list() |> local_functions()
+  defp local_functions(_term), do: []
 
   describe "JSON" do
     setup do

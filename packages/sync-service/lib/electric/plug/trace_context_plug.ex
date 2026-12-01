@@ -48,7 +48,9 @@ defmodule Electric.Plug.TraceContextPlug do
     # Get the span context from the extracted context
     case :otel_tracer.current_span_ctx(ctx) do
       :undefined ->
-        # No parent, continue as-is
+        # Clear any span context left in the process dictionary by an earlier
+        # request on a reused HTTP/1.1 keep-alive handler process.
+        :otel_tracer.set_current_span(:undefined)
         conn
 
       span_ctx ->

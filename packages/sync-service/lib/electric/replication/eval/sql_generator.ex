@@ -21,39 +21,19 @@ defmodule Electric.Replication.Eval.SqlGenerator do
   alias Electric.Replication.PostgresInterop.Casting
   alias Electric.Utils
 
-  def validate_collation(ast) do
-    case Walker.reduce(ast, &validate_conditional/3, nil) do
+  def validate_array_extrema(ast) do
+    case Walker.reduce(ast, &check_array_extrema/3, nil) do
       {:ok, nil} -> :ok
       {:error, _} = error -> error
     end
   end
 
-  defp validate_conditional(%Func{name: name, type: {:array, _}}, nil, _)
+  defp check_array_extrema(%Func{name: name, type: {:array, _}}, nil, _)
        when name in ~w(greatest least) do
     {:error, "#{String.upcase(name)} on arrays is unsupported in a shape with subqueries"}
   end
 
-  defp validate_conditional(
-         %Func{name: name, type: type, args: [%Array{elements: args}]},
-         nil,
-         _
-       )
-       when name in ~w(coalesce greatest least) do
-    if collatable?(type) and not Enum.any?(args, &byte_collated?/1) do
-      {:error, "#{String.upcase(name)} on text requires COLLATE C or POSIX on an argument"}
-    else
-      {:ok, nil}
-    end
-  end
-
-  defp validate_conditional(_, nil, _), do: {:ok, nil}
-
-  defp collatable?({:array, type}), do: collatable?(type)
-  defp collatable?(type), do: type in [:text, :varchar, :bpchar, :name]
-
-  defp byte_collated?(%Ref{collation: collation}), do: collation in ["C", "POSIX"]
-  defp byte_collated?(%Func{name: name}), do: name in ["COLLATE C", "COLLATE POSIX"]
-  defp byte_collated?(_), do: false
+  defp check_array_extrema(_, nil, _), do: {:ok, nil}
 
   # PostgreSQL operator precedence (higher number = tighter binding)
   # See: https://www.postgresql.org/docs/current/sql-syntax-lexical.html#SQL-PRECEDENCE

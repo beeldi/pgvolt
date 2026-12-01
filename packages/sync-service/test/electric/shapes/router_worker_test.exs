@@ -70,7 +70,7 @@ defmodule Electric.Shapes.RouterWorkerTest do
     Repatch.allow(self(), pid)
     on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
 
-    %{worker: pid, table: :ets.new(:scatter, [:public])}
+    %{worker: pid, registry_state: registry_state, table: :ets.new(:scatter, [:public])}
   end
 
   defp shape, do: shape!(@inspector, where: ~s|"firmId" = 'F0'|)
@@ -144,6 +144,28 @@ defmodule Electric.Shapes.RouterWorkerTest do
     assert %{"headers" => %{"txids8" => ["4294967396"]}} = Jason.decode!(json)
   end
 
+  test "deferred custom prep_change encodes commit-tail last?: true on the worker", ctx do
+    RouterWorker.add_shape(ctx.worker, @registered, shape())
+
+    raw_change = change()
+    prep_change = %{raw_change | last?: true}
+    decisions = [{raw_change, [{{:prepare, prep_change}, [@registered]}], []}]
+    key = :erlang.unique_integer()
+    transaction = fragment([raw_change])
+    true = :ets.insert(ctx.table, {key, {:fragment, transaction, decisions}})
+
+    ref = RouterWorker.scatter(ctx.worker, {ctx.table, key}, OpenTelemetry.get_current_context())
+    RouterWorker.gather([ref], 5_000)
+
+    assert_receive {:published, @registered,
+                    {:handle_event, %TransactionFragment{} = delivered, _context}}
+
+    assert [%PreparedChange{change: %{last?: true}, log_items: [{_, _, _, json}]}] =
+             delivered.changes
+
+    assert %{"headers" => %{"last" => true}} = Jason.decode!(json)
+  end
+
   test "a removed shape stops being routed", ctx do
     RouterWorker.add_shape(ctx.worker, @registered, shape())
     :ok = RouterWorker.remove_shape(ctx.worker, @registered)
@@ -161,5 +183,36 @@ defmodule Electric.Shapes.RouterWorkerTest do
     # message and stayed up.
     :ok = RouterWorker.remove_shape(ctx.worker, @unregistered)
     assert Process.alive?(ctx.worker)
+  end
+
+  test "accepts pre-sliced fragments and relations without re-filtering by shard hash", ctx do
+    {:ok, sharded_worker} =
+      RouterWorker.start_link(ctx.stack_id, 0, 4, ctx.registry_state, [])
+
+    Repatch.allow(self(), sharded_worker)
+    on_exit(fn -> if Process.alive?(sharded_worker), do: GenServer.stop(sharded_worker) end)
+
+    # Pick a handle that hashes to a DIFFERENT shard than 0 so phash2 filtering would drop it.
+    other_shard_handle =
+      Enum.find(1..100, fn i -> :erlang.phash2("handle-#{i}", 4) != 0 end)
+      |> then(&"handle-#{&1}")
+
+    RouterWorker.add_shape(sharded_worker, other_shard_handle, shape())
+
+    ch = change()
+    decisions = [{ch, [{:prepare, [other_shard_handle]}], []}]
+    key = :erlang.unique_integer()
+    txn = fragment([ch])
+    true = :ets.insert(ctx.table, {key, {:presliced_fragment, txn, decisions}})
+
+    ref =
+      RouterWorker.scatter(sharded_worker, {ctx.table, key}, OpenTelemetry.get_current_context())
+
+    {affected, _undeliverable, _delivered} = RouterWorker.gather([ref], 5_000)
+
+    assert MapSet.member?(affected, other_shard_handle)
+
+    assert_receive {:published, ^other_shard_handle,
+                    {:handle_event, %TransactionFragment{}, _context}}
   end
 end

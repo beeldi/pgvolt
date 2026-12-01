@@ -280,6 +280,84 @@ defmodule Electric.Replication.TxnJournalTest do
     assert TxnJournal.coverage_record(tmp_dir) == %{committed?: false, reclaimed: 10}
   end
 
+  describe "sealed generation metadata sidecar" do
+    test "rolling writes a .meta sidecar and summary reads skip scanning the closed .bin",
+         %{tmp_dir: tmp_dir} do
+      writer = TxnJournal.open_writer!(tmp_dir, roll_bytes: 1)
+      f1 = %{fragment(10) | full_xid: 1001}
+      f2 = %{fragment(20) | full_xid: 1002, last_log_offset: LogOffset.new(20, 3)}
+      writer = writer |> TxnJournal.append_event!(f1) |> TxnJournal.append_event!(f2)
+      writer = TxnJournal.sync!(writer, 20)
+
+      assert [{old_gen, 20}] = writer.closed_gens
+      meta_path = Path.join(journal_dir(tmp_dir), "#{old_gen}.meta")
+      assert File.exists?(meta_path)
+
+      # Second generation stays unsealed (newest).
+      f3 = %{fragment(30) | full_xid: 1003}
+
+      writer =
+        writer
+        |> TxnJournal.append_event!(f3)
+        |> TxnJournal.sync!(30, allow_roll?: false)
+
+      assert [old_gen, newest_gen] = TxnJournal.list_generations(tmp_dir)
+      assert newest_gen == writer.gen
+
+      # Summary APIs must serve old_gen from its .meta sidecar without opening old_gen.bin.
+      old_bin_path = Path.join(journal_dir(tmp_dir), "#{old_gen}.bin")
+      opens = :counters.new(1, [])
+
+      Repatch.patch(File, :open!, [mode: :local], fn path, modes ->
+        if path == old_bin_path, do: :counters.add(opens, 1, 1)
+        Repatch.real(File.open!(path, modes))
+      end)
+
+      assert %{coverage: 20, last_commit: 20} = TxnJournal.generation_summary(tmp_dir, old_gen)
+      assert 30 == TxnJournal.last_commit_tx_offset(tmp_dir, [old_gen, newest_gen])
+
+      assert LogOffset.new(20, 3) ==
+               TxnJournal.last_commit_log_offset(tmp_dir, [old_gen])
+
+      assert 30 == TxnJournal.high_water(tmp_dir)
+
+      assert [{^old_gen, summary}] = TxnJournal.summarize_generations(tmp_dir, [old_gen])
+      assert summary.coverage == 20
+      assert summary.last_commit == 20
+      assert summary.last_commit_log_offset == LogOffset.new(20, 3)
+      assert summary.high_water == 20
+      assert summary.lacks_full_xid? == false
+
+      assert :counters.get(opens, 1) == 0
+
+      # Corrupting or deleting .meta falls back to scanning .bin accurately.
+      File.write!(meta_path, <<1, 2, 3, 4>>)
+      assert %{coverage: 20, last_commit: 20} = TxnJournal.generation_summary(tmp_dir, old_gen)
+      assert :counters.get(opens, 1) == 1
+
+      # gc! removes both .bin and .meta.
+      File.write!(meta_path, "dummy")
+      _writer = TxnJournal.gc!(writer, 20)
+      refute File.exists?(old_bin_path)
+      refute File.exists?(meta_path)
+    end
+
+    test "sync! with allow_roll?: false defers rolling past trailing non-commit frames",
+         %{tmp_dir: tmp_dir} do
+      writer = TxnJournal.open_writer!(tmp_dir, roll_bytes: 1)
+      writer = TxnJournal.append_event!(writer, fragment(10))
+      writer = TxnJournal.append_event!(writer, %{fragment(20) | commit: nil})
+
+      writer = TxnJournal.sync!(writer, 10, allow_roll?: false)
+      assert writer.closed_gens == []
+      assert writer.last_synced_tx_offset == 10
+
+      writer = TxnJournal.append_event!(writer, fragment(20))
+      writer = TxnJournal.sync!(writer, 20, allow_roll?: true)
+      assert [{_gen, 20}] = writer.closed_gens
+    end
+  end
+
   describe "high_water/1" do
     test "is nil when the journal shows nothing taken", %{tmp_dir: tmp_dir} do
       writer = TxnJournal.open_writer!(tmp_dir)
@@ -531,6 +609,93 @@ defmodule Electric.Replication.TxnJournalTest do
 
       assert TxnJournal.high_water(store) == 700
     end
+  end
+
+  defmodule FailingWriteDescriptor do
+    def write(_fd, _bytes), do: {:error, :enospc}
+  end
+
+  defmodule FailingDatasyncDescriptor do
+    def wrap(file), do: {:file_descriptor, __MODULE__, %{file: file}}
+
+    def pwrite({:file_descriptor, __MODULE__, %{file: file}}, pos, data),
+      do: :file.pwrite(file, pos, data)
+
+    def datasync(_fd), do: {:error, :eio}
+    def close({:file_descriptor, __MODULE__, %{file: file}}), do: :file.close(file)
+  end
+
+  test "record_coverage! raises and preserves the existing record when :file.write fails", %{
+    tmp_dir: tmp_dir
+  } do
+    :ok = TxnJournal.record_coverage!(tmp_dir, reclaimed: 50)
+    tmp_coverage = Path.join(tmp_dir, "txn-journal.coverage.tmp")
+
+    Repatch.patch(File, :open!, fn path, modes, fun ->
+      if path == tmp_coverage do
+        File.write!(path, <<>>)
+        fun.({:file_descriptor, FailingWriteDescriptor, %{}})
+      else
+        Repatch.real(File.open!(path, modes, fun))
+      end
+    end)
+
+    assert_raise File.Error, ~r/no space left on device/, fn ->
+      TxnJournal.record_coverage!(tmp_dir, reclaimed: 100)
+    end
+
+    assert TxnJournal.coverage_record(tmp_dir) == %{committed?: false, reclaimed: 50}
+    refute File.exists?(tmp_coverage)
+  end
+
+  test "open_writer! raises without leaving a used marker when :file.write fails", %{
+    tmp_dir: tmp_dir
+  } do
+    used_path = Path.join(tmp_dir, "txn-journal.used")
+
+    Repatch.patch(File, :open!, fn path, modes, fun ->
+      if path in [used_path, used_path <> ".tmp"] do
+        File.write!(path, <<>>)
+        fun.({:file_descriptor, FailingWriteDescriptor, %{}})
+      else
+        Repatch.real(File.open!(path, modes, fun))
+      end
+    end)
+
+    assert_raise File.Error, ~r/no space left on device/, fn ->
+      TxnJournal.open_writer!(tmp_dir)
+    end
+
+    refute File.exists?(used_path)
+  end
+
+  test "coverage_record raises on corrupt or unreadable coverage files", %{tmp_dir: tmp_dir} do
+    path = Path.join(tmp_dir, "txn-journal.coverage")
+
+    File.write!(path, "not-a-valid-term")
+
+    assert_raise RuntimeError, ~r/corrupt/, fn ->
+      TxnJournal.coverage_record(tmp_dir)
+    end
+
+    File.rm!(path)
+    File.ln_s!("txn-journal.coverage", path)
+
+    assert_raise File.Error, fn ->
+      TxnJournal.coverage_record(tmp_dir)
+    end
+  end
+
+  test "sync! does not latch committed? when datasync fails", %{tmp_dir: tmp_dir} do
+    writer = TxnJournal.open_writer!(tmp_dir)
+    writer = TxnJournal.append_event!(writer, fragment(10))
+    failing_writer = %{writer | file: FailingDatasyncDescriptor.wrap(writer.file)}
+
+    assert_raise MatchError, fn ->
+      TxnJournal.sync!(failing_writer, 10)
+    end
+
+    assert TxnJournal.coverage_record(tmp_dir) == %{committed?: false, reclaimed: nil}
   end
 
   # A journal that wrote a generation through 900 and reclaimed its coverage to 700, under a store

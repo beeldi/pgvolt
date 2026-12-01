@@ -87,8 +87,17 @@ defmodule Electric.ShapeCache do
     # If not (or the handle has gone/changed) then try a more expensive
     # `fetch_handle_by_shape/2` call to use the shape to lookup an existing handle.
 
+    valid_handle? =
+      case opts[:shape_digest] do
+        digest when is_binary(digest) ->
+          :ok == ShapeStatus.validate_shape_handle_digest(stack_id, shape_handle, digest)
+
+        _ ->
+          :ok == ShapeStatus.validate_shape_handle(stack_id, shape_handle, shape)
+      end
+
     result =
-      if :ok == ShapeStatus.validate_shape_handle(stack_id, shape_handle, shape),
+      if valid_handle?,
         do: {:ok, shape_handle},
         else: fetch_handle_by_shape(shape, stack_id)
 
@@ -287,14 +296,16 @@ defmodule Electric.ShapeCache do
   end
 
   defp start_consumer_for_handle_until(shape_handle, stack_id, otel_ctx, deadline) do
-    case GenServer.call(
-           name(stack_id),
-           {:start_consumer_for_handle, shape_handle, otel_ctx},
-           @call_timeout
-         ) do
-      # Asking again from the caller leaves the ShapeCache free to serve shape requests between
-      # two attempts. Past the deadline the caller gets the error, and ConsumerRegistry restarts
-      # the stack as the timeout did before.
+    opts = %{
+      stack_id: stack_id,
+      otel_ctx: otel_ctx,
+      feature_flags: Electric.StackConfig.lookup(stack_id, :feature_flags, [])
+    }
+
+    case try_restoring_shape_and_dependencies(stack_id, shape_handle, opts) do
+      # Asking again from the caller keeps ShapeDb contention bounded by the deadline without
+      # serializing cold restores through the single ShapeCache GenServer. Past the deadline the
+      # caller gets the error, and ConsumerRegistry restarts the stack as the timeout did before.
       {:error, :shape_db_busy} = busy ->
         if System.monotonic_time(:millisecond) < deadline do
           Logger.warning(
@@ -517,15 +528,25 @@ defmodule Electric.ShapeCache do
 
     case Shapes.DynamicConsumerSupervisor.start_shape_consumer(stack_id, %{
            stack_id: stack_id,
-           shape_handle: shape_handle
+           shape_handle: shape_handle,
+           shape: shape,
+           opts: opts
          }) do
       {:ok, consumer_pid} ->
-        Shapes.Consumer.initialize_shape(consumer_pid, shape, opts)
-
         # Now that the consumer process for this shape is running, we can finish initializing
         # the ShapeStatus record by recording a "last_read" timestamp on it.
         ShapeStatus.update_last_read_time_to_now(stack_id, shape_handle)
 
+        {:ok, consumer_pid}
+
+      {:error, {:already_started, consumer_pid}} when opts.action == :restore ->
+        # A concurrent cold restore may have registered the consumer without yet delivering
+        # :initialize_shape. Send it here so initialization precedes any subsequent call from
+        # this caller; Consumer ignores duplicates once initialized.
+        Shapes.Consumer.initialize_shape(consumer_pid, shape, opts)
+        {:ok, consumer_pid}
+
+      {:error, {:already_started, consumer_pid}} ->
         {:ok, consumer_pid}
 
       {:error, _reason} = error ->

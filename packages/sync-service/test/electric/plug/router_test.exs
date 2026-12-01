@@ -1347,6 +1347,22 @@ defmodule Electric.Plug.RouterTest do
              ] = Jason.decode!(conn.resp_body)
     end
 
+    test "GET rejects a where clause with a numeric literal above the precision limit", %{
+      opts: opts
+    } do
+      conn =
+        conn("GET", "/v1/shape", %{
+          table: "items",
+          offset: "-1",
+          where: "0.1234567890123456 > 0"
+        })
+        |> Router.call(opts)
+
+      assert %{status: 400} = conn
+      assert %{"errors" => %{"where" => [message]}} = Jason.decode!(conn.resp_body)
+      assert message =~ "numeric literal exceeds the 15 significant digits"
+    end
+
     test "GET rejects a where clause whose error text looks like an error placeholder", %{
       opts: opts
     } do
@@ -1363,6 +1379,115 @@ defmodule Electric.Plug.RouterTest do
       assert %{status: 400} = conn
       assert %{"errors" => %{"where" => [message]}} = Jason.decode!(conn.resp_body)
       assert message =~ "unknown reference"
+    end
+
+    @tag with_sql: [
+           ~s|CREATE TABLE employees (id text COLLATE "en-US-x-icu" PRIMARY KEY, code text COLLATE "C", score numeric, tags text[])|,
+           "INSERT INTO employees VALUES ('b', 'n', 1, '{a}'), ('z', 'a', 2, '{b,c}')"
+         ]
+    test "GET rejects text ordering under a locale collation and accepts byte order", %{
+      opts: opts
+    } do
+      request = %{"table" => "employees", "offset" => "-1"}
+
+      conn =
+        conn("GET", "/v1/shape", Map.put(request, "where", "id > 'm'")) |> Router.call(opts)
+
+      assert %{status: 400} = conn
+      assert %{"errors" => %{"where" => [message]}} = Jason.decode!(conn.resp_body)
+      assert message =~ ~s|add COLLATE "C" to the column|
+
+      for where <- [
+            "code > 'm'",
+            ~s|"id" COLLATE "C" >= 'a' AND "id" COLLATE "C" < 'n'|,
+            ~s|"tags" <@ '{a,b}'|,
+            ~s|"tags" && '{a}'|
+          ] do
+        assert {_, 200, response} = shape_req(make_shape_req("employees", where: where), opts)
+        assert for(%{"value" => %{"id" => id}} <- response, do: id) == ["b"]
+      end
+
+      req = make_shape_req("employees", log: "changes_only")
+
+      assert {_, 200, _} =
+               shape_req(req, opts, subset: %{where: "id > 'm' AND score > 0.1234567890123456"})
+    end
+
+    for {label, where, column, type} <- [
+          {"an unpinned text range", "id > 'a'", "id", "text"},
+          {"a long numeric literal", "score > 0.1234567890123456", "score", "numeric"}
+        ] do
+      @tag replication_opts_overrides: [slot_temporary?: false]
+      @tag with_sql: [
+             ~s|CREATE TABLE employees (id text COLLATE "en-US-x-icu" PRIMARY KEY, score numeric)|,
+             "INSERT INTO employees VALUES ('b', 1)"
+           ]
+      test "GET resumes a stored shape with #{label}", ctx do
+        alias Electric.Postgres.Inspector.DirectInspector
+        alias Electric.Shapes.Api
+        alias Electric.Shapes.Shape
+
+        %{opts: opts, db_conn: db_conn, stack_id: stack_id} = ctx
+        where = unquote(where)
+        shape = Shape.new!("employees", inspector: {DirectInspector, db_conn})
+        {other_handle, _} = Electric.Shapes.get_or_create_shape_handle(stack_id, shape)
+
+        stored =
+          shape
+          |> Shape.to_json_safe()
+          |> Map.put(:where, %{
+            version: 1,
+            query: where,
+            used_refs: [[[unquote(column)], unquote(type)]]
+          })
+          |> Jason.encode!()
+          |> Jason.decode!()
+
+        assert {:ok, shape} = Shape.from_json_safe(stored)
+        {handle, _} = Electric.Shapes.get_or_create_shape_handle(stack_id, shape)
+        req = make_shape_req("employees", where: where)
+
+        assert {_, 400, _} = shape_req(req, opts)
+        assert {_, 400, _} = shape_req(req, opts, handle: "missing-handle", offset: "0_0")
+        assert {_, 400, _} = shape_req(req, opts, handle: other_handle, offset: "0_0")
+
+        assert {%{handle: ^handle} = resumed, 200, _} =
+                 shape_req(req, opts, handle: handle, offset: "0_0")
+
+        # Resuming at offset "0_0" only waits for snapshot start, not completion; wait for both
+        # the snapshotter to finish and the catalog to record completion before restarting.
+        assert Support.TestUtils.wait_until(fn ->
+                 case Electric.Shapes.Consumer.whereis(stack_id, handle) do
+                   pid when is_pid(pid) ->
+                     is_nil(:sys.get_state(pid).snapshotter) and
+                       Electric.ShapeCache.ShapeStatus.ShapeDb.snapshot_complete?(
+                         stack_id,
+                         handle
+                       ) ==
+                         true
+
+                   nil ->
+                     false
+                 end
+               end)
+
+        ctx = Map.merge(ctx, restart_complete_stack(ctx))
+        opts = Router.init(build_router_opts(ctx))
+        assert {:ok, %Shape{}} = Electric.Shapes.fetch_shape_by_handle(stack_id, handle)
+        assert {%{handle: ^handle} = resumed, 200, _} = shape_req(resumed, opts)
+
+        task = live_shape_req(resumed, opts)
+        Postgrex.query!(db_conn, "INSERT INTO employees VALUES ('c', 2)", [])
+        assert {%{handle: ^handle}, 200, response} = Task.await(task)
+        assert "c" in for(%{"value" => %{"id" => id}} <- response, do: id)
+
+        assert {:ok, validated} =
+                 Api.validate_params(opts[:api], Map.merge(req, %{handle: handle, offset: "0_0"}))
+
+        :ok = Electric.Shapes.clean_shape(stack_id, handle)
+        assert {:error, %{status: 409}} = Api.load_shape_info(validated)
+        assert :error = Electric.Shapes.fetch_handle_by_shape(stack_id, shape)
+      end
     end
 
     @tag with_sql: [
@@ -2894,6 +3019,25 @@ defmodule Electric.Plug.RouterTest do
         assert Postgrex.query!(db_conn, "SELECT id FROM child WHERE #{where}", []).rows == [[2]]
         assert {_, 200, response} = shape_req(make_shape_req("child", where: where), opts)
         assert for(%{"value" => %{"id" => id}} <- response, do: id) == ["2"]
+      end
+    end
+
+    for {function, predicate} <- [
+          {"greatest", "greatest(name, 'a') = name"},
+          {"least", "least(name, 'a') = 'a'"},
+          {"coalesce", "coalesce(name, 'x') = 'b'"}
+        ] do
+      @tag with_sql: [
+             "CREATE TABLE divisions (id INT PRIMARY KEY)",
+             ~s|CREATE TABLE employees (id INT PRIMARY KEY, "divisionId" INT, name TEXT COLLATE "C")|,
+             "INSERT INTO divisions VALUES (1)",
+             "INSERT INTO employees VALUES (1, 1, 'b')"
+           ]
+      test "subquery accepts #{function} with an implicit byte collation", %{opts: opts} do
+        where = unquote(predicate) <> ~s| AND "divisionId" IN (SELECT id FROM divisions)|
+
+        assert {_, 200, response} = shape_req(make_shape_req("employees", where: where), opts)
+        assert for(%{"value" => %{"id" => id}} <- response, do: id) == ["1"]
       end
     end
 

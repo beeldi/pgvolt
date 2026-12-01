@@ -2951,7 +2951,10 @@ defmodule Electric.ClientTest do
       end)
 
       assert_raise Client.Error, ~r/one self-heal attempt/, fn ->
-        stream(ctx) |> Enum.take(3)
+        stream(ctx)
+        |> Enum.each(fn message ->
+          flunk("expected no messages from stale handle, got: #{inspect(message)}")
+        end)
       end
     end
 

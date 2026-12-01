@@ -32,6 +32,17 @@ defmodule Electric.Replication.Eval.ParserTest do
     end
   end
 
+  describe "max_where_bytes/0" do
+    test "is the longest where clause the parser reads" do
+      longest = "id = '" <> String.duplicate("a", Parser.max_where_bytes() - 7) <> "'"
+      refs = %{["id"] => :text}
+
+      assert byte_size(longest) == Parser.max_where_bytes()
+      assert {:ok, _} = Parser.parse_and_validate_expression(longest, refs: refs)
+      assert {:error, _} = Parser.parse_and_validate_expression(longest <> " ", refs: refs)
+    end
+  end
+
   describe "parse_and_validate_expression/3 basics" do
     test "should correctly parse constants" do
       assert {:ok, %Expr{eval: result}} = Parser.parse_and_validate_expression("TRUE")
@@ -865,9 +876,8 @@ defmodule Electric.Replication.Eval.ParserTest do
       {"1.e5", :numeric, 1.0e5},
       {"1_000.5", :numeric, 1000.5},
       {"1_0e1_0", :numeric, 1.0e11},
-      {"9223372036854775808", :numeric, 9.223372036854776e18},
-      {"99999999999999999999", :numeric, 1.0e20},
-      {"0xFFFFFFFFFFFFFFFFFF", :numeric, 4.722366482869645e21}
+      {"10000000000000000000", :numeric, 1.0e19},
+      {"0.00012345678901234500", :numeric, 0.000123456789012345}
     ]
 
     for {literal, type, value} <- @typed_literals do
@@ -876,6 +886,56 @@ defmodule Electric.Replication.Eval.ParserTest do
                  Parser.parse_and_validate_expression(unquote(literal))
 
         assert %Const{type: unquote(type), value: unquote(value)} = result
+      end
+    end
+
+    for literal <- [
+          "1234567890123456.0",
+          "-1.234_567_890_123_456e2",
+          "12345678901234567890",
+          "0xFFFFFFFFFFFFFFFFFF"
+        ] do
+      test "refuses numeric literal #{literal} above the precision limit" do
+        assert {:error, message} = Parser.parse_and_validate_expression(unquote(literal))
+        assert message =~ "numeric literal exceeds the 15 significant digits"
+      end
+    end
+
+    test "reports the precision limit for quoted and parameter numeric literals" do
+      value = "0.1234567890123456"
+      refs = %{["salary"] => :numeric, ["rates"] => {:array, :numeric}}
+
+      for {clause, params} <- [
+            {"salary = '#{value}'", %{}},
+            {"salary = $1", %{"1" => value}},
+            {"salary = pg_catalog.numeric('#{value}')", %{}},
+            {"rates = '{#{value},NULL}'", %{}}
+          ] do
+        assert {:error, message} =
+                 Parser.parse_and_validate_expression(clause, refs: refs, params: params)
+
+        assert message =~ "numeric literal exceeds the 15 significant digits"
+
+        assert {:ok, _} =
+                 Parser.parse_and_validate_expression(clause,
+                   refs: refs,
+                   params: params,
+                   validate_live?: false
+                 )
+      end
+    end
+
+    for {type, value} <- [numeric: "9007199254740993", float8: "-9007199254740993"] do
+      test "refuses implicit conversion of #{value} to #{type}" do
+        refs = %{["score"] => unquote(type)}
+
+        assert {:error, message} =
+                 Parser.parse_and_validate_expression("score = " <> unquote(value), refs: refs)
+
+        assert message =~ "int8 literal exceeds the exact float64 integer range"
+
+        assert {:ok, _} =
+                 Parser.parse_and_validate_expression("score = 9007199254740992", refs: refs)
       end
     end
 
@@ -892,7 +952,7 @@ defmodule Electric.Replication.Eval.ParserTest do
       literal = "0x" <> String.duplicate("F", 500)
 
       assert {:error, message} = Parser.parse_and_validate_expression(literal)
-      assert message =~ "out of range"
+      assert message =~ "numeric literal exceeds the 15 significant digits"
     end
 
     test "a bigint literal reaches the comparison it was written for" do
@@ -1322,15 +1382,16 @@ defmodule Electric.Replication.Eval.ParserTest do
     end
 
     # Postgres holds a time or a timestamp at a precision of 6, so that modifier changes no value.
-    for {expr, refs} <- [
-          {~S|"t"::timestamp(6) = '2024-01-02 03:04:05.6'|, %{["t"] => :timestamp}},
-          {~S|CAST("t" AS timestamptz(6)) = '2024-01-02 03:04:05.6+00'|,
-           %{["t"] => :timestamptz}},
-          {~S|"t"::time(6) = '03:04:05.6'|, %{["t"] => :time}},
-          {~S|"t" = '2024-01-02 03:04:05.6'::timestamp(6)|, %{["t"] => :timestamp}}
+    for {expr, refs, expected_returns} <- [
+          {~S|"t"::timestamp(6) = '2024-01-02 03:04:05.6'|, %{["t"] => :timestamp}, :bool},
+          {~S|CAST("t" AS timestamptz(6)) = '2024-01-02 03:04:05.6+00'|, %{["t"] => :timestamptz},
+           :bool},
+          {~S|"t"::time(6) = '03:04:05.6'|, %{["t"] => :time}, :bool},
+          {~S|"t" = '2024-01-02 03:04:05.6'::timestamp(6)|, %{["t"] => :timestamp}, :bool},
+          {~S|"t"::timestamp(6)[]|, %{["t"] => {:array, :timestamp}}, {:array, :timestamp}}
         ] do
       test "keeps #{expr}" do
-        assert {:ok, %Expr{}} =
+        assert {:ok, %Expr{returns: unquote(expected_returns)}} =
                  Parser.parse_and_validate_expression(unquote(expr),
                    refs: unquote(Macro.escape(refs))
                  )
@@ -1339,7 +1400,8 @@ defmodule Electric.Replication.Eval.ParserTest do
 
     for {expr, refs} <- [
           {~S|"t"::timestamp(5) = '2024-01-02 03:04:05.6'|, %{["t"] => :timestamp}},
-          {~S|"n"::varchar(6) = 'ab'|, %{["n"] => :text}}
+          {~S|"n"::varchar(6) = 'ab'|, %{["n"] => :text}},
+          {~S|'1 day'::interval(6)|, %{}}
         ] do
       test "still refuses #{expr}" do
         assert {:error, message} =

@@ -161,6 +161,70 @@ defmodule Electric.Shapes.Consumer.TransactionConverterTest do
              )
   end
 
+  test "keeps a commit-tail PreparedChange with last?: true intact without unwrapping" do
+    raw = %{
+      child_insert("1")
+      | last?: true,
+        log_offset: Electric.Replication.LogOffset.new(lsn(16), 0)
+    }
+
+    prepared = %Changes.PreparedChange{
+      change: raw,
+      log_items: [{raw.log_offset, "k1", :insert, ~s({"headers":{"last":true}}), :fake_ref}],
+      total_size: 25
+    }
+
+    txn = %Transaction{
+      xid: 16,
+      lsn: lsn(16),
+      last_log_offset: Electric.Replication.LogOffset.new(lsn(16), 0),
+      changes: [prepared]
+    }
+
+    assert {:ok, [%Effects.AppendChanges{xid: 16, changes: [^prepared]}]} =
+             TransactionConverter.transaction_to_effects(
+               txn,
+               simple_shape(),
+               stack_id: "stack-id",
+               shape_handle: "shape-handle"
+             )
+  end
+
+  test "unwraps a trailing PreparedChange when last? is false" do
+    raw = %{
+      child_insert("1")
+      | last?: false,
+        log_offset: Electric.Replication.LogOffset.new(lsn(17), 0)
+    }
+
+    prepared = %Changes.PreparedChange{
+      change: raw,
+      log_items: [{raw.log_offset, "k1", :insert, ~s({"headers":{}})}],
+      total_size: 14
+    }
+
+    txn = %Transaction{
+      xid: 17,
+      lsn: lsn(17),
+      last_log_offset: Electric.Replication.LogOffset.new(lsn(17), 0),
+      changes: [prepared]
+    }
+
+    assert {:ok,
+            [
+              %Effects.AppendChanges{
+                xid: 17,
+                changes: [%Changes.NewRecord{record: %{"id" => "1"}, last?: true}]
+              }
+            ]} =
+             TransactionConverter.transaction_to_effects(
+               txn,
+               simple_shape(),
+               stack_id: "stack-id",
+               shape_handle: "shape-handle"
+             )
+  end
+
   test "raises when a framed block is the transaction's final change" do
     txn = %Transaction{
       xid: 15,

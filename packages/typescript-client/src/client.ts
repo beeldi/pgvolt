@@ -44,6 +44,7 @@ import {
   createFetchWithConsumedMessages,
   createFetchWithResponseHeadersCheck,
   observeResponseBodyChunks,
+  readConsumedResponseText,
   retryOnBodyReadFailure,
   watchRetryWaits,
 } from './fetch'
@@ -1956,7 +1957,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
     if (!shouldProcessBody) return
 
     const schema = this.#syncState.schema! // we know that it is not undefined because it is set by `this.#onInitialResponse`
-    const res = await response.text()
+    const res = await readConsumedResponseText(response)
     const messages = res || `[]`
     let batch: Array<Message<T>>
     try {
@@ -2795,7 +2796,9 @@ export class ShapeStream<T extends Row<unknown> = Row>
         url: fetchUrl.toString(),
       })
 
-    const { metadata, data: rawData } = await response.json()
+    const { metadata, data: rawData } = JSON.parse(
+      await readConsumedResponseText(response)
+    )
     const data = this.#messageParser.parseSnapshotData<ChangeMessage<T>>(
       rawData,
       schema

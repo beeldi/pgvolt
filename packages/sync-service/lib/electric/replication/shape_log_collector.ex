@@ -57,6 +57,7 @@ defmodule Electric.Replication.ShapeLogCollector do
             shared_conversion: [type: :boolean, required: false],
             shared_payload_arena: [type: :boolean, required: false],
             payload_arena_reclaim_min_bytes: [type: :non_neg_integer, required: false],
+            payload_arena_roll_bytes: [type: :pos_integer, required: false],
             worker_prepare: [type: :boolean, required: false],
             shared_fragment_blocks: [type: :boolean, required: false],
             ack_after_journal: [type: :boolean, required: false],
@@ -76,9 +77,15 @@ defmodule Electric.Replication.ShapeLogCollector do
 
   @max_router_shards 255
 
+  # A journal replay that loses Postgres retries at this pace, and says it is still waiting
+  # at the slower one (see replay_journal/2).
+  @journal_replay_retry_delay_ms 1_000
+  @journal_replay_wait_log_interval_ms 30_000
+
   defguardp is_ready_to_process(state)
             when is_map_key(state, :last_processed_offset) and
-                   not is_nil(state.last_processed_offset)
+                   not is_nil(state.last_processed_offset) and
+                   not state.journal_replaying?
 
   def start_link(opts) do
     with {:ok, opts} <- NimbleOptions.validate(Map.new(opts), @schema) do
@@ -332,6 +339,7 @@ defmodule Electric.Replication.ShapeLogCollector do
     if route_memo?, do: Logger.notice("Memoizing routing decisions per projected record key")
 
     arena_base_path = if arena_enabled?, do: payload_arena_base_path(stack_id)
+    arena_reclaim_min_bytes = flag(opts, :payload_arena_reclaim_min_bytes)
 
     # Read by the storage stack's `required_version`, and set here -- during this process's init,
     # before it opens this boot's writer and before it restores any shape -- so the first shape to
@@ -341,7 +349,7 @@ defmodule Electric.Replication.ShapeLogCollector do
 
     if arena_base_path do
       BootStep.measure("shape_log_collector.reclaim_arena_generations", fn ->
-        reclaim_arena_generations(arena_base_path, flag(opts, :payload_arena_reclaim_min_bytes))
+        reclaim_arena_generations(arena_base_path, arena_reclaim_min_bytes)
       end)
     end
 
@@ -383,17 +391,20 @@ defmodule Electric.Replication.ShapeLogCollector do
       LsnTracker.reset_last_broadcast_lsn(stack_id)
     end
 
+    # When the shared payload arena is enabled, prepare once inline on the collector into one
+    # arena writer (1x JSON encode, 1x arena write, 1x datasync per commit) instead of duplicating
+    # encodes and datasyncs across K worker arenas. Workers still parallelize fragment assembly,
+    # framed-block construction, and consumer publishing.
+    effective_worker_prepare? = worker_prepare? and is_nil(arena_base_path)
+
     workers =
       if router_shards > 1 do
         Logger.notice("Sharding shape routing across #{router_shards} router workers")
-        if worker_prepare?, do: Logger.notice("Deferring class preparation to router workers")
 
-        worker_opts =
-          if worker_prepare? and arena_base_path,
-            do: [payload_arena_base_path: arena_base_path],
-            else: []
+        if effective_worker_prepare?,
+          do: Logger.notice("Deferring class preparation to router workers")
 
-        worker_opts = Keyword.put(worker_opts, :fragment_blocks, fragment_blocks?)
+        worker_opts = [fragment_blocks: fragment_blocks?]
 
         0..(router_shards - 1)
         |> Enum.map(fn index ->
@@ -408,10 +419,15 @@ defmodule Electric.Replication.ShapeLogCollector do
     scatter_table =
       if workers, do: :ets.new(:router_scatter, [:public, read_concurrency: true])
 
-    # In worker-prepare mode nothing is prepared on this process, so the collector holds no
-    # arena writer — each worker owns its own generation instead.
+    arena_writer_opts =
+      case Map.get(opts, :payload_arena_roll_bytes) do
+        nil -> []
+        roll_bytes -> [roll_bytes: roll_bytes]
+      end
+
     payload_arena =
-      if arena_base_path && not worker_prepare?, do: PayloadArena.open_writer!(arena_base_path)
+      if arena_base_path,
+        do: PayloadArena.open_writer!(arena_base_path, 0, arena_writer_opts)
 
     replication_client_name = ReplicationClient.name(stack_id)
 
@@ -442,6 +458,8 @@ defmodule Electric.Replication.ShapeLogCollector do
         scatter_table: scatter_table,
         shape_owners: %{},
         own_shape_count: 0,
+        own_relation_counts: %{},
+        own_shape_relations: %{},
         pending_gathers: :queue.new(),
         gather_stall_timeout:
           Map.get(opts, :gather_stall_timeout) ||
@@ -451,20 +469,29 @@ defmodule Electric.Replication.ShapeLogCollector do
               Electric.Config.default(:gather_stall_timeout)
             ),
         pending_flush_notifications: [],
-        worker_prepare?: worker_prepare?,
+        worker_prepare?: effective_worker_prepare?,
+        arena_base_path: arena_base_path,
+        arena_reclaim_min_bytes: arena_reclaim_min_bytes,
+        closed_arena_gens: [],
+        arena_reclaim_task: nil,
         ack_after_journal?: ack_after_journal?,
         txn_journal_base: txn_journal_base,
         journal_used?: journal_used?,
         journal_replay_gens: journal_replay_gens,
+        journal_replay_summaries: nil,
         journal_replay_end: nil,
         journal_gens_awaiting_durability: nil,
         journal_replaying?: false,
         journal_replayed?: false,
+        journal_replay_wait: nil,
         event_router:
           opts
           |> Keyword.new()
           |> Keyword.put(:payload_arena, payload_arena)
-          |> Keyword.put(:prepare_mode, if(worker_prepare?, do: :deferred, else: :inline))
+          |> Keyword.put(
+            :prepare_mode,
+            if(effective_worker_prepare?, do: :deferred, else: :inline)
+          )
           |> Keyword.put(:fragment_blocks, fragment_blocks?)
           |> Keyword.put(:filter_routing_memo, route_memo?)
           |> Keyword.put(:shared_conversion, shared_conversion?)
@@ -651,14 +678,25 @@ defmodule Electric.Replication.ShapeLogCollector do
   end
 
   def handle_continue({:replay_journal, slot_offset}, state) do
-    state = replay_journal(state, slot_offset)
-    offset = LogOffset.max(slot_offset, state.journal_replay_end || slot_offset)
+    case replay_journal(state, slot_offset) do
+      {:waiting_for_postgres, state} ->
+        Process.send_after(
+          self(),
+          {:retry_journal_replay, slot_offset},
+          @journal_replay_retry_delay_ms
+        )
 
-    if state.txn_journal_base do
-      Electric.StatusMonitor.mark_shape_log_collector_ready(state.stack_id, self())
+        {:noreply, state}
+
+      state ->
+        offset = LogOffset.max(slot_offset, state.journal_replay_end || slot_offset)
+
+        if state.txn_journal_base do
+          Electric.StatusMonitor.mark_shape_log_collector_ready(state.stack_id, self())
+        end
+
+        {:noreply, Map.put(state, :last_processed_offset, offset)}
     end
-
-    {:noreply, Map.put(state, :last_processed_offset, offset)}
   end
 
   def handle_continue(:restore_shapes, state) do
@@ -669,9 +707,13 @@ defmodule Electric.Replication.ShapeLogCollector do
       fn ->
         start = System.monotonic_time()
 
-        BootStep.measure("shape_log_collector.invalidate_shapes_without_journal_provenance", fn ->
-          invalidate_shapes_without_journal_provenance(state)
-        end)
+        state =
+          BootStep.measure(
+            "shape_log_collector.invalidate_shapes_without_journal_provenance",
+            fn ->
+              invalidate_shapes_without_journal_provenance(state)
+            end
+          )
 
         # Restoring subquery shapes consistently across a restart is not yet
         # implemented, so for now they are dropped rather than restored and
@@ -682,7 +724,7 @@ defmodule Electric.Replication.ShapeLogCollector do
         #
         # The read that rebuilds the routing finds them too, since another read would decode
         # every stored shape again. A shape with dependencies stays out of the routing, and a
-        # materializer goes in as a plain shape, for `prune_subquery_shapes/2` to take out once
+        # materializer goes in as a plain shape, for `drop_restored_shapes/3` to take out once
         # the read is over.
         #
         # The same read builds the routing state ShapeStatus keeps, from every stored shape, as
@@ -715,7 +757,9 @@ defmodule Electric.Replication.ShapeLogCollector do
             restored.relations
             |> Enum.sort()
             |> Enum.reduce(state.partitions, fn {table, shape_handles}, partitions ->
-              case MapSet.difference(shape_handles, restored.subquery) do
+              case shape_handles
+                   |> MapSet.difference(restored.subquery)
+                   |> MapSet.difference(restored.unloaded) do
                 %MapSet{map: map} when map_size(map) == 0 -> partitions
                 kept -> restore_partitions_for_table(partitions, table, kept)
               end
@@ -725,17 +769,28 @@ defmodule Electric.Replication.ShapeLogCollector do
         # Reported once the read is over, for the same reason: not for a materializer it drops.
         for {_seq, shape_handle, refs} <- restored.uncastable,
             not MapSet.member?(restored.subquery, shape_handle),
+            not MapSet.member?(restored.unloaded, shape_handle),
             do: report_uncastable_filter(shape_handle, refs)
+
+        {own_relation_counts, own_shape_relations} =
+          build_own_relations(state.shape_owners, restored.relations)
 
         state = %{
           state
           | partitions: partitions,
-            own_shape_count: Enum.count(state.shape_owners, fn {_, owner} -> owner == :own end)
+            own_shape_count: Enum.count(state.shape_owners, fn {_, owner} -> owner == :own end),
+            own_relation_counts: own_relation_counts,
+            own_shape_relations: own_shape_relations
         }
 
         state =
           BootStep.measure("shape_log_collector.prune_subquery_shapes", fn ->
-            prune_subquery_shapes(state, restored.subquery)
+            state
+            |> drop_restored_shapes(restored.subquery, "involved in subqueries on restart")
+            |> drop_restored_shapes(
+              MapSet.difference(restored.unloaded, restored.subquery),
+              "stored with functions of code no longer loaded, by another release"
+            )
           end)
 
         # Only once the subquery shapes are dropped: the relation tracker reads the routing state
@@ -786,7 +841,8 @@ defmodule Electric.Replication.ShapeLogCollector do
   end
 
   defp restore_deferred_shape(state, restored, {seq, shape_handle, shape}, env) do
-    if MapSet.member?(restored.subquery, shape_handle) do
+    if MapSet.member?(restored.subquery, shape_handle) or
+         MapSet.member?(restored.unloaded, shape_handle) do
       {state, restored}
     else
       restored =
@@ -830,38 +886,44 @@ defmodule Electric.Replication.ShapeLogCollector do
     end
   end
 
-  # Removes every shape involved in a subquery, the outer shape plus its dependency
-  # materializers, from the shape metadata and from on-disk storage. No consumer runs for them
-  # yet. The only routing entries to clear are those of the materializers the restore read
-  # before the shape that names them.
-  defp prune_subquery_shapes(state, handles) do
-    alias Electric.ShapeCache.{ShapeStatus, Storage}
+  # Removes the shapes the restore does not keep, with their dependency materializers, from the
+  # shape metadata, then from on-disk storage. No consumer runs for them yet. The only routing
+  # entries to clear are those of the materializers the restore read before the shape that names
+  # them.
+  #
+  # A release whose parser changed drops nearly every stored shape, so their storage goes in the
+  # background, as `ShapeStatus.refresh/1` reclaims that of invalid shapes, instead of holding the
+  # stack back by one directory rename per shape. A restart before it runs leaves directories with
+  # no metadata row, which the next boot reclaims as orphans.
+  defp drop_restored_shapes(state, handles, reason) do
+    alias Electric.ShapeCache.{ShapeCleaner, ShapeStatus}
 
     if MapSet.size(handles) == 0 do
       state
     else
       Logger.notice(
-        "Dropping #{MapSet.size(handles)} shape(s) involved in subqueries on restart; " <>
+        "Dropping #{MapSet.size(handles)} shape(s) #{reason}; " <>
           "clients will re-request them from scratch"
       )
 
-      storage = Storage.for_stack(state.stack_id)
+      {state, removed} =
+        Enum.reduce(handles, {state, []}, fn handle, {state, removed} ->
+          state =
+            if Map.has_key?(state.shape_owners, handle) do
+              {:ok, state} = remove_subscription(state, handle)
+              state
+            else
+              state
+            end
 
-      Enum.reduce(handles, state, fn handle, state ->
-        state =
-          case remove_subscription(state, handle) do
-            {:ok, state} -> state
-            # kept out of the routing by the restore
-            {:error, _not_registered} -> state
+          case ShapeStatus.remove_shape(state.stack_id, handle) do
+            :ok -> {state, [handle | removed]}
+            {:error, _reason} -> {state, removed}
           end
+        end)
 
-        case ShapeStatus.remove_shape(state.stack_id, handle) do
-          :ok -> Storage.cleanup!(storage, handle)
-          {:error, _reason} -> :ok
-        end
-
-        state
-      end)
+      ShapeCleaner.remove_shape_storage_async(state.stack_id, removed)
+      state
     end
   end
 
@@ -896,15 +958,19 @@ defmodule Electric.Replication.ShapeLogCollector do
   @restore_retry_delay_ms 100
   @restore_max_retries 40
 
-  defp invalidate_shapes_without_journal_provenance(%{journal_replay_gens: []}), do: :ok
+  defp invalidate_shapes_without_journal_provenance(%{journal_replay_gens: []} = state), do: state
 
-  # The journal is read before the shapes. Only a fragment without a full transaction ID can
-  # invalidate a shape, and a journal written with full IDs holds none: the stored shapes are then
-  # not read here at all. A journal written without them answers at its first fragment.
+  # The journal is summarized once here (reading `.meta` sidecars for sealed generations and
+  # scanning unsealed ones once) and cached on state for `replay_journal/2`. Only a fragment
+  # without a full transaction ID can invalidate a shape, so a journal written with full IDs
+  # avoids reading the stored shapes here at all.
   defp invalidate_shapes_without_journal_provenance(state) do
     alias Electric.ShapeCache.{ShapeStatus, Storage}
 
-    if journal_lacks_full_transaction_ids?(state) do
+    summaries =
+      TxnJournal.summarize_generations(state.txn_journal_base, state.journal_replay_gens)
+
+    if Enum.any?(summaries, fn {_gen, %{lacks_full_xid?: lacks?}} -> lacks? end) do
       handles =
         case ShapeStatus.reduce_shapes(state.stack_id, [], fn
                {handle, %{source_positions: :full_xid}}, handles -> [handle | handles]
@@ -928,17 +994,7 @@ defmodule Electric.Replication.ShapeLogCollector do
       end
     end
 
-    :ok
-  end
-
-  defp journal_lacks_full_transaction_ids?(state) do
-    Enum.any?(
-      TxnJournal.stream_events!(state.txn_journal_base, state.journal_replay_gens),
-      fn
-        %TransactionFragment{} = fragment -> not is_integer(Map.get(fragment, :full_xid))
-        _ -> false
-      end
-    )
+    %{state | journal_replay_summaries: summaries}
   end
 
   defp restore_partitions_for_table(partitions, table, shape_handles, attempt \\ 1) do
@@ -967,6 +1023,12 @@ defmodule Electric.Replication.ShapeLogCollector do
       1 -> "shape #{Enum.min(shape_handles)}"
       n -> "shape #{Enum.min(shape_handles)} and #{n - 1} other shapes on its table"
     end
+  end
+
+  # A replay waiting for Postgres carries on from its own retry. Another replay started here would
+  # leave that retry to seed the processed offset again, behind the live events taken since.
+  def handle_call(:mark_as_ready, _from, %{journal_replay_wait: %{}} = state) do
+    {:reply, :ok, state}
   end
 
   def handle_call(:mark_as_ready, _from, state) do
@@ -1108,6 +1170,7 @@ defmodule Electric.Replication.ShapeLogCollector do
                           own_shape_count: state.own_shape_count + own_increment(owner),
                           dependency_layers: dependency_layers
                       }
+                      |> track_own_shape_relation(owner, shape_handle, shape.root_table)
                       |> Map.update!(:subscriptions, &(&1 + 1))
                       |> log_subscription_status()
 
@@ -1184,7 +1247,9 @@ defmodule Electric.Replication.ShapeLogCollector do
       Logger.info("Flush-stall challenge: #{stall_diagnostic(state, shape_handle, now)}")
     end)
 
-    state = %{state | stall_suspects: MapSet.new(fresh_suspects)}
+    state =
+      %{state | stall_suspects: MapSet.new(fresh_suspects)}
+      |> maybe_reclaim_closed_arena_generations()
 
     case orphaned ++ repeat_suspects do
       [] ->
@@ -1234,6 +1299,33 @@ defmodule Electric.Replication.ShapeLogCollector do
      |> record_worker_ack(ref, affected, undeliverable, delivered)
      |> finalize_completed_gathers()}
   end
+
+  def handle_info(
+        {:arena_reclaim_done, task_ref, reclaimed},
+        %{arena_reclaim_task: {task_ref, monitor_ref}} = state
+      ) do
+    Process.demonitor(monitor_ref, [:flush])
+
+    closed =
+      Enum.reject(state.closed_arena_gens, fn {gen, _lsn} -> MapSet.member?(reclaimed, gen) end)
+
+    {:noreply, %{state | closed_arena_gens: closed, arena_reclaim_task: nil}}
+  end
+
+  def handle_info(
+        {:arena_reclaim_down, monitor_ref, :process, _pid, _reason},
+        %{arena_reclaim_task: {_task_ref, monitor_ref}} = state
+      ) do
+    {:noreply, %{state | arena_reclaim_task: nil}}
+  end
+
+  # Only a replay still waiting retries: one that completed since seeded the processed offset,
+  # which live events may have moved on from.
+  def handle_info({:retry_journal_replay, slot_offset}, %{journal_replay_wait: %{}} = state) do
+    {:noreply, state, {:continue, {:replay_journal, slot_offset}}}
+  end
+
+  def handle_info({:retry_journal_replay, _slot_offset}, state), do: {:noreply, state}
 
   # Preserve the default GenServer behaviour for unexpected messages.
   def handle_info(msg, state) do
@@ -1575,14 +1667,39 @@ defmodule Electric.Replication.ShapeLogCollector do
     state
   end
 
+  # Replaying a relation or the keys of a transaction introspects Postgres. When Postgres
+  # stops answering mid-replay the collector stays up and not ready, and retries the event
+  # that failed, which left no partial state, before going on where the replay stopped.
+  # Raising instead stops the whole service, since the shape subsystem allows no restart.
+  defp replay_journal(
+         %{journal_replay_wait: %{event: event, replay: replay}} = state,
+         slot_offset
+       ) do
+    case replay_event(event, state) do
+      {:ok, state} ->
+        continue_journal_replay(state, replay, slot_offset)
+
+      {:waiting_for_postgres, state} ->
+        {:waiting_for_postgres, wait_for_postgres(state, event, replay)}
+    end
+  end
+
   # Boot-time journal replay: feed every journaled event through the normal blocking
   # pipeline before the collector is marked ready. Consumers skip what their storage
   # already holds; the slot resumes at its acked position, which the assert below pins
-  # inside the journal's coverage. An introspection failure here raises — the shape
-  # subsystem restarts and retries the replay, the same escalation restore_shapes uses.
+  # inside the journal's coverage.
   defp replay_journal(state, slot_offset) do
     gens = state.journal_replay_gens
-    last_commit = TxnJournal.last_commit_tx_offset(state.txn_journal_base, gens)
+
+    summaries =
+      state.journal_replay_summaries ||
+        TxnJournal.summarize_generations(state.txn_journal_base, gens)
+
+    last_commit =
+      summaries
+      |> Enum.map(fn {_gen, %{coverage: coverage}} -> coverage end)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.max(fn -> nil end)
 
     %{committed?: committed?, reclaimed: reclaimed} =
       TxnJournal.coverage_record(state.txn_journal_base)
@@ -1630,14 +1747,82 @@ defmodule Electric.Replication.ShapeLogCollector do
 
     # Replay runs before the continuation seeds last_processed_offset; nil keeps the
     # is_ready_to_process guard closed while letting put_last_processed_offset update it.
+    # journal_replaying? keeps it closed while a replay waits for Postgres.
     state =
       state
       |> Map.put_new(:last_processed_offset, nil)
-      |> Map.put(:journal_replaying?, true)
+      |> Map.merge(%{journal_replaying?: true, journal_replay_summaries: summaries})
 
-    state =
-      TxnJournal.stream_events!(state.txn_journal_base, gens)
-      |> Enum.reduce(state, &replay_event/2)
+    events =
+      TxnJournal.stream_events!(
+        state.txn_journal_base,
+        gens,
+        Map.new(summaries, fn {gen, %{coverage: coverage}} -> {gen, coverage} end)
+      )
+
+    continue_journal_replay(
+      state,
+      fn acc -> Enumerable.reduce(events, acc, &replay_step/2) end,
+      slot_offset
+    )
+  end
+
+  # The replay suspends rather than restarts: while it waits, the collector takes flush
+  # notifications, so the writer's GC may delete the generations already replayed. The
+  # suspended stream keeps the generation it stopped in open, and every later generation
+  # holds a commit the boundary has not reached.
+  defp continue_journal_replay(state, replay, slot_offset) do
+    case replay.({:cont, state}) do
+      {finished, state} when finished in [:done, :halted] ->
+        finish_journal_replay(state, slot_offset)
+
+      {:suspended, {:waiting_for_postgres, event, state}, replay} ->
+        {:waiting_for_postgres, wait_for_postgres(state, event, replay)}
+    end
+  end
+
+  defp replay_step(event, state) do
+    case replay_event(event, state) do
+      {:ok, state} -> {:cont, state}
+      {:waiting_for_postgres, state} -> {:suspend, {:waiting_for_postgres, event, state}}
+    end
+  end
+
+  defp wait_for_postgres(state, event, replay) do
+    now = now_ms()
+
+    wait =
+      case state.journal_replay_wait do
+        nil ->
+          Logger.warning(
+            "Transaction journal replay is waiting for Postgres to answer introspection. " <>
+              "Retrying every #{@journal_replay_retry_delay_ms}ms; the stack stays not ready " <>
+              "until the replay completes."
+          )
+
+          %{since: now, logged_at: now}
+
+        %{logged_at: logged_at} = wait
+        when now - logged_at >= @journal_replay_wait_log_interval_ms ->
+          Logger.warning(
+            "Transaction journal replay still waiting for Postgres after #{now - wait.since}ms"
+          )
+
+          %{wait | logged_at: now}
+
+        wait ->
+          wait
+      end
+
+    %{state | journal_replay_wait: Map.merge(wait, %{event: event, replay: replay})}
+  end
+
+  defp finish_journal_replay(state, slot_offset) do
+    if wait = state.journal_replay_wait do
+      Logger.notice(
+        "Transaction journal replay completed after waiting #{now_ms() - wait.since}ms for Postgres"
+      )
+    end
 
     LsnTracker.clear_journal_replay_pending(state.stack_id)
 
@@ -1647,12 +1832,14 @@ defmodule Electric.Replication.ShapeLogCollector do
     # removable by the first post-boot stall scans. Their grace starts here instead.
     state = %{state | flush_tracker: FlushTracker.touch_all(state.flush_tracker, now_ms())}
 
-    state = reclaim_replayed_generations(state, gens)
+    state = reclaim_replayed_generations(state, state.journal_replay_summaries)
 
     %{
       state
       | journal_replaying?: false,
         journal_replayed?: true,
+        journal_replay_summaries: nil,
+        journal_replay_wait: nil,
         journal_replay_end: state[:last_processed_offset] || slot_offset
     }
   end
@@ -1667,12 +1854,7 @@ defmodule Electric.Replication.ShapeLogCollector do
   # GC reclaims them), and with the mode off they wait in state for the flush
   # boundary to pass their last commit. A stack that never flushes again simply
   # replays them again next boot; the coverage check no longer fires mode-off.
-  defp reclaim_replayed_generations(state, gens) do
-    summaries =
-      Enum.map(gens, fn gen ->
-        {gen, TxnJournal.generation_summary(state.txn_journal_base, gen)}
-      end)
-
+  defp reclaim_replayed_generations(state, summaries) do
     coverage =
       summaries
       |> Enum.map(fn {_gen, %{coverage: coverage}} -> coverage end)
@@ -1763,20 +1945,25 @@ defmodule Electric.Replication.ShapeLogCollector do
   end
 
   defp replay_event(%Relation{} = rel, state) do
-    {:ok, state} = handle_relation(state, rel)
-    state
+    case handle_relation(state, rel) do
+      {:ok, state} -> {:ok, state}
+      {{:error, :connection_not_available}, state} -> {:waiting_for_postgres, state}
+    end
   end
 
   # Idle-boundary markers widen the journal's coverage for the boot check above;
   # they carry no changes to fan out.
-  defp replay_event({:idle_slot_boundary, _tx_offset}, state), do: state
+  defp replay_event({:idle_slot_boundary, _tx_offset}, state), do: {:ok, state}
 
   defp replay_event(%TransactionFragment{} = fragment, state) do
     fragment = fragment |> Map.put_new(:full_xid, nil) |> refresh_replayed_commit_clock()
 
     case handle_txn_fragment(state, fragment, :journal_replay) do
       {:ok, state} ->
-        state
+        {:ok, state}
+
+      {{:error, :connection_not_available}, state} ->
+        {:waiting_for_postgres, state}
 
       {other, _state} ->
         raise "Transaction journal replay failed at #{inspect(fragment.last_log_offset)}: #{inspect(other)}"
@@ -1858,9 +2045,13 @@ defmodule Electric.Replication.ShapeLogCollector do
           |> Map.put(:partitions, partitions)
           |> put_last_processed_offset(txn_fragment)
 
-        if scatter_ahead_eligible?(state) do
+        if scatter_ahead_eligible?(state, txn_fragment) do
           {:async, publish_scatter_ahead(state, txn_fragment, from)}
         else
+          # Any earlier scattered fragments (which may include dependency shapes on parent
+          # tables) must finish and finalize in LSN order before the blocking path routes and
+          # publishes own/subquery shapes.
+          state = drain_pending_gathers(state)
           {:ok, publish(state, txn_fragment)}
         end
 
@@ -1873,17 +2064,21 @@ defmodule Electric.Replication.ShapeLogCollector do
     end
   end
 
-  # Scatter-ahead applies only when every shape is worker-owned: with no dependency
-  # shapes there is no layered own-publish to order behind the gather and no subquery
-  # predicate reading materializer state, so routing the next fragment while workers
-  # still process the previous one is pure. One dependency shape disables it and every
-  # fragment takes the blocking path — registration changes drain the pipeline first,
-  # so the two modes never overlap.
+  # Scatter-ahead applies when sharding is enabled and this fragment cannot produce any
+  # collector-owned events: no own shape is already participating in an open transaction, and
+  # none of the fragment's affected relations hold an own shape. Fragments touching an own
+  # relation drain any in-flight scatters first and take the blocking layered path, so
+  # unrelated tables keep pipelining even when subquery shapes exist on other tables.
   # Journal replay has no live caller to receive a deferred reply, so it always publishes
   # on the blocking path.
-  defp scatter_ahead_eligible?(%{journal_replaying?: true}), do: false
-  defp scatter_ahead_eligible?(%{workers: workers, own_shape_count: 0}), do: workers != nil
-  defp scatter_ahead_eligible?(_state), do: false
+  defp scatter_ahead_eligible?(%{journal_replaying?: true}, _txn_fragment), do: false
+  defp scatter_ahead_eligible?(%{workers: nil}, _txn_fragment), do: false
+  defp scatter_ahead_eligible?(%{own_shape_count: 0}, _txn_fragment), do: true
+
+  defp scatter_ahead_eligible?(state, %TransactionFragment{affected_relations: relations}) do
+    MapSet.size(state.event_router.assembler.shapes_in_txn) == 0 and
+      not Enum.any?(relations, &is_map_key(state.own_relation_counts, &1))
+  end
 
   defp publish(state, event) do
     OpenTelemetry.start_interval(:"shape_log_collector.event_routing.duration_us")
@@ -2090,11 +2285,7 @@ defmodule Electric.Replication.ShapeLogCollector do
     true = own_events == %{}
 
     key = :erlang.unique_integer()
-    true = :ets.insert(state.scatter_table, {key, payload})
-
-    refs =
-      for pid <- Tuple.to_list(state.workers),
-          do: RouterWorker.scatter(pid, {state.scatter_table, key}, context)
+    refs = insert_and_scatter(state.scatter_table, state.workers, key, payload, context)
 
     entry = %{
       fragment: fragment,
@@ -2156,7 +2347,7 @@ defmodule Electric.Replication.ShapeLogCollector do
   # The deferred tail of publish/2: everything after the gather, minus the own layered
   # publish (empty by eligibility). Runs strictly in fragment order.
   defp finalize_gather_entry(state, %{fragment: fragment} = entry) do
-    :ets.delete(state.scatter_table, entry.key)
+    delete_scatter_entries(state.scatter_table, entry.key, tuple_size(state.workers))
 
     affected_shape_count = MapSet.size(entry.affected)
 
@@ -2443,6 +2634,7 @@ defmodule Electric.Replication.ShapeLogCollector do
                deferral_rounds: Map.delete(state.deferral_rounds, shape_handle),
                undelivered_pins: MapSet.delete(state.undelivered_pins, shape_handle)
            }
+           |> untrack_own_shape_relation(owner, shape_handle)
            |> cool_writer(shape_handle)
            |> clear_stall_suspect(shape_handle)
            |> log_subscription_status()}
@@ -2469,14 +2661,17 @@ defmodule Electric.Replication.ShapeLogCollector do
     state
   end
 
-  # Route once, assemble the collector-owned slice, and build the worker payload. With
-  # sharding off every shape is collector-owned, so this is exactly the single-process
-  # pipeline; with sharding on the workers assemble their slices from these same decisions.
+  # Route once, assemble the collector-owned slice, and build per-shard pre-sliced payloads.
+  # With sharding off every shape is collector-owned, so this is the single-process pipeline;
+  # with sharding on each worker receives only its own shapes and skips phash2 re-filtering.
   defp route_and_assemble_own(state, %TransactionFragment{} = fragment) do
     {decisions, event_router} =
       EventRouter.route_transaction_fragment(state.event_router, fragment)
 
-    {own_decisions, sharded_decisions} = split_decisions(state, decisions)
+    {event_router, state} = record_rolled_arena_gens(event_router, fragment, state)
+
+    {own_decisions, shard_decisions, event_router} =
+      split_decisions(state, event_router, fragment, decisions)
 
     {own_events, assembler} =
       FragmentAssembler.assemble(event_router.assembler, fragment, own_decisions)
@@ -2485,55 +2680,316 @@ defmodule Electric.Replication.ShapeLogCollector do
 
     # The payload carries the changes inside the decisions; stripping them from the fragment
     # halves what the workers copy out of the scatter table.
-    {own_events, {:fragment, %{fragment | changes: []}, sharded_decisions}, state}
+    worker_payload =
+      if shard_decisions do
+        {:presliced_fragment, %{fragment | changes: []}, shard_decisions}
+      end
+
+    {own_events, worker_payload, state}
   end
 
   defp route_and_assemble_own(state, %Relation{} = relation) do
     {shape_ids, event_router} = EventRouter.route_relation(state.event_router, relation)
-    {own_ids, sharded_ids} = split_shape_ids(state, shape_ids)
+    {own_ids, shard_ids} = split_shape_ids(state, shape_ids)
     state = %{state | event_router: event_router}
-    {Map.new(own_ids, &{&1, relation}), {:relation, relation, sharded_ids}, state}
+
+    worker_payload = if shard_ids, do: {:presliced_relation, relation, shard_ids}
+    {Map.new(own_ids, &{&1, relation}), worker_payload, state}
   end
 
-  defp split_decisions(%{workers: nil}, decisions), do: {decisions, []}
-  defp split_decisions(%{own_shape_count: 0}, decisions), do: {[], decisions}
+  defp record_rolled_arena_gens(
+         %EventRouter{payload_arena: %PayloadArena.Writer{closed_gens: [_ | _]} = arena} =
+           event_router,
+         %TransactionFragment{last_log_offset: %LogOffset{tx_offset: tx_offset}},
+         state
+       ) do
+    {closed, arena} = PayloadArena.pop_closed_gens(arena)
+    stamped = Enum.map(closed, &{&1, tx_offset})
 
-  defp split_decisions(%{shape_owners: owners}, decisions) do
-    decisions
-    |> Enum.reduce({[], []}, fn {change, prepared_groups, unprepared_ids}, {own, sharded} ->
-      {own_groups, sharded_groups} =
-        Enum.reduce(prepared_groups, {[], []}, fn {prepared_change, shape_ids},
-                                                  {own_groups, sharded_groups} ->
-          {own_ids, sharded_ids} = Enum.split_with(shape_ids, &(Map.get(owners, &1) == :own))
+    {%{event_router | payload_arena: arena},
+     %{state | closed_arena_gens: stamped ++ state.closed_arena_gens}}
+  end
 
-          {prepend_group(own_groups, prepared_change, own_ids),
-           prepend_group(sharded_groups, prepared_change, sharded_ids)}
-        end)
+  defp record_rolled_arena_gens(event_router, _fragment, state), do: {event_router, state}
 
-      {own_plain, sharded_plain} =
-        Enum.split_with(unprepared_ids, &(Map.get(owners, &1) == :own))
+  # Online GC for rolled payload-arena generations: only considers generations that are already
+  # closed AND whose rolling commit LSN is past the consumer-durable flush boundary, so every
+  # live ref into those generations has already been flushed to disk (or its shape removed).
+  # The currently-open active generation is always protected.
+  defp maybe_reclaim_closed_arena_generations(%{arena_base_path: nil} = state), do: state
+  defp maybe_reclaim_closed_arena_generations(%{closed_arena_gens: []} = state), do: state
 
-      {prepend_decision(own, change, own_groups, own_plain),
-       prepend_decision(sharded, change, sharded_groups, sharded_plain)}
+  defp maybe_reclaim_closed_arena_generations(%{arena_reclaim_task: task} = state)
+       when not is_nil(task),
+       do: state
+
+  defp maybe_reclaim_closed_arena_generations(state) do
+    durable_boundary = FlushTracker.consumer_durable_boundary(state.flush_tracker)
+
+    eligible =
+      for {gen, rolled_lsn} <- state.closed_arena_gens,
+          durable_boundary >= rolled_lsn,
+          do: gen
+
+    if eligible == [] do
+      state
+    else
+      bytes = PayloadArena.stored_bytes(state.arena_base_path, eligible)
+
+      if bytes >= state.arena_reclaim_min_bytes do
+        base_path = state.arena_base_path
+        eligible_set = MapSet.new(eligible)
+
+        active_gens =
+          case state.event_router.payload_arena do
+            %PayloadArena.Writer{gen: active_gen} -> MapSet.new([active_gen])
+            _ -> MapSet.new()
+          end
+
+        collector = self()
+        stack_id = state.stack_id
+        task_ref = make_ref()
+
+        pid =
+          spawn(fn ->
+            Logger.metadata(stack_id: stack_id)
+
+            try do
+              keep = Electric.ShapeCache.PureFileStorage.referenced_arena_generations(base_path)
+
+              PayloadArena.reclaim_generations!(base_path, keep,
+                active_gens: active_gens,
+                only: eligible_set
+              )
+
+              reclaimed = MapSet.difference(eligible_set, MapSet.union(keep, active_gens))
+              send(collector, {:arena_reclaim_done, task_ref, reclaimed})
+            rescue
+              error ->
+                Logger.warning("Online arena generation reclaim skipped: #{inspect(error)}")
+            end
+          end)
+
+        monitor_ref = Process.monitor(pid, tag: :arena_reclaim_down)
+        %{state | arena_reclaim_task: {task_ref, monitor_ref}}
+      else
+        state
+      end
+    end
+  end
+
+  defp split_decisions(%{workers: nil}, event_router, _fragment, decisions),
+    do: {decisions, nil, event_router}
+
+  defp split_decisions(
+         %{workers: workers, shape_owners: owners},
+         event_router,
+         fragment,
+         decisions
+       ) do
+    shard_count = tuple_size(workers)
+    init_shards = Tuple.duplicate([], shard_count)
+
+    {own_rev, shards_rev, event_router} =
+      Enum.reduce(decisions, {[], init_shards, event_router}, fn {change, prepared_groups,
+                                                                  unprepared_ids},
+                                                                 {own_acc, shards_acc,
+                                                                  event_router} ->
+        {groups_by_owner, extra_unprepared_by_owner, event_router} =
+          Enum.reduce(prepared_groups, {%{}, %{}, event_router}, fn group,
+                                                                    {g_acc, u_acc, router} ->
+            partition_prepared_group(
+              group,
+              change,
+              fragment,
+              owners,
+              shard_count,
+              g_acc,
+              u_acc,
+              router
+            )
+          end)
+
+        unprepared_by_owner =
+          Enum.reduce(unprepared_ids, extra_unprepared_by_owner, fn id, acc ->
+            owner = owner_for(owners, id, shard_count)
+            Map.update(acc, owner, [id], &[id | &1])
+          end)
+
+        own_groups = Map.get(groups_by_owner, :own, [])
+        own_plain = Map.get(unprepared_by_owner, :own, [])
+        own_acc = prepend_decision(own_acc, change, own_groups, own_plain)
+
+        shards_acc =
+          Enum.reduce(0..(shard_count - 1), shards_acc, fn idx, acc ->
+            s_groups = Map.get(groups_by_owner, idx, [])
+            s_plain = Map.get(unprepared_by_owner, idx, [])
+
+            if s_groups == [] and s_plain == [] do
+              acc
+            else
+              put_elem(acc, idx, [{change, s_groups, s_plain} | elem(acc, idx)])
+            end
+          end)
+
+        {own_acc, shards_acc, event_router}
+      end)
+
+    shards =
+      0..(shard_count - 1)
+      |> Enum.map(fn idx -> shards_rev |> elem(idx) |> Enum.reverse() end)
+      |> List.to_tuple()
+
+    {Enum.reverse(own_rev), shards, event_router}
+  end
+
+  # When worker_prepare is enabled (without payload arena), a fan-out class confined to a single
+  # shard stays deferred (`{:prepare, ids}` or `{{:prepare, prep_change}, ids}`) for that worker
+  # to encode in parallel. When a class spans multiple shards (or collector-owned shapes), prepare
+  # it once here so K workers do not repeat the exact same JSON encoding K times.
+  defp partition_prepared_group(
+         {{:prepare, prep_change} = marker, shape_ids},
+         _change,
+         fragment,
+         owners,
+         shard_count,
+         groups_by_owner,
+         unprepared_by_owner,
+         event_router
+       ) do
+    partition_deferred_group(
+      marker,
+      prep_change,
+      shape_ids,
+      fragment,
+      owners,
+      shard_count,
+      groups_by_owner,
+      unprepared_by_owner,
+      event_router
+    )
+  end
+
+  defp partition_prepared_group(
+         {:prepare, shape_ids},
+         change,
+         fragment,
+         owners,
+         shard_count,
+         groups_by_owner,
+         unprepared_by_owner,
+         event_router
+       ) do
+    partition_deferred_group(
+      :prepare,
+      change,
+      shape_ids,
+      fragment,
+      owners,
+      shard_count,
+      groups_by_owner,
+      unprepared_by_owner,
+      event_router
+    )
+  end
+
+  defp partition_prepared_group(
+         {prepared_change, shape_ids},
+         _change,
+         _fragment,
+         owners,
+         shard_count,
+         groups_by_owner,
+         unprepared_by_owner,
+         event_router
+       ) do
+    by_owner = group_ids_by_owner(shape_ids, owners, shard_count)
+
+    groups_by_owner =
+      Enum.reduce(by_owner, groups_by_owner, fn {owner, ids}, acc ->
+        Map.update(acc, owner, [{prepared_change, ids}], &[{prepared_change, ids} | &1])
+      end)
+
+    {groups_by_owner, unprepared_by_owner, event_router}
+  end
+
+  defp partition_deferred_group(
+         marker,
+         prep_change,
+         shape_ids,
+         fragment,
+         owners,
+         shard_count,
+         groups_by_owner,
+         unprepared_by_owner,
+         event_router
+       ) do
+    by_owner = group_ids_by_owner(shape_ids, owners, shard_count)
+
+    case Map.to_list(by_owner) do
+      [{idx, ids}] when is_integer(idx) ->
+        groups_by_owner =
+          Map.update(groups_by_owner, idx, [{marker, ids}], &[{marker, ids} | &1])
+
+        {groups_by_owner, unprepared_by_owner, event_router}
+
+      [{_owner, [representative | _]} | _] ->
+        case EventRouter.prepare_change(event_router, representative, prep_change, fragment) do
+          nil ->
+            unprepared_by_owner =
+              Enum.reduce(by_owner, unprepared_by_owner, fn {owner, ids}, acc ->
+                Map.update(acc, owner, ids, &(ids ++ &1))
+              end)
+
+            {groups_by_owner, unprepared_by_owner, event_router}
+
+          {prepared_change, payload_arena} ->
+            groups_by_owner =
+              Enum.reduce(by_owner, groups_by_owner, fn {owner, ids}, acc ->
+                Map.update(acc, owner, [{prepared_change, ids}], &[{prepared_change, ids} | &1])
+              end)
+
+            {groups_by_owner, unprepared_by_owner, %{event_router | payload_arena: payload_arena}}
+        end
+
+      [] ->
+        {groups_by_owner, unprepared_by_owner, event_router}
+    end
+  end
+
+  defp group_ids_by_owner(shape_ids, owners, shard_count) do
+    Enum.reduce(shape_ids, %{}, fn id, acc ->
+      owner = owner_for(owners, id, shard_count)
+      Map.update(acc, owner, [id], &[id | &1])
     end)
-    |> then(fn {own, sharded} -> {Enum.reverse(own), Enum.reverse(sharded)} end)
   end
 
-  defp prepend_group(groups, _prepared_change, []), do: groups
-
-  defp prepend_group(groups, prepared_change, shape_ids),
-    do: [{prepared_change, shape_ids} | groups]
+  defp owner_for(owners, id, shard_count) do
+    case Map.get(owners, id) do
+      nil -> :erlang.phash2(id, shard_count)
+      owner -> owner
+    end
+  end
 
   defp prepend_decision(decisions, _change, [], []), do: decisions
 
   defp prepend_decision(decisions, change, prepared_groups, unprepared_ids),
     do: [{change, prepared_groups, unprepared_ids} | decisions]
 
-  defp split_shape_ids(%{workers: nil}, shape_ids), do: {shape_ids, []}
-  defp split_shape_ids(%{own_shape_count: 0}, shape_ids), do: {[], shape_ids}
+  defp split_shape_ids(%{workers: nil}, shape_ids), do: {shape_ids, nil}
 
-  defp split_shape_ids(%{shape_owners: owners}, shape_ids),
-    do: Enum.split_with(shape_ids, &(Map.get(owners, &1) == :own))
+  defp split_shape_ids(%{workers: workers, shape_owners: owners}, shape_ids) do
+    shard_count = tuple_size(workers)
+    by_owner = group_ids_by_owner(shape_ids, owners, shard_count)
+    own_ids = Map.get(by_owner, :own, [])
+
+    shard_ids =
+      0..(shard_count - 1)
+      |> Enum.map(&Map.get(by_owner, &1, []))
+      |> List.to_tuple()
+
+    {own_ids, shard_ids}
+  end
 
   # Fragments are always scattered when sharding is on, even with no sharded decisions:
   # workers track transaction participation, and a commit-only fragment must still fan
@@ -2542,15 +2998,29 @@ defmodule Electric.Replication.ShapeLogCollector do
 
   defp scatter_gather(state, payload, context) do
     key = :erlang.unique_integer()
-    true = :ets.insert(state.scatter_table, {key, payload})
-
-    refs =
-      for pid <- Tuple.to_list(state.workers),
-          do: RouterWorker.scatter(pid, {state.scatter_table, key}, context)
-
+    refs = insert_and_scatter(state.scatter_table, state.workers, key, payload, context)
     result = RouterWorker.gather(refs, state.gather_stall_timeout)
-    :ets.delete(state.scatter_table, key)
+    delete_scatter_entries(state.scatter_table, key, tuple_size(state.workers))
     result
+  end
+
+  defp insert_and_scatter(scatter_table, workers, key, {tag, event, per_shard_tuple}, context) do
+    shard_count = tuple_size(workers)
+
+    entries =
+      for idx <- 0..(shard_count - 1) do
+        {{key, idx}, {tag, event, elem(per_shard_tuple, idx)}}
+      end
+
+    true = :ets.insert(scatter_table, entries)
+
+    for idx <- 0..(shard_count - 1) do
+      RouterWorker.scatter(elem(workers, idx), {scatter_table, {key, idx}}, context)
+    end
+  end
+
+  defp delete_scatter_entries(scatter_table, key, shard_count) do
+    Enum.each(0..(shard_count - 1), &:ets.delete(scatter_table, {key, &1}))
   end
 
   # Dependency-free shapes are published by a shard worker when sharding is enabled; shapes
@@ -2617,6 +3087,51 @@ defmodule Electric.Replication.ShapeLogCollector do
 
   defp own_increment(:own), do: 1
   defp own_increment(_index), do: 0
+
+  defp track_own_shape_relation(state, :own, shape_handle, relation) do
+    %{
+      state
+      | own_relation_counts: Map.update(state.own_relation_counts, relation, 1, &(&1 + 1)),
+        own_shape_relations: Map.put(state.own_shape_relations, shape_handle, relation)
+    }
+  end
+
+  defp track_own_shape_relation(state, _owner, _shape_handle, _relation), do: state
+
+  defp untrack_own_shape_relation(state, :own, shape_handle) do
+    case Map.pop(state.own_shape_relations, shape_handle) do
+      {nil, _relations} ->
+        state
+
+      {relation, own_shape_relations} ->
+        own_relation_counts =
+          case Map.get(state.own_relation_counts, relation, 0) do
+            n when n <= 1 -> Map.delete(state.own_relation_counts, relation)
+            n -> Map.put(state.own_relation_counts, relation, n - 1)
+          end
+
+        %{
+          state
+          | own_relation_counts: own_relation_counts,
+            own_shape_relations: own_shape_relations
+        }
+    end
+  end
+
+  defp untrack_own_shape_relation(state, _owner, _shape_handle), do: state
+
+  defp build_own_relations(shape_owners, relations) do
+    Enum.reduce(relations, {%{}, %{}}, fn {{_oid, table_name}, shape_handles}, acc ->
+      Enum.reduce(shape_handles, acc, fn shape_handle, {counts, by_shape} ->
+        if Map.get(shape_owners, shape_handle) == :own do
+          {Map.update(counts, table_name, 1, &(&1 + 1)),
+           Map.put(by_shape, shape_handle, table_name)}
+        else
+          {counts, by_shape}
+        end
+      end)
+    end)
+  end
 
   defp remove_shape_from_owner(%{workers: workers} = state, index, shape_handle)
        when is_integer(index) do

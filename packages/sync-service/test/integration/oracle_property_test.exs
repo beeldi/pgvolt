@@ -80,7 +80,7 @@ defmodule Electric.Integration.OraclePropertyTest do
   # RESTART_SERVER_EVERY, otherwise Electric correctly treats the new slot
   # as a slot-loss event and purges all on-disk shape data — defeating the
   # restore-from-file scenario. Always run with a persistent slot; the slot
-  # is dropped automatically with the per-test database in `after_suite`.
+  # is dropped automatically with the per-test database in `on_exit`.
   defp use_persistent_slot(_ctx) do
     %{replication_opts_overrides: [slot_temporary?: false]}
   end

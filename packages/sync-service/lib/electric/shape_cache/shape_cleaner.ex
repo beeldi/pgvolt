@@ -153,6 +153,7 @@ defmodule Electric.ShapeCache.ShapeCleaner do
       stack_storage = Storage.for_stack(stack_id)
 
       Enum.each(shape_handles, fn shape_handle ->
+        Electric.Shapes.Api.Params.invalidate_handle(stack_id, shape_handle)
         Consumer.stop(stack_id, shape_handle, @shutdown_cleanup)
         :ok = Electric.Replication.ShapeLogCollector.remove_shape(stack_id, shape_handle)
 
@@ -250,6 +251,7 @@ defmodule Electric.ShapeCache.ShapeCleaner do
 
   defp remove_shape_immediate(stack_id, shape_handle, reason, call_shape_db, await_teardown?) do
     OpenTelemetry.start_interval(:"remove_shape.shape_status_remove.duration_us")
+    Electric.Shapes.Api.Params.invalidate_handle(stack_id, shape_handle)
     result = call_shape_db.(fn -> ShapeStatus.remove_shape(stack_id, shape_handle) end)
 
     case result do

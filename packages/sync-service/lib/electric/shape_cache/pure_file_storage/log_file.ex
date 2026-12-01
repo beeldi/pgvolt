@@ -140,21 +140,29 @@ defmodule Electric.ShapeCache.PureFileStorage.LogFile do
         log_file_path,
         chunk_size \\ LogChunker.default_chunk_size_threshold()
       ) do
-    log_stream
-    |> normalize_log_stream()
-    |> ChunkIndex.write_from_stream(log_file_path <> ".chunk_index", chunk_size)
-    |> KeyIndex.write_from_stream(log_file_path <> ".key_index", 1)
-    |> Stream.map(fn
-      {log_offset, key_size, key, op_type, flag, json_size, json} ->
-        # Add processed flag (0 for unprocessed) to header
-        [
-          <<offset(log_offset)::binary, key_size::32, key::binary, op_type::8, flag::8,
-            json_size::64>>,
-          json
-        ]
-    end)
-    |> Stream.into(File.stream!(log_file_path))
-    |> Stream.run()
+    file = File.open!(log_file_path, [:write, :raw, :delayed_write])
+
+    try do
+      log_stream
+      |> normalize_log_stream()
+      |> ChunkIndex.write_from_stream(log_file_path <> ".chunk_index", chunk_size)
+      |> KeyIndex.write_from_stream(log_file_path <> ".key_index", 1)
+      |> Enum.each(fn
+        {log_offset, key_size, key, op_type, flag, json_size, json} ->
+          # Add processed flag (0 for unprocessed) to header
+          IO.binwrite(file, [
+            <<offset(log_offset)::binary, key_size::32, key::binary, op_type::8, flag::8,
+              json_size::64>>,
+            json
+          ])
+      end)
+    rescue
+      e ->
+        _ = File.close(file)
+        reraise e, __STACKTRACE__
+    end
+
+    :ok = File.close(file)
 
     {log_file_path, log_file_path <> ".chunk_index", log_file_path <> ".key_index"}
   end
@@ -268,18 +276,25 @@ defmodule Electric.ShapeCache.PureFileStorage.LogFile do
   @spec write_inlined_copy!(String.t(), String.t(), non_neg_integer(), String.t()) ::
           non_neg_integer()
   def write_inlined_copy!(src_path, dst_path, end_pos, base_path) do
-    # On a raise mid-copy the caller (a compaction task) dies and the raw handles die with
-    # the process, so only the success path needs an explicit close.
-    File.open!(dst_path, [:write, :raw, :binary], fn dst ->
-      stream_entries(src_path, 0, end_pos)
-      |> Enum.reduce(PayloadArena.open_reader(base_path), fn {entry, _pos}, reader ->
-        {reader, entry} = inline_entry(reader, entry)
-        {iodata, _size} = make_entry(entry)
-        IO.binwrite(dst, iodata)
-        reader
-      end)
-    end)
-    |> PayloadArena.close_reader!()
+    dst = File.open!(dst_path, [:write, :raw, :binary, :delayed_write])
+
+    reader =
+      try do
+        stream_entries(src_path, 0, end_pos)
+        |> Enum.reduce(PayloadArena.open_reader(base_path), fn {entry, _pos}, reader ->
+          {reader, entry} = inline_entry(reader, entry)
+          {iodata, _size} = make_entry(entry)
+          IO.binwrite(dst, iodata)
+          reader
+        end)
+      rescue
+        e ->
+          _ = File.close(dst)
+          reraise e, __STACKTRACE__
+      end
+
+    :ok = File.close(dst)
+    PayloadArena.close_reader!(reader)
 
     File.stat!(dst_path).size
   end
@@ -384,7 +399,7 @@ defmodule Electric.ShapeCache.PureFileStorage.LogFile do
     )
   end
 
-  @tail_read_block_bytes 4096
+  @tail_read_block_bytes 65_536
 
   def stream_jsons_until_offset(
         %PFS{} = opts,
@@ -424,7 +439,26 @@ defmodule Electric.ShapeCache.PureFileStorage.LogFile do
               end
 
             :eof ->
-              {:halt, {file, binary_rest}}
+              cond do
+                binary_rest == "" ->
+                  {:halt, {file, binary_rest}}
+
+                entry_past_max_offset?(binary_rest, inclusive_max_offset) ->
+                  {:halt, {file, ""}}
+
+                true ->
+                  discard_shape_after_data_loss!(
+                    opts,
+                    "Log #{log_file_path} ends mid-entry before #{inclusive_max_offset}; " <>
+                      "the storage has lost durable data"
+                  )
+              end
+
+            {:error, reason} ->
+              raise File.Error,
+                path: log_file_path,
+                reason: reason,
+                action: "read"
           end
       end,
       fn
@@ -433,6 +467,15 @@ defmodule Electric.ShapeCache.PureFileStorage.LogFile do
       end
     )
   end
+
+  defp entry_past_max_offset?(
+         <<tx_offset::64, op_offset::64, _::binary>>,
+         %LogOffset{tx_offset: max_tx, op_offset: max_op}
+       ) do
+    tx_offset > max_tx or (tx_offset == max_tx and op_offset > max_op)
+  end
+
+  defp entry_past_max_offset?(_binary_rest, _inclusive_max_offset), do: false
 
   defp next_read_size(<<_::128, key_size::32, tail::binary>> = pending)
        when byte_size(tail) >= key_size + 10 do

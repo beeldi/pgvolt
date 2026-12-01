@@ -233,18 +233,16 @@ defmodule Electric.Postgres.LogicalReplication.Decoder do
     do: decode_tuple_data(rest, columns_remaining - 1, [:unchanged_toast | accumulator], size)
 
   defp decode_tuple_data(
-         <<"t", column_length::integer-32, rest::binary>>,
+         <<"t", column_length::integer-32, value::binary-size(column_length), rest::binary>>,
          columns_remaining,
          accumulator,
          size
        ),
        do:
          decode_tuple_data(
-           :erlang.binary_part(rest, {byte_size(rest), -(byte_size(rest) - column_length)}),
+           rest,
            columns_remaining - 1,
-           [
-             :erlang.binary_part(rest, {0, column_length}) | accumulator
-           ],
+           [value | accumulator],
            size + column_length
          )
 

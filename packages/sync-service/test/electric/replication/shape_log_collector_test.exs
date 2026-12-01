@@ -2744,12 +2744,18 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
 
           assert_receive {Support.TransactionConsumer, {:healthy, _}, [_]}
           ShapeLogCollector.notify_flushed(ctx.stack_id, "shape-healthy", LogOffset.new(50, 2))
+
+          first =
+            receive do
+              {:remove_shapes, _} = msg -> msg
+              {:flush_boundary_updated, 50} = msg -> msg
+            after
+              ExUnit.configuration()[:assert_receive_timeout] ->
+                flunk("expected {:remove_shapes, _} or {:flush_boundary_updated, 50}")
+            end
+
+          assert first == {:remove_shapes, ["shape-doomed"]}
           assert_receive {:flush_boundary_updated, 50}
-
-          {:messages, messages} = Process.info(self(), :messages)
-
-          assert Enum.find_index(messages, &(&1 == {:remove_shapes, ["shape-doomed"]})) <
-                   Enum.find_index(messages, &(&1 == {:flush_boundary_updated, 50}))
 
           # It waits for the catalog no longer than a stalled gather is given.
           %{gather_stall_timeout: gather_stall_timeout} =
@@ -3125,6 +3131,132 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
 
       assert message =~ "Scatter gather stalled"
       assert :queue.is_empty(state.pending_gathers)
+    end
+  end
+
+  describe "per-transaction scatter-ahead with mixed ownership" do
+    @describetag collector_flags: [router_shards: 2]
+
+    @mixed_inspector Support.StubInspector.new(
+                       tables: ["test_table", "other_table"],
+                       columns: [%{name: "id", type: "int8", pk_position: 0}]
+                     )
+    @other_table_shape Shape.new!("other_table", inspector: @mixed_inspector)
+    @subquery_shape Shape.new!("test_table",
+                      where: "id IN (SELECT id FROM test_table WHERE id > 10)",
+                      inspector: @mixed_inspector
+                    )
+
+    setup :setup_log_collector
+
+    setup ctx do
+      parent = self()
+
+      test_oid = @subquery_shape.root_table_id
+      other_oid = @other_table_shape.root_table_id
+
+      stub_inspector(
+        load_relation_oid: fn
+          {"public", "test_table"}, _ -> {:ok, {test_oid, {"public", "test_table"}}}
+          {"public", "other_table"}, _ -> {:ok, {other_oid, {"public", "other_table"}}}
+        end,
+        load_relation_info: fn
+          ^test_oid, _ ->
+            {:ok,
+             %{id: test_oid, schema: "public", name: "test_table", parent: nil, children: nil}}
+
+          ^other_oid, _ ->
+            {:ok,
+             %{id: other_oid, schema: "public", name: "other_table", parent: nil, children: nil}}
+        end,
+        load_column_info: fn
+          ^test_oid, _ -> {:ok, [%{pk_position: 0, name: "id", is_generated: false}]}
+          ^other_oid, _ -> {:ok, [%{pk_position: 0, name: "id", is_generated: false}]}
+        end
+      )
+
+      start_link_supervised!(
+        {Support.TransactionConsumer,
+         id: :other_sharded,
+         stack_id: ctx.stack_id,
+         parent: parent,
+         shape: @other_table_shape,
+         shape_handle: "other-sharded-handle"},
+        id: {:consumer, :other_sharded}
+      )
+
+      start_link_supervised!(
+        {Support.TransactionConsumer,
+         id: :inner,
+         stack_id: ctx.stack_id,
+         parent: parent,
+         shape: @subquery_shape.shape_dependencies |> List.first(),
+         shape_handle: "inner-shape-handle"},
+        id: {:consumer, :inner}
+      )
+
+      start_link_supervised!(
+        {Support.TransactionConsumer,
+         id: :outer,
+         stack_id: ctx.stack_id,
+         parent: parent,
+         shape: %{@subquery_shape | shape_dependencies_handles: ["inner-shape-handle"]},
+         shape_handle: "outer-shape-handle"},
+        id: {:consumer, :outer}
+      )
+
+      :ok
+    end
+
+    test "unrelated tables keep using scatter-ahead even when an own subquery shape exists",
+         ctx do
+      register_as_replication_client(ctx.stack_id)
+      collector = ctx.stack_id |> ShapeLogCollector.name() |> GenServer.whereis()
+      state = :sys.get_state(collector)
+
+      assert state.own_shape_count == 1
+      assert state.own_relation_counts == %{{"public", "test_table"} => 1}
+
+      # Suspend router workers so an async scatter stays in pending_gathers, whereas
+      # a blocking publish would stall the collector while waiting for worker acks.
+      workers = Tuple.to_list(state.workers)
+      Enum.each(workers, &(:ok = :sys.suspend(&1)))
+
+      lsn1 = Lsn.from_integer(42)
+
+      unrelated_txn =
+        complete_txn_fragment(100, lsn1, [
+          %Changes.NewRecord{
+            relation: {"public", "other_table"},
+            record: %{"id" => "1"},
+            log_offset: LogOffset.new(lsn1, 0)
+          }
+        ])
+
+      ref = ShapeLogCollector.handle_event_async(unrelated_txn, ctx.stack_id)
+
+      # Collector stays responsive and queues the unrelated txn in pending_gathers
+      # instead of blocking inside publish/2.
+      state_after_scatter = :sys.get_state(collector)
+      assert :queue.len(state_after_scatter.pending_gathers) == 1
+
+      # Resume workers so the scattered txn drains, replies, and delivers.
+      Enum.each(workers, &(:ok = :sys.resume(&1)))
+
+      assert_receive {^ref, :ok}
+      assert_receive {Support.TransactionConsumer, {:other_sharded, _}, [_]}
+      assert :queue.is_empty(:sys.get_state(collector).pending_gathers)
+
+      # Removing the own subquery shape clears its relation count cleanly.
+      # The batcher acknowledges a removal before the collector applies it.
+      ShapeLogCollector.remove_shape(ctx.stack_id, "outer-shape-handle")
+
+      assert Support.TestUtils.wait_until(fn ->
+               state_after_remove = :sys.get_state(collector)
+
+               state_after_remove.own_shape_count == 0 and
+                 state_after_remove.own_relation_counts == %{}
+             end)
     end
   end
 

@@ -371,16 +371,19 @@ defmodule Electric.Replication.Eval.ColumnPredicateOracleTest do
     """
   end
 
-  # The reason a lexicographic range predicate has to carry `COLLATE "C"`, kept executable so
-  # nobody removes the pin on the grounds that the tests pass without it. `slug` is declared with
-  # an ICU collation on purpose: postgres alpine images use musl locales that answer byte-wise, so
-  # a libc-collated column here would agree with the evaluator for the wrong reason.
+  # The reason the parser refuses unpinned text ordering, and the reason a lexicographic partition
+  # predicate has to carry `COLLATE "C"`, kept executable so nobody lifts the refusal on the
+  # grounds that the tests pass without it. `slug` is declared with an ICU collation on purpose:
+  # postgres alpine images use musl locales that answer byte-wise, so a libc-collated column here
+  # would agree with the evaluator for the wrong reason. The clause is parsed as a stored clause
+  # is restored, without the creation-time refusal.
   test "an unpinned range predicate is exactly what the collation pin exists to avoid", %{
     pool: pool
   } do
     # Arrange
     unpinned = ~S|"slug" >= 'm' AND "slug" < 'n'|
-    expr = Parser.parse_and_validate_expression!(unpinned, refs: @refs)
+    assert {:error, _} = Parser.parse_and_validate_expression(unpinned, refs: @refs)
+    expr = Parser.parse_and_validate_expression!(unpinned, refs: @refs, validate_live?: false)
 
     {:ok, verdicts} =
       in_pinned_session(pool, fn conn ->

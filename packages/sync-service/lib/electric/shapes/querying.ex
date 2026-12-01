@@ -68,7 +68,13 @@ defmodule Electric.Shapes.Querying do
           {old_sql, old_params, next} = position_to_sql(info, old_views, refs, 1),
           {new_sql, new_params, _} = position_to_sql(info, new_views, refs, next),
           tag_sql =
-            tag_slot_sql(info, stack_id, shape_handle, Shape.composite_tag_encoding(shape)),
+            tag_slot_sql(
+              info,
+              stack_id,
+              shape_handle,
+              Shape.composite_tag_encoding(shape),
+              bpchar_columns(shape)
+            ),
           sql = move_patterns_sql(kind, info, table, tag_sql, old_sql, new_sql),
           row <- Postgrex.query!(conn, sql, old_params ++ new_params).rows do
         case row do
@@ -136,6 +142,13 @@ defmodule Electric.Shapes.Querying do
   defp inactive_sql(_info, sql), do: "(#{sql}) IS NOT TRUE"
 
   def query_subset(conn, stack_id, shape_handle, shape, subset, headers \\ []) do
+    conn
+    |> query_subset_stream(stack_id, shape_handle, shape, subset, headers)
+    |> Stream.flat_map(& &1.rows)
+  end
+
+  @doc false
+  def query_subset_stream(conn, stack_id, shape_handle, shape, subset, headers \\ []) do
     # When querying a subset, we select same columns as the base shape
     table = Utils.relation_to_sql(shape.root_table)
 
@@ -171,19 +184,23 @@ defmodule Electric.Shapes.Querying do
       )
 
     Postgrex.stream(conn, query, params)
-    |> Stream.flat_map(& &1.rows)
   rescue
     e in Postgrex.Error ->
-      case e.postgres do
-        # invalid_text_representation - e.g. invalid enum value
-        %{code: :invalid_text_representation, message: message} ->
-          # This is a type of error we expect, because we allow enums in subset where clauses
-          # even though we can't validate them fully.
-          raise __MODULE__.QueryError, message: message
+      translate_postgrex_error!(e, __STACKTRACE__)
+  end
 
-        _ ->
-          reraise e, __STACKTRACE__
-      end
+  @doc false
+  def translate_postgrex_error!(%Postgrex.Error{postgres: postgres} = e, stacktrace) do
+    case postgres do
+      # invalid_text_representation - e.g. invalid enum value
+      %{code: :invalid_text_representation, message: message} ->
+        # This is a type of error we expect, because we allow enums in subset where clauses
+        # even though we can't validate them fully.
+        raise __MODULE__.QueryError, message: message
+
+      _ ->
+        reraise e, stacktrace
+    end
   end
 
   defmodule QueryError do
@@ -255,22 +272,23 @@ defmodule Electric.Shapes.Querying do
     end)
   end
 
-  defp key_select(%Shape{root_table: root_table, root_pk: pk_cols}) do
-    ~s['#{escape_relation(root_table)}' || '/' || #{join_primary_keys(pk_cols)}]
+  defp key_select(%Shape{root_table: root_table, root_pk: pk_cols} = shape) do
+    ~s['#{escape_relation(root_table)}' || '/' || #{join_primary_keys(pk_cols, bpchar_columns(shape))}]
   end
 
   # Converts a tag structure to something PG select can fill, but returns a list of separate strings for each tag
   # - it's up to the caller to interpolate them into the query correctly
   defp make_tags(%Shape{tag_structure: tag_structure} = shape, stack_id, shape_handle) do
     encoding = Shape.composite_tag_encoding(shape)
+    bpchar_cols = bpchar_columns(shape)
 
     Enum.map(tag_structure, fn pattern ->
       Enum.map(pattern, fn
         column_name when is_binary(column_name) ->
-          tag_hash_sql([column_name], stack_id, shape_handle, encoding)
+          tag_hash_sql([column_name], stack_id, shape_handle, encoding, bpchar_cols)
 
         {:hash_together, _columns} = tag_columns ->
-          tag_hash_sql(tag_columns, stack_id, shape_handle, encoding)
+          tag_hash_sql(tag_columns, stack_id, shape_handle, encoding, bpchar_cols)
       end)
       |> Enum.join("|| '/' ||")
     end)
@@ -290,7 +308,10 @@ defmodule Electric.Shapes.Querying do
          metadata
        ) do
     key_part = build_key_part(shape)
-    value_part = build_value_part(columns, locale, localized_columns, backing_columns)
+
+    value_part =
+      build_value_part(columns, locale, localized_columns, backing_columns, bpchar_columns(shape))
+
     headers_part = build_headers_part(root_table, additional_headers, metadata)
 
     # We're building a JSON string that looks like this:
@@ -343,29 +364,29 @@ defmodule Electric.Shapes.Querying do
 
   # This is a bespoke derivation of the record from its contents for Postgres but it must
   # exactly match the algorithm implemented in `Electric.Replication.Changes.build_key/3`.
-  defp join_primary_keys(pk_cols) do
+  defp join_primary_keys(pk_cols, bpchar_cols) do
     pk_cols
-    |> Enum.map(&pg_cast_column_to_text/1)
+    |> Enum.map(&pg_cast_column_to_text(&1, nil, [], bpchar_cols))
     |> Enum.map(&~s['"' || replace(#{&1}, '/', '//') || '"'])
     # NULL values are not allowed in PKs, but they are possible on pk-less tables where we consider all columns to be PKs
     |> Enum.map(&~s[coalesce(#{&1}, '_')])
     |> Enum.join(~s[ || '/' || ])
   end
 
-  defp build_value_part(columns, locale, localized_columns, backing_columns) do
+  defp build_value_part(columns, locale, localized_columns, backing_columns, bpchar_cols) do
     # A whole-table shape selects the backing columns too. Emitting them here would show every language in
     # the snapshot and one language afterwards, since the live path drops them.
     column_parts =
       columns
       |> Enum.reject(&(&1 in backing_columns))
-      |> Enum.map(&build_column_part(&1, locale, localized_columns))
+      |> Enum.map(&build_column_part(&1, locale, localized_columns, bpchar_cols))
 
     ~s['"value":{' || #{Enum.join(column_parts, " || ',' || ")} || '}']
   end
 
-  defp build_column_part(column, locale, localized_columns) do
+  defp build_column_part(column, locale, localized_columns, bpchar_cols) do
     escaped_name = escape_sql_json_interpolation(column)
-    escaped_value = escape_column_value(column, locale, localized_columns)
+    escaped_value = escape_column_value(column, locale, localized_columns, bpchar_cols)
 
     # Since `||` returns NULL if any of the arguments is NULL, we need to use `coalesce` to handle NULL values
     ~s['"#{escaped_name}":' || #{pg_coalesce_json_string(escaped_value)}]
@@ -381,23 +402,38 @@ defmodule Electric.Shapes.Querying do
     relation |> Utils.relation_to_sql(true) |> String.replace(~S|'|, ~S|''|)
   end
 
-  defp escape_column_value(column, locale, localized_columns) do
+  defp escape_column_value(column, locale, localized_columns, bpchar_cols) do
     column
-    |> pg_cast_column_to_text(locale, localized_columns)
+    |> pg_cast_column_to_text(locale, localized_columns, bpchar_cols)
     |> pg_escape_string_for_json()
     |> pg_coalesce_json_string()
   end
 
+  defp bpchar_columns(%Shape{} = shape), do: Map.get(shape, :bpchar_columns)
+
   # Key parts and comparison expressions read the stored column, never a projection: a shape must route and
   # compare on the same value whatever language its reader asked for.
-  defp pg_cast_column_to_text(column), do: pg_cast_column_to_text(column, nil, [])
+  defp pg_cast_column_to_text(column, locale, localized_columns, bpchar_cols) do
+    localized? = column in localized_columns
+    actual_column = if localized?, do: locale_column_name(column, locale), else: column
+    col = pg_column_reference(column, localized?, locale)
 
-  defp pg_cast_column_to_text(column, locale, localized_columns) do
-    col = pg_column_reference(column, column in localized_columns, locale)
-    # In PostgreSQL, casting bpchar (char(n)) to text strips trailing spaces.
-    # Use concat() for bpchar columns to preserve the space padding, since
-    # concat() converts its argument to text without trimming.
-    ~s[CASE WHEN #{col} IS NULL THEN NULL::text WHEN pg_typeof(#{col}) = 'character'::regtype THEN concat(#{col}, '') ELSE #{col}::text END]
+    case bpchar_cols do
+      nil ->
+        # Fallback when `bpchar_columns` metadata is unavailable (e.g. shapes built without
+        # inspector column info or restored from an older format).
+        ~s[CASE WHEN #{col} IS NULL THEN NULL::text WHEN pg_typeof(#{col}) = 'character'::regtype THEN concat(#{col}, '') ELSE #{col}::text END]
+
+      cols when is_list(cols) ->
+        if actual_column in cols do
+          # In PostgreSQL, casting bpchar (char(n)) to text strips trailing spaces.
+          # Use concat() for bpchar columns to preserve the space padding, since
+          # concat() converts its argument to text without trimming.
+          ~s[CASE WHEN #{col} IS NULL THEN NULL::text ELSE concat(#{col}, '') END]
+        else
+          ~s[#{col}::text]
+        end
+    end
   end
 
   # Postgres holds the projection: a stored generated column per language, filled at write time. Reading it
@@ -420,7 +456,14 @@ defmodule Electric.Shapes.Querying do
   defp metadata_sql(shape, stack_id, shape_handle, opts \\ []) do
     case dnf_plan_for_metadata(shape, opts) do
       %DnfPlan{} = plan ->
-        tags_sqls = tags_sql(plan, stack_id, shape_handle, Shape.composite_tag_encoding(shape))
+        tags_sqls =
+          tags_sql(
+            plan,
+            stack_id,
+            shape_handle,
+            Shape.composite_tag_encoding(shape),
+            bpchar_columns(shape)
+          )
 
         {active_conditions_sqls, params} =
           case Keyword.get(opts, :views) do
@@ -542,14 +585,14 @@ defmodule Electric.Shapes.Querying do
     {Enum.reverse(sqls), params, next_param_idx}
   end
 
-  def tags_sql(plan, stack_id, shape_handle, encoding \\ :length_prefixed) do
+  def tags_sql(plan, stack_id, shape_handle, encoding \\ :length_prefixed, bpchar_cols \\ nil) do
     Enum.map(plan.disjuncts, fn conj ->
       positions_in_disjunct = MapSet.new(conj, &elem(&1, 0))
 
       slot_sqls =
         Enum.map(0..(plan.position_count - 1), fn pos ->
           if MapSet.member?(positions_in_disjunct, pos) do
-            tag_slot_sql(plan.positions[pos], stack_id, shape_handle, encoding)
+            tag_slot_sql(plan.positions[pos], stack_id, shape_handle, encoding, bpchar_cols)
           else
             "''"
           end
@@ -765,37 +808,42 @@ defmodule Electric.Shapes.Querying do
          %{subquery?: true, tag_columns: tag_columns},
          stack_id,
          shape_handle,
-         encoding
+         encoding,
+         bpchar_cols
        ) do
-    tag_hash_sql(tag_columns, stack_id, shape_handle, encoding)
+    tag_hash_sql(tag_columns, stack_id, shape_handle, encoding, bpchar_cols)
   end
 
-  defp tag_slot_sql(%{subquery?: false}, _stack_id, _shape_handle, _encoding) do
+  defp tag_slot_sql(%{subquery?: false}, _stack_id, _shape_handle, _encoding, _bpchar_cols) do
     "'1'"
   end
 
-  defp tag_hash_sql([col], stack_id, shape_handle, _encoding) do
-    col_sql = pg_cast_column_to_text(col)
+  defp tag_hash_sql([col], stack_id, shape_handle, _encoding, bpchar_cols) do
+    col_sql = pg_cast_column_to_text(col, nil, [], bpchar_cols)
     namespaced = pg_namespace_value_sql(col_sql)
     ~s[md5('#{stack_id}#{shape_handle}' || #{namespaced})]
   end
 
-  defp tag_hash_sql({:hash_together, cols}, stack_id, shape_handle, encoding) do
-    ~s[md5('#{stack_id}#{shape_handle}' || #{composite_tag_input_sql(cols, encoding)})]
+  defp tag_hash_sql({:hash_together, cols}, stack_id, shape_handle, encoding, bpchar_cols) do
+    ~s[md5('#{stack_id}#{shape_handle}' || #{composite_tag_input_sql(cols, encoding, bpchar_cols)})]
   end
 
   @doc false
-  def composite_tag_input_sql(columns, :legacy) do
+  def composite_tag_input_sql(columns, encoding, bpchar_cols \\ nil)
+
+  def composite_tag_input_sql(columns, :legacy, bpchar_cols) do
     Enum.map_join(columns, " || ", fn col_name ->
-      col = pg_cast_column_to_text(col_name)
+      col = pg_cast_column_to_text(col_name, nil, [], bpchar_cols)
       ~s['#{Utils.escape_quotes(col_name, ?')}:' || #{pg_namespace_value_sql(col)}]
     end)
   end
 
   # octet_length counts the bytes md5 hashes, in the server encoding as for single-column tags.
-  def composite_tag_input_sql(columns, :length_prefixed) do
+  def composite_tag_input_sql(columns, :length_prefixed, bpchar_cols) do
     Enum.map_join(columns, " || ", fn col_name ->
-      namespaced = col_name |> pg_cast_column_to_text() |> pg_namespace_value_sql()
+      namespaced =
+        col_name |> pg_cast_column_to_text(nil, [], bpchar_cols) |> pg_namespace_value_sql()
+
       "octet_length(#{namespaced})::text || ':' || #{namespaced}"
     end)
   end

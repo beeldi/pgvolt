@@ -162,6 +162,8 @@ defmodule Electric.ShapeCache.ShapeStatus do
         :ets.select_delete(shape_meta_table(stack_id), [
           {{:_, :_, :_, :_, :"$1"}, [{:"/=", :"$1", generation}], [true]}
         ])
+
+        Electric.Shapes.Api.Params.clear_cache(stack_id)
       end
 
       # After the meta table: the routing state is brought in line with the handles it now holds.
@@ -644,6 +646,7 @@ defmodule Electric.ShapeCache.ShapeStatus do
 
     if result == :ok or result == {:error, {:enoshape, shape_handle}} do
       metadata = :ets.take(shape_meta_table(stack_id), shape_handle)
+      Electric.Shapes.Api.Params.invalidate_handle(stack_id, shape_handle)
 
       case shape_cached_as_indexed?(stack_id, shape_handle) do
         nil -> :ok
@@ -685,6 +688,7 @@ defmodule Electric.ShapeCache.ShapeStatus do
     :ets.delete_all_objects(shape_indexability_table(stack_id))
     :ets.delete_all_objects(shape_relation_names_table(stack_id))
     :ets.delete(shape_counts_table(stack_id), @meta_read_version_key)
+    Electric.Shapes.Api.Params.clear_cache(stack_id)
     mark_routing_state_pending(stack_id)
     :ok
   end
@@ -767,12 +771,16 @@ defmodule Electric.ShapeCache.ShapeStatus do
   @spec validate_shape_handle(stack_id(), shape_handle(), Shape.t()) :: :ok | :error
   def validate_shape_handle(stack_id, shape_handle, %Shape{} = shape)
       when is_stack_id(stack_id) do
-    case :ets.lookup(shape_meta_table(stack_id), shape_handle) do
-      [{^shape_handle, digest, _snapshot_started, _last_read, _gen}] ->
-        if Shape.comparable_digest(shape) == digest, do: :ok, else: :error
+    validate_shape_handle_digest(stack_id, shape_handle, Shape.comparable_digest(shape))
+  end
 
-      [] ->
-        :error
+  @doc false
+  @spec validate_shape_handle_digest(stack_id(), shape_handle(), binary()) :: :ok | :error
+  def validate_shape_handle_digest(stack_id, shape_handle, digest)
+      when is_stack_id(stack_id) and is_binary(digest) do
+    case :ets.lookup(shape_meta_table(stack_id), shape_handle) do
+      [{^shape_handle, ^digest, _snapshot_started, _last_read, _gen}] -> :ok
+      _ -> :error
     end
   end
 

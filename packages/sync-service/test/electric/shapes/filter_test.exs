@@ -1,5 +1,6 @@
 defmodule Electric.Shapes.FilterTest do
   use ExUnit.Case
+  use Repatch.ExUnit
 
   import ExUnit.CaptureLog
 
@@ -2270,6 +2271,190 @@ defmodule Electric.Shapes.FilterTest do
       }
 
       assert Filter.affected_shapes(filter, insert_other) == MapSet.new([])
+    end
+  end
+
+  describe "single-pass UpdatedRecord routing and exact update partitioning" do
+    test "evaluates WhereCondition once when changed_columns do not touch any filtered column" do
+      shape_eq_1 = Shape.new!("t1", where: "id = 1", inspector: @inspector)
+      shape_eq_2 = Shape.new!("t1", where: "id = 2", inspector: @inspector)
+      shape_gt = Shape.new!("t1", where: "id > 0", inspector: @inspector)
+
+      filter =
+        Filter.new()
+        |> Filter.add_shape("s1", shape_eq_1)
+        |> Filter.add_shape("s2", shape_eq_2)
+        |> Filter.add_shape("s3", shape_gt)
+
+      test_pid = self()
+
+      Repatch.patch(
+        Electric.Shapes.Filter.WhereCondition,
+        :affected_shapes,
+        fn f, cond_id, record ->
+          send(test_pid, {:wc_affected_shapes, record})
+          Repatch.super(Electric.Shapes.Filter.WhereCondition.affected_shapes(f, cond_id, record))
+        end
+      )
+
+      # Only "number" changed, and no shape filters on "number" -> single evaluation pass.
+      non_filter_update = %UpdatedRecord{
+        relation: {"public", "t1"},
+        old_record: %{"id" => "1", "number" => "10"},
+        record: %{"id" => "1", "number" => "20"},
+        changed_columns: MapSet.new(["number"])
+      }
+
+      assert Filter.affected_shapes(filter, non_filter_update) == MapSet.new(["s1", "s3"])
+      assert_received {:wc_affected_shapes, %{"id" => "1", "number" => "20"}}
+      refute_received {:wc_affected_shapes, %{"id" => "1", "number" => "10"}}
+
+      # Drain any nested child WhereCondition evaluations for the new record.
+      for _ <- 1..4 do
+        receive do
+          {:wc_affected_shapes, %{"id" => "1", "number" => "20"}} -> :ok
+        after
+          0 -> :ok
+        end
+      end
+
+      refute_received {:wc_affected_shapes, _}
+
+      # Changing filtered column "id" must evaluate both old_record and record.
+      filter_update = %UpdatedRecord{
+        relation: {"public", "t1"},
+        old_record: %{"id" => "1", "number" => "10"},
+        record: %{"id" => "2", "number" => "10"},
+        changed_columns: MapSet.new(["id"])
+      }
+
+      assert Filter.affected_shapes(filter, filter_update) == MapSet.new(["s1", "s2", "s3"])
+      assert_received {:wc_affected_shapes, %{"id" => "1", "number" => "10"}}
+      assert_received {:wc_affected_shapes, %{"id" => "2", "number" => "10"}}
+
+      for _ <- 1..4 do
+        receive do
+          {:wc_affected_shapes, _} -> :ok
+        after
+          0 -> :ok
+        end
+      end
+
+      # Struct literal omitting changed_columns must still detect a changed filtered column.
+      empty_changed_cols_update = %UpdatedRecord{
+        relation: {"public", "t1"},
+        old_record: %{"id" => "1", "number" => "10"},
+        record: %{"id" => "2", "number" => "10"}
+      }
+
+      assert Filter.affected_shapes(filter, empty_changed_cols_update) ==
+               MapSet.new(["s1", "s2", "s3"])
+
+      assert_received {:wc_affected_shapes, %{"id" => "1", "number" => "10"}}
+      assert_received {:wc_affected_shapes, %{"id" => "2", "number" => "10"}}
+
+      for _ <- 1..4 do
+        receive do
+          {:wc_affected_shapes, _} -> :ok
+        after
+          0 -> :ok
+        end
+      end
+
+      # Adding then removing a shape filtering on "number" restores single-pass eligibility.
+      shape_num = Shape.new!("t1", where: "number = 10", inspector: @inspector)
+      filter = Filter.add_shape(filter, "s_num", shape_num)
+
+      assert Filter.affected_shapes(filter, non_filter_update) ==
+               MapSet.new(["s1", "s3", "s_num"])
+
+      assert_received {:wc_affected_shapes, %{"id" => "1", "number" => "10"}}
+      assert_received {:wc_affected_shapes, %{"id" => "1", "number" => "20"}}
+
+      for _ <- 1..4 do
+        receive do
+          {:wc_affected_shapes, _} -> :ok
+        after
+          0 -> :ok
+        end
+      end
+
+      filter = Filter.remove_shape(filter, "s_num")
+      assert Filter.affected_shapes(filter, non_filter_update) == MapSet.new(["s1", "s3"])
+      assert_received {:wc_affected_shapes, %{"id" => "1", "number" => "20"}}
+      refute_received {:wc_affected_shapes, %{"id" => "1", "number" => "10"}}
+    end
+
+    test "route_update_exact/2 partitions both, move_in, and move_out shapes" do
+      shape_all = Shape.new!("t1", inspector: @inspector)
+      shape_eq_1 = Shape.new!("t1", where: "id = 1", inspector: @inspector)
+      shape_eq_2 = Shape.new!("t1", where: "id = 2", inspector: @inspector)
+      shape_gt = Shape.new!("t1", where: "id > 0", inspector: @inspector)
+
+      filter =
+        Filter.new()
+        |> Filter.add_shape("s_all", shape_all)
+        |> Filter.add_shape("s1", shape_eq_1)
+        |> Filter.add_shape("s2", shape_eq_2)
+        |> Filter.add_shape("s_gt", shape_gt)
+
+      non_filter_update = %UpdatedRecord{
+        relation: {"public", "t1"},
+        old_record: %{"id" => "1", "number" => "10"},
+        record: %{"id" => "1", "number" => "20"},
+        changed_columns: MapSet.new(["number"])
+      }
+
+      assert {{both, move_in, move_out}, true} =
+               Filter.route_update_exact(filter, non_filter_update)
+
+      assert both == MapSet.new(["s_all", "s1", "s_gt"])
+      assert move_in == MapSet.new()
+      assert move_out == MapSet.new()
+
+      crossing_update = %UpdatedRecord{
+        relation: {"public", "t1"},
+        old_record: %{"id" => "1", "number" => "10"},
+        record: %{"id" => "2", "number" => "10"},
+        changed_columns: MapSet.new(["id"])
+      }
+
+      assert {{both, move_in, move_out}, true} =
+               Filter.route_update_exact(filter, crossing_update)
+
+      assert both == MapSet.new(["s_all", "s_gt"])
+      assert move_in == MapSet.new(["s2"])
+      assert move_out == MapSet.new(["s1"])
+    end
+
+    test "WhereCondition skips filter.filter_other_shapes span when no unindexed shapes exist" do
+      shape_indexed = Shape.new!("t1", where: "id = 1", inspector: @inspector)
+      shape_other = Shape.new!("t1", where: "id > 0", inspector: @inspector)
+
+      filter = Filter.new() |> Filter.add_shape("s_indexed", shape_indexed)
+      test_pid = self()
+
+      Repatch.patch(
+        Electric.Telemetry.OpenTelemetry,
+        :with_child_span,
+        fn name, attrs, fun ->
+          send(test_pid, {:child_span, name})
+          Repatch.super(Electric.Telemetry.OpenTelemetry.with_child_span(name, attrs, fun))
+        end
+      )
+
+      non_matching = %NewRecord{
+        relation: {"public", "t1"},
+        record: %{"id" => "999", "number" => "10"}
+      }
+
+      # Root condition has no unindexed shapes, so filter.filter_other_shapes is skipped.
+      assert Filter.affected_shapes(filter, non_matching) == MapSet.new([])
+      refute_received {:child_span, "filter.filter_other_shapes"}
+
+      filter = Filter.add_shape(filter, "s_other", shape_other)
+      assert Filter.affected_shapes(filter, non_matching) == MapSet.new(["s_other"])
+      assert_received {:child_span, "filter.filter_other_shapes"}
     end
   end
 

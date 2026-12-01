@@ -23,6 +23,7 @@ defmodule Electric.Shapes.FilterStoredDepthTest do
     {:ok, where} = Parser.parse_and_validate_expression(query, refs: refs, max_depth: :infinity)
 
     shape = %{Shape.new!("employees", inspector: @inspector) | where: where}
+    assert {:ok, shape} = shape |> Jason.encode!() |> Jason.decode!() |> Shape.from_json_safe()
     filter = Filter.add_shape(Filter.new(), :shape, shape)
 
     assert %{where: %{eval: :parse_from_query}} = Filter.get_shape(filter, :shape)

@@ -1256,40 +1256,37 @@ defmodule Electric.ShapeCacheTest do
 
       test_pid = self()
 
-      # The consumer is registered as soon as it starts, but only learns its shape from the
-      # {:initialize_shape, ...} message ShapeCache sends after the start returns. Hold
-      # ShapeCache in between so a waiter can get in first.
+      # The consumer is registered as soon as it starts, and runs its shape initialization
+      # in `handle_continue/2` before handling mailbox messages. Hold `init_writer!/2` so a
+      # waiter's `:await_snapshot_start` call queues on the consumer while initialization is
+      # still in flight.
       Repatch.patch(
-        Electric.Shapes.DynamicConsumerSupervisor,
-        :start_shape_consumer,
+        Storage,
+        :init_writer!,
         [mode: :shared],
-        fn stack_id, config ->
-          {:ok, consumer_pid} =
-            Repatch.real(
-              Electric.Shapes.DynamicConsumerSupervisor.start_shape_consumer(stack_id, config)
-            )
-
-          send(test_pid, {:consumer_started, consumer_pid, self()})
+        fn storage, shape ->
+          send(test_pid, {:consumer_initializing, self()})
 
           receive do
-            :initialize_consumer -> {:ok, consumer_pid}
+            :finish_init -> Repatch.real(Storage.init_writer!(storage, shape))
           end
         end
       )
 
+      activate_mocks_for_descendant_procs(Electric.Shapes.Consumer)
+
       creation_task =
         Task.async(fn -> ShapeCache.get_or_create_shape_handle(@shape, ctx.stack_id) end)
 
-      assert_receive {:consumer_started, consumer_pid, shape_cache_pid}
-      {:ok, shape_handle} = ShapeCache.fetch_handle_by_shape(@shape, ctx.stack_id)
+      assert_receive {:consumer_initializing, consumer_pid}
+      {shape_handle, _} = Task.await(creation_task)
 
       wait_task =
         Task.async(fn -> ShapeCache.await_snapshot_start(shape_handle, ctx.stack_id) end)
 
-      await_for_consumer_to_have_waiters(consumer_pid)
-      send(shape_cache_pid, :initialize_consumer)
+      refute Task.yield(wait_task, 50)
+      send(consumer_pid, :finish_init)
 
-      assert {^shape_handle, _} = Task.await(creation_task)
       assert :started = Task.await(wait_task)
     end
 
@@ -1639,6 +1636,76 @@ defmodule Electric.ShapeCacheTest do
       assert warning =~ inner_handle
     end
 
+    test "initializes restored consumer before any replication event can be processed", ctx do
+      %{stack_id: stack_id} = ctx
+
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape, stack_id)
+      :started = ShapeCache.await_snapshot_start(shape_handle, stack_id)
+      :ok = ShapeDb.WriteBuffer.flush_sync(stack_id)
+
+      # Suspend the existing consumer so the next start restores it from storage with a
+      # known snapshot (`buffering?: false` once initialized).
+      consumer_pid = Shapes.ConsumerRegistry.whereis(stack_id, shape_handle)
+      ref = Process.monitor(consumer_pid)
+      :ok = Shapes.Consumer.stop(consumer_pid, ShapeCache.ShapeCleaner.consumer_suspend_reason())
+      assert_receive {:DOWN, ^ref, :process, ^consumer_pid, _}
+
+      test_pid = self()
+
+      Repatch.patch(
+        Shapes.DynamicConsumerSupervisor,
+        :start_shape_consumer,
+        [mode: :shared],
+        fn sid, config ->
+          {:ok, pid} =
+            Repatch.real(Shapes.DynamicConsumerSupervisor.start_shape_consumer(sid, config))
+
+          send(test_pid, {:restored_consumer_started, pid, self()})
+
+          receive do
+            :continue_start -> {:ok, pid}
+          end
+        end
+      )
+
+      Repatch.allow(self(), GenServer.whereis(ShapeCache.name(stack_id)))
+
+      restore_task =
+        Task.async(fn -> ShapeCache.start_consumer_for_handle(shape_handle, stack_id) end)
+
+      assert_receive {:restored_consumer_started, restored_pid, shape_cache_pid}
+
+      # Deliver a transaction fragment while ShapeCache is still inside start_shape_consumer.
+      # With handle_continue initialization, the consumer initializes before dequeuing this
+      # call and writes the transaction to storage instead of trapping it in `state.buffer`.
+      txn_fragment = %Changes.TransactionFragment{
+        xid: 100,
+        lsn: Electric.Postgres.Lsn.from_integer(100),
+        last_log_offset: LogOffset.new(100, 0),
+        has_begin?: true,
+        commit: %Changes.Commit{},
+        changes: [
+          %Changes.NewRecord{
+            relation: {"public", "items"},
+            record: %{"id" => "99", "value" => "raced"},
+            log_offset: LogOffset.new(100, 0),
+            key: ~s|"public"."items"/"99"|
+          }
+        ],
+        change_count: 1
+      }
+
+      trace_ctx = Electric.Telemetry.OpenTelemetry.get_current_context()
+      assert :ok = GenServer.call(restored_pid, {:handle_event, txn_fragment, trace_ctx})
+
+      send(shape_cache_pid, :continue_start)
+      assert {:ok, ^restored_pid} = Task.await(restore_task)
+
+      consumer_state = :sys.get_state(restored_pid)
+      assert consumer_state.buffer == []
+      assert consumer_state.latest_offset == LogOffset.new(100, 0)
+    end
+
     test "waits for a busy ShapeDb connection instead of crashing the ShapeCache", ctx do
       %{stack_id: stack_id} = ctx
 
@@ -1676,6 +1743,43 @@ defmodule Electric.ShapeCacheTest do
       end)
 
       assert Process.alive?(shape_cache_pid)
+    end
+
+    test "restores cold consumers in parallel without serializing through ShapeCache", ctx do
+      %{stack_id: stack_id} = ctx
+
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape, stack_id)
+      :started = ShapeCache.await_snapshot_start(shape_handle, stack_id)
+      :ok = ShapeDb.WriteBuffer.flush_sync(stack_id)
+
+      :ok =
+        Shapes.Consumer.stop(
+          stack_id,
+          shape_handle,
+          Electric.ShapeCache.ShapeCleaner.consumer_suspend_reason()
+        )
+
+      assert wait_until(fn -> is_nil(Shapes.ConsumerRegistry.whereis(stack_id, shape_handle)) end)
+
+      shape_cache_pid = GenServer.whereis(ShapeCache.name(stack_id))
+      :sys.suspend(shape_cache_pid)
+      on_exit(fn -> if Process.alive?(shape_cache_pid), do: :sys.resume(shape_cache_pid) end)
+
+      # Multiple concurrent restores must succeed even while ShapeCache is suspended
+      # and deduplicate onto a single consumer process without removing the shape.
+      tasks =
+        for _ <- 1..4 do
+          Task.async(fn -> ShapeCache.start_consumer_for_handle(shape_handle, stack_id) end)
+        end
+
+      results = Enum.map(tasks, &Task.await(&1, 2_000))
+      assert Enum.all?(results, &match?({:ok, pid} when is_pid(pid), &1))
+
+      pids = results |> Enum.map(fn {:ok, pid} -> pid end) |> Enum.uniq()
+      assert [consumer_pid] = pids
+      assert Process.alive?(consumer_pid)
+      assert Shapes.ConsumerRegistry.whereis(stack_id, shape_handle) == consumer_pid
+      assert ShapeStatus.has_shape_handle?(stack_id, shape_handle)
     end
   end
 

@@ -45,12 +45,22 @@ defmodule Electric.Schema do
   @spec from_column_info([Inspector.column_info()], [String.t(), ...] | nil) :: %{
           column_name() => schema()
         }
-  def from_column_info(column_info, included_columns \\ nil) do
-    column_info
-    |> Enum.filter(fn col ->
-      included_columns == nil or col.name in included_columns
+  def from_column_info(column_info, included_columns \\ nil)
+
+  def from_column_info(column_info, nil) do
+    Map.new(column_info, fn col -> {col.name, schema(col)} end)
+  end
+
+  def from_column_info(column_info, included_columns) do
+    included_set = MapSet.new(included_columns)
+
+    Enum.reduce(column_info, %{}, fn col, acc ->
+      if MapSet.member?(included_set, col.name) do
+        Map.put(acc, col.name, schema(col))
+      else
+        acc
+      end
     end)
-    |> Map.new(fn col -> {col.name, schema(col)} end)
   end
 
   @spec schema(Inspector.column_info()) :: schema()

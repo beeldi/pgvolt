@@ -83,7 +83,7 @@ defmodule Electric.Postgres.ReplicationClient do
       full_xid_source_positions?: false,
       provenance_anchor: nil,
       pending_provenance: nil,
-      provenance_task: nil,
+      provenance_fetch: nil,
       provenance_deadline: nil,
       provenance_request: nil,
       replay_before_lsn: 0,
@@ -97,6 +97,8 @@ defmodule Electric.Postgres.ReplicationClient do
       journal_base_path: nil,
       journal_backlog: :queue.new(),
       journal_backlog_rows: 0,
+      in_data_batch?: false,
+      pending_journal_sync: nil,
       pending_seen_wal: nil,
       retry_log_after: nil,
       idle_drain: nil
@@ -244,6 +246,7 @@ defmodule Electric.Postgres.ReplicationClient do
   @event_retry_delay 50
   @provenance_coalescing_delay 5
   @provenance_timeout 30_000
+  @provenance_retry_delay 500
 
   # Maximum time to spend retrying a crashed event handler before giving up.
   @max_event_retry_time 10 * 60_000
@@ -364,7 +367,11 @@ defmodule Electric.Postgres.ReplicationClient do
 
   @impl true
   def handle_disconnect(state) do
-    if state.provenance_task, do: Task.shutdown(state.provenance_task, :brutal_kill)
+    with {pid, monitor} <- state.provenance_fetch do
+      Process.demonitor(monitor, [:flush])
+      Process.exit(pid, :kill)
+    end
+
     # The drain finishes its bounded call: the write buffer runs it whether anyone waits or not.
     with {ref, _seen_data?} <- state.idle_drain, do: Process.demonitor(ref, [:flush])
     Electric.StackConfig.put(state.stack_id, :full_xid_source_positions_ready, false)
@@ -374,10 +381,12 @@ defmodule Electric.Postgres.ReplicationClient do
      %{
        state
        | provenance_anchor: nil,
-         provenance_task: nil,
+         provenance_fetch: nil,
          pending_provenance: nil,
          provenance_deadline: nil,
          provenance_request: nil,
+         in_data_batch?: false,
+         pending_journal_sync: nil,
          idle_drain: nil
      }}
   end
@@ -589,9 +598,13 @@ defmodule Electric.Postgres.ReplicationClient do
     end
   end
 
+  # The fetch runs in a monitored process that belongs to no supervisor, like the idle drain. A
+  # task under the stack's task supervisor waits for a start handshake that a loaded node can delay
+  # past its 5 second limit, then dies before it is monitored, and it stops with the shape
+  # processes, which the replication client outlives.
   def handle_info(
         {:fetch_provenance_anchor, reference},
-        %State{provenance_task: nil, provenance_request: reference} = state
+        %State{provenance_fetch: nil, provenance_request: reference} = state
       )
       when not is_nil(reference) do
     source =
@@ -604,29 +617,33 @@ defmodule Electric.Postgres.ReplicationClient do
         :database_oid
       ])
 
-    supervisor = Electric.ProcessRegistry.name(state.stack_id, Electric.StackTaskSupervisor)
+    client = self()
+    stack_id = state.stack_id
 
-    task =
-      Task.Supervisor.async_nolink(supervisor, fn ->
-        FullTransactionId.fetch_anchor!(
-          Electric.Connection.Manager.admin_pool(state.stack_id),
-          source
-        )
+    fetch =
+      spawn_monitor(fn ->
+        Logger.metadata(stack_id: stack_id)
+        pool = Electric.Connection.Manager.admin_pool(stack_id)
+        anchor = FullTransactionId.fetch_anchor!(pool, source)
+        send(client, {:provenance_anchor, reference, anchor})
       end)
 
-    {:noreply, %{state | provenance_task: task}}
+    {:noreply, %{state | provenance_fetch: fetch}}
   end
 
   def handle_info({:fetch_provenance_anchor, _reference}, state), do: {:noreply, state}
 
-  def handle_info({ref, anchor}, %State{provenance_task: %Task{ref: ref}} = state) do
-    Process.demonitor(ref, [:flush])
+  def handle_info(
+        {:provenance_anchor, reference, anchor},
+        %State{provenance_fetch: {_pid, monitor}, provenance_request: reference} = state
+      ) do
+    Process.demonitor(monitor, [:flush])
     pending = state.pending_provenance
 
     state = %{
       state
       | provenance_anchor: anchor,
-        provenance_task: nil,
+        provenance_fetch: nil,
         pending_provenance: nil,
         provenance_request: nil
     }
@@ -656,8 +673,13 @@ defmodule Electric.Postgres.ReplicationClient do
     end
   end
 
-  def handle_info({:DOWN, ref, :process, _pid, reason}, %State{provenance_task: %Task{ref: ref}}) do
-    {:disconnect, {:full_transaction_provenance_unavailable, reason}}
+  def handle_info({:provenance_anchor, _reference, _anchor}, state), do: {:noreply, state}
+
+  def handle_info(
+        {:DOWN, monitor, :process, _pid, reason},
+        %State{provenance_fetch: {_, monitor}} = state
+      ) do
+    retry_provenance(%{state | provenance_fetch: nil}, reason)
   end
 
   # StatusMonitor notification: stack became active — retry the pending event.
@@ -809,6 +831,21 @@ defmodule Electric.Postgres.ReplicationClient do
   # successful streaming start as soon as it receives the first replication message from
   # Postgres.
   @impl true
+  def handle_data_batch_start(%State{} = state) do
+    %{state | in_data_batch?: true}
+  end
+
+  @impl true
+  def handle_data_batch_end(%State{} = state) do
+    state = %{state | in_data_batch?: false}
+
+    case flush_pending_journal_sync(state) do
+      {[], state} -> {:noreply, state}
+      {acks, state} -> {:noreply, acks, state}
+    end
+  end
+
+  @impl true
   @spec handle_data(binary(), State.t()) ::
           {:noreply, State.t()}
           | {:noreply, list(binary()), State.t()}
@@ -856,6 +893,10 @@ defmodule Electric.Postgres.ReplicationClient do
       "Primary Keepalive: wal_end=#{wal_end} (#{Lsn.from_integer(wal_end)}) reply=#{reply}"
     end)
 
+    # Flush any group-committed journal appends before answering a keepalive or advancing
+    # idle WAL boundaries so flushed_wal/received_wal reflect everything already decoded.
+    {pre_acks, state} = flush_pending_journal_sync(state)
+
     in_transaction? = MessageConverter.in_transaction?(state.message_converter)
 
     # Publish the server's latest WAL position to consumers with materializer
@@ -876,11 +917,11 @@ defmodule Electric.Postgres.ReplicationClient do
         {:noreply, [encode_standby_status_update(state)], state}
 
       0 when in_transaction? ->
-        {:noreply, [], state}
+        {:noreply, pre_acks, state}
 
       0 ->
         state = update_stored_wals(state, max(wal_end - 1, 0))
-        {:noreply, [], state}
+        {:noreply, pre_acks, state}
     end
   end
 
@@ -965,6 +1006,7 @@ defmodule Electric.Postgres.ReplicationClient do
   end
 
   defp refresh_provenance(pending, state) do
+    {acks, state} = flush_pending_journal_sync(state)
     now = System.monotonic_time(:millisecond)
     deadline = state.provenance_deadline || now + @provenance_timeout
 
@@ -977,7 +1019,7 @@ defmodule Electric.Postgres.ReplicationClient do
         @provenance_coalescing_delay
       )
 
-      {:noreply_and_pause, [],
+      {:noreply_and_pause, acks,
        pause_socket(%{
          state
          | pending_provenance: pending,
@@ -986,6 +1028,23 @@ defmodule Electric.Postgres.ReplicationClient do
        })}
     else
       {:disconnect, {:full_transaction_provenance_unavailable, :retained_interval_not_caught_up}}
+    end
+  end
+
+  # The fetch only reads and the socket stays paused on the pending message, so a fetch that fails,
+  # on a pool checkout timeout or a query error, runs again until the refresh deadline instead of
+  # restarting replication and every shape with it.
+  defp retry_provenance(%State{provenance_deadline: deadline} = state, reason) do
+    if is_integer(deadline) and System.monotonic_time(:millisecond) < deadline do
+      Logger.warning(
+        "Fetching the full transaction provenance anchor again after: #{inspect(reason)}"
+      )
+
+      reference = make_ref()
+      Process.send_after(self(), {:fetch_provenance_anchor, reference}, @provenance_retry_delay)
+      {:noreply, %{state | provenance_request: reference}}
+    else
+      {:disconnect, {:full_transaction_provenance_unavailable, reason}}
     end
   end
 
@@ -1025,8 +1084,9 @@ defmodule Electric.Postgres.ReplicationClient do
     # resume: queue behind the replay so WAL order is preserved, and stay paused. In
     # journal mode the event is journaled (and a commit acked) before it queues.
     {acks, state} = journal_ingest(event, state)
+    {flushed_acks, state} = flush_pending_journal_sync(state)
     state = %{state | replay: :queue.in({event, @max_event_retry_time}, replay)}
-    {:noreply_and_pause, acks, pause_socket(state)}
+    {:noreply_and_pause, merge_acks(acks, flushed_acks), pause_socket(state)}
   end
 
   # Ack-after-journal: journal + ack at decode time, then dispatch within the window or
@@ -1044,7 +1104,8 @@ defmodule Electric.Postgres.ReplicationClient do
             journal_flow_control(acks, state)
 
           {:retry_scheduled, state} ->
-            {:noreply_and_pause, acks, pause_socket(state)}
+            {flushed_acks, state} = flush_pending_journal_sync(state)
+            {:noreply_and_pause, merge_acks(acks, flushed_acks), pause_socket(state)}
         end
 
       true ->
@@ -1091,12 +1152,65 @@ defmodule Electric.Postgres.ReplicationClient do
   end
 
   defp journal_flow_control(acks, %State{journal_backlog_rows: rows} = state)
-       when rows >= @journal_backlog_max_rows,
-       do: {:noreply_and_pause, acks, pause_socket(state)}
+       when rows >= @journal_backlog_max_rows do
+    {flushed_acks, state} = flush_pending_journal_sync(state)
+    {:noreply_and_pause, merge_acks(acks, flushed_acks), pause_socket(state)}
+  end
 
   defp journal_flow_control(acks, state), do: {:noreply, acks, state}
 
   defp journal_ingest(_event, %State{ack_after_journal?: false} = state), do: {[], state}
+
+  # Inside a ReplicationConnection copy batch, defer datasync and slot ack until
+  # `handle_data_batch_end/1` (or an earlier pause/keepalive boundary) so multiple commits
+  # delivered in one socket read share a single pwrite, datasync, and StandbyStatusUpdate.
+  defp journal_ingest(event, %State{in_data_batch?: true} = state) do
+    state = ensure_journal(state)
+
+    # If the live generation already crossed its roll threshold on a pending commit and the
+    # next event starts a non-commit frame (a relation or the next transaction's fragment),
+    # seal and roll at that commit boundary before appending so the closed generation ends
+    # cleanly on a commit.
+    {pre_acks, state} =
+      case {state.pending_journal_sync, commit_event?(event)} do
+        {{:commit, _tx_offset, false}, false} ->
+          if TxnJournal.needs_roll?(state.journal) do
+            flush_pending_journal_sync(state)
+          else
+            {[], state}
+          end
+
+        _ ->
+          {[], state}
+      end
+
+    journal = TxnJournal.append_event!(state.journal, event)
+
+    pending =
+      case {event, state.pending_journal_sync} do
+        {%TransactionFragment{commit: commit, last_log_offset: last}, {:commit, prev_tx, _}}
+        when commit != nil ->
+          {:commit, max(prev_tx, last.tx_offset), false}
+
+        {%TransactionFragment{commit: commit, last_log_offset: last}, _}
+        when commit != nil ->
+          {:commit, last.tx_offset, false}
+
+        {%Relation{}, {:commit, prev_tx, _}} ->
+          {:commit, prev_tx, true}
+
+        {%Relation{}, _} ->
+          :relation
+
+        {_, {:commit, prev_tx, _}} ->
+          {:commit, prev_tx, true}
+
+        {_, prev} ->
+          prev
+      end
+
+    {pre_acks, %{state | journal: journal, pending_journal_sync: pending}}
+  end
 
   defp journal_ingest(event, state) do
     state = ensure_journal(state)
@@ -1127,6 +1241,37 @@ defmodule Electric.Postgres.ReplicationClient do
         {[], %{state | journal: journal}}
     end
   end
+
+  defp commit_event?(%TransactionFragment{commit: commit}) when commit != nil, do: true
+  defp commit_event?(_event), do: false
+
+  defp flush_pending_journal_sync(%State{pending_journal_sync: nil} = state), do: {[], state}
+
+  defp flush_pending_journal_sync(%State{pending_journal_sync: :relation} = state) do
+    journal = TxnJournal.sync!(state.journal)
+    {[], %{state | journal: journal, pending_journal_sync: nil}}
+  end
+
+  defp flush_pending_journal_sync(
+         %State{pending_journal_sync: {:commit, tx_offset, trailing_non_commit?}} = state
+       ) do
+    journal =
+      TxnJournal.sync!(state.journal, tx_offset, allow_roll?: not trailing_non_commit?)
+
+    state = %{
+      state
+      | journal: journal,
+        pending_journal_sync: nil,
+        flushed_wal: max(state.flushed_wal, tx_offset),
+        received_wal: max(state.received_wal, tx_offset)
+    }
+
+    {[encode_standby_status_update(state)], state}
+  end
+
+  # Standby status updates are cumulative, so a newer flush ack supersedes any earlier one.
+  defp merge_acks(pre_acks, []), do: pre_acks
+  defp merge_acks(_pre_acks, flushed_acks), do: flushed_acks
 
   # Whether the storage can host a journal is fixed for the life of this process, so it is
   # settled here rather than at the first dispatched event. Deciding it lazily left a window --

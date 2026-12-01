@@ -5,9 +5,15 @@ defmodule Electric.ShapeCache.PureFileStorage.Snapshot do
   alias Electric.ShapeCache.Storage
 
   import Electric.ShapeCache.PureFileStorage,
-    only: [discard_shape_after_data_loss!: 2, safely_open_file!: 4, snapshot_chunk_final?: 2]
+    only: [
+      cached_snapshot_chunk_final?: 2,
+      discard_shape_after_data_loss!: 2,
+      safely_open_file!: 4,
+      snapshot_chunk_final?: 2
+    ]
 
   @write_buffer_size 64 * 1024
+  @read_block_bytes 65_536
 
   @doc """
   Write the stream of pre-formatted JSON lines of the initial query into the snapshot files.
@@ -119,6 +125,95 @@ defmodule Electric.ShapeCache.PureFileStorage.Snapshot do
   def stream_chunk_lines(%ST{} = opts, chunk_num) do
     path = chunk_file_path(opts, chunk_num)
 
+    if cached_snapshot_chunk_final?(opts, chunk_num) do
+      stream_final_chunk_lines(opts, chunk_num, path)
+    else
+      stream_live_chunk_lines(opts, chunk_num, path)
+    end
+  end
+
+  # Finalized snapshot chunks are immutable on disk: read 64 KiB binary blocks via `:file.read/2`
+  # and split lines in BEAM memory instead of one `IO.binread(:line)` call per row, while keeping
+  # the exact missing-EOT data-loss classification (including one re-read after checking
+  # `snapshot_chunk_final?/2` on unexpected EOF).
+  defp stream_final_chunk_lines(opts, chunk_num, path) do
+    Stream.resource(
+      fn ->
+        case safely_open_file!(
+               opts,
+               path,
+               [:raw, :read],
+               &wait_and_open(&1, &2, opts.snapshot_file_timeout)
+             ) do
+          {:ok, file} -> {file, "", false}
+          {:halt, :data_removed} -> :halt
+        end
+      end,
+      fn
+        :halt ->
+          {:halt, []}
+
+        {:done, file} ->
+          {:halt, {file, "", false}}
+
+        {file, incomplete, rechecked_final?} ->
+          case :file.read(file, @read_block_bytes) do
+            {:ok, chunk} ->
+              data = if incomplete == "", do: chunk, else: incomplete <> chunk
+
+              case split_snapshot_block(data) do
+                {:eot, lines} -> {lines, {:done, file}}
+                {:more, lines, rest} -> {lines, {file, rest, rechecked_final?}}
+              end
+
+            :eof ->
+              cond do
+                match?(<<4, _::binary>>, incomplete) ->
+                  {:halt, {file, "", rechecked_final?}}
+
+                not rechecked_final? and snapshot_chunk_final?(opts, chunk_num) ->
+                  {[], {file, incomplete, true}}
+
+                true ->
+                  discard_shape_after_data_loss!(
+                    opts,
+                    "Snapshot chunk #{inspect(path)} is complete but ends without its " <>
+                      "end-of-transmission marker; the storage has lost durable data"
+                  )
+              end
+
+            {:error, reason} ->
+              raise Storage.Error,
+                message: "failed to read #{inspect(path)}: #{inspect(reason)}"
+          end
+      end,
+      fn
+        [] -> :ok
+        {:done, file} -> File.close(file)
+        {file, _incomplete, _rechecked_final?} -> File.close(file)
+      end
+    )
+  end
+
+  defp split_snapshot_block(data) do
+    parts = :binary.split(data, "\n", [:global])
+    extract_snapshot_lines(parts, [])
+  end
+
+  defp extract_snapshot_lines([<<4, _::binary>>], acc), do: {:eot, Enum.reverse(acc)}
+  defp extract_snapshot_lines([rest], acc), do: {:more, Enum.reverse(acc), rest}
+
+  defp extract_snapshot_lines([line | rest], acc) do
+    stripped =
+      case byte_size(line) do
+        0 -> ""
+        size -> binary_slice(line, 0, size - 1)
+      end
+
+    extract_snapshot_lines(rest, [stripped | acc])
+  end
+
+  defp stream_live_chunk_lines(opts, chunk_num, path) do
     Stream.resource(
       fn ->
         case safely_open_file!(

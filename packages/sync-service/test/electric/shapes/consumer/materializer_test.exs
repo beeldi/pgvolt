@@ -1907,4 +1907,92 @@ defmodule Electric.Shapes.Consumer.MaterializerTest do
       assert reason in [:shutdown, :noproc]
     end
   end
+
+  describe "ETS cache dirty tracking and binary detachment" do
+    test "skips rewriting link_values ETS when a commit does not change the materialized value set",
+         ctx do
+      ctx = with_materializer(ctx)
+      table = Materializer.link_values_table_name(ctx.stack_id)
+
+      Materializer.new_changes(ctx, [%Changes.NewRecord{key: "1", record: %{"value" => "10"}}])
+      assert Materializer.get_link_values(ctx) == MapSet.new([10])
+
+      # Overwrite the ETS cache with a sentinel; commits that keep the key set
+      # identical must not rewrite the ETS entry.
+      :ets.insert(table, {ctx.shape_handle, :sentinel})
+
+      # Inserting a second row with the same value bumps count 1 -> 2, key set unchanged.
+      Materializer.new_changes(ctx, [%Changes.NewRecord{key: "2", record: %{"value" => "10"}}])
+      assert :ets.lookup(table, ctx.shape_handle) == [{ctx.shape_handle, :sentinel}]
+
+      # Updating row 2 with the same value keeps the key set unchanged.
+      Materializer.new_changes(ctx, [
+        %Changes.UpdatedRecord{
+          key: "2",
+          old_record: %{"value" => "10"},
+          record: %{"value" => "10"}
+        }
+      ])
+
+      assert :ets.lookup(table, ctx.shape_handle) == [{ctx.shape_handle, :sentinel}]
+
+      # Deleting row 2 drops count 2 -> 1, key set still {10}.
+      Materializer.new_changes(ctx, [%Changes.DeletedRecord{key: "2"}])
+      assert :ets.lookup(table, ctx.shape_handle) == [{ctx.shape_handle, :sentinel}]
+
+      # Adding a genuinely new value dirties the key set and refreshes ETS.
+      Materializer.new_changes(ctx, [%Changes.NewRecord{key: "3", record: %{"value" => "20"}}])
+      assert Materializer.get_link_values(ctx) == MapSet.new([10, 20])
+
+      # Deleting the last row holding value 20 dirties the key set and refreshes ETS.
+      :ets.insert(table, {ctx.shape_handle, :sentinel})
+      Materializer.new_changes(ctx, [%Changes.DeletedRecord{key: "3"}])
+      assert Materializer.get_link_values(ctx) == MapSet.new([10])
+    end
+
+    test "detaches retained sub-binaries from large source binaries in materializer state", ctx do
+      ctx = with_materializer(ctx, columns: ["value"], materialized_type: {:array, :text})
+
+      big_insert = :binary.copy("a", 4096)
+      key = :binary.part(big_insert, 0, 80)
+      val = :binary.part(big_insert, 100, 80)
+      tag = :binary.part(big_insert, 200, 80)
+      assert :binary.referenced_byte_size(key) == 4096
+      assert :binary.referenced_byte_size(val) == 4096
+      assert :binary.referenced_byte_size(tag) == 4096
+
+      Materializer.new_changes(ctx, [
+        %Changes.NewRecord{key: key, record: %{"value" => val}, move_tags: [tag]}
+      ])
+
+      state = :sys.get_state(Materializer.whereis(ctx))
+      [{stored_key, entry}] = Map.to_list(state.index)
+      assert :binary.referenced_byte_size(stored_key) < 256
+      assert :binary.referenced_byte_size(entry.value) < 256
+      assert :binary.referenced_byte_size(entry.original_string) < 256
+      assert Enum.all?(entry.tags, &(:binary.referenced_byte_size(&1) < 256))
+
+      big_update = :binary.copy("b", 4096)
+      new_val = :binary.part(big_update, 100, 80)
+      new_tag = :binary.part(big_update, 200, 80)
+      assert :binary.referenced_byte_size(new_val) == 4096
+      assert :binary.referenced_byte_size(new_tag) == 4096
+
+      Materializer.new_changes(ctx, [
+        %Changes.UpdatedRecord{
+          key: key,
+          old_record: %{"value" => val},
+          record: %{"value" => new_val},
+          move_tags: [new_tag]
+        }
+      ])
+
+      state = :sys.get_state(Materializer.whereis(ctx))
+      [{stored_key, entry}] = Map.to_list(state.index)
+      assert :binary.referenced_byte_size(stored_key) < 256
+      assert :binary.referenced_byte_size(entry.value) < 256
+      assert :binary.referenced_byte_size(entry.original_string) < 256
+      assert Enum.all?(entry.tags, &(:binary.referenced_byte_size(&1) < 256))
+    end
+  end
 end

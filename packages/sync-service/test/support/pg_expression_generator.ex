@@ -11,7 +11,11 @@ defmodule Support.PgExpressionGenerator do
   defp bool_gen, do: member_of(["TRUE", "FALSE"])
 
   defp int_gen, do: integer() |> map(&Integer.to_string/1)
-  defp double_gen, do: float(min: -1.0e6, max: 1.0e6) |> map(&Float.to_string/1)
+
+  defp double_gen do
+    map(float(min: -1.0e6, max: 1.0e6), &:erlang.float_to_binary(&1, scientific: 14))
+  end
+
   defp numeric_gen, do: one_of([int_gen(), double_gen()])
 
   defp str_gen,

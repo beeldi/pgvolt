@@ -120,6 +120,18 @@ You can use `AND` and `OR` to group multiple conditions, e.g.:
 Where clauses have the following constraints:
 
 1. can't use non-deterministic SQL functions like `count()` or `now()`
+2. new shapes return HTTP 400 for numeric literals with more than 15 significant digits and
+   for implicit conversions of bigint literals outside ±2^53 to numeric or floating point.
+   In the normal double range, a `numeric` row value with up to 15 significant digits compares
+   exactly against an accepted numeric literal. Longer row values round to the nearest double
+   as upstream does, so they can compare equal to a literal that differs past the 15th digit.
+   Numeric arithmetic uses binary floating point and can differ from Postgres decimal arithmetic.
+3. text ordering (`<`, `<=`, `>`, `>=`, `BETWEEN`, `greatest()` and `least()`) requires
+   byte order. Electric accepts `C` and `POSIX`, as well as `C.UTF-8` and `C.utf8` with
+   the libc or builtin provider. Add `COLLATE "C"` to a column that uses locale ordering.
+   Subset filters execute in Postgres and can still use unpinned text ordering.
+
+Existing shapes affected by the numeric or text ordering checks can resume with their current handle.
 
 #### Subqueries
 

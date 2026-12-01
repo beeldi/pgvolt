@@ -75,8 +75,7 @@ defmodule ElectricTelemetry.ApplicationTelemetry do
           :run_queue_lengths,
           :garbage_collection,
           :reductions,
-          :process_memory,
-          :process_bin_memory,
+          :process_memory_stats,
           :ets_memory,
           :get_system_load_average,
           :get_system_memory_usage
@@ -184,8 +183,28 @@ defmodule ElectricTelemetry.ApplicationTelemetry do
     })
   end
 
+  def process_memory_stats(%{intervals_and_thresholds: %{top_process_limit: process_limit}}) do
+    %{memory: memory_groups, bin_memory: bin_memory_groups} =
+      ElectricTelemetry.Processes.top_memory_and_bin_memory_by_type(process_limit)
+
+    emit_process_memory(memory_groups)
+    emit_process_bin_memory(bin_memory_groups)
+  end
+
   def process_memory(%{intervals_and_thresholds: %{top_process_limit: process_limit}}) do
-    for map <- ElectricTelemetry.Processes.top_memory_by_type(process_limit) do
+    process_limit
+    |> ElectricTelemetry.Processes.top_memory_by_type()
+    |> emit_process_memory()
+  end
+
+  def process_bin_memory(%{intervals_and_thresholds: %{top_process_limit: process_limit}}) do
+    process_limit
+    |> ElectricTelemetry.Processes.top_bin_memory_by_type()
+    |> emit_process_bin_memory()
+  end
+
+  defp emit_process_memory(groups) do
+    for map <- groups do
       :telemetry.execute(
         [:process, :memory],
         %{total: map.proc_mem},
@@ -194,8 +213,8 @@ defmodule ElectricTelemetry.ApplicationTelemetry do
     end
   end
 
-  def process_bin_memory(%{intervals_and_thresholds: %{top_process_limit: process_limit}}) do
-    for map <- ElectricTelemetry.Processes.top_bin_memory_by_type(process_limit) do
+  defp emit_process_bin_memory(groups) do
+    for map <- groups do
       :telemetry.execute(
         [:process, :bin_memory],
         %{
@@ -409,8 +428,8 @@ defmodule ElectricTelemetry.ApplicationTelemetry do
     Map.merge(mem_stats, swap_stats(:os.type(), system_memory))
   end
 
-  defp resident_memory(%{available_memory: available_memory}) do
-    %{resident_memory: available_memory}
+  defp resident_memory(%{available_memory: available_memory, system_total_memory: total}) do
+    %{resident_memory: total - available_memory}
   end
 
   defp resident_memory(%{

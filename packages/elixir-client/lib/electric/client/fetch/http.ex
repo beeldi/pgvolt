@@ -77,8 +77,10 @@ defmodule Electric.Client.Fetch.HTTP do
 
   Transient failures are retried with exponential backoff and full jitter, up to 32 seconds
   between attempts. If the server's response carries a `Retry-After` header (delta-seconds or
-  an HTTP-date) the client waits at least that long, up to a limit of one hour. A response
-  without the header, or with one the client can't read, keeps the client's own backoff.
+  an HTTP-date) the client waits at least that long (up to a limit of one hour) plus bounded
+  positive jitter (up to 10% of the requested delay, capped at 5 seconds) so clients receiving
+  the same header do not retry in lockstep. A response without the header, or with one the
+  client can't read, keeps the client's own backoff.
 
   ## Options
 
@@ -106,6 +108,8 @@ defmodule Electric.Client.Fetch.HTTP do
   end
 
   @body_over_limit :electric_body_over_limit
+  @body_chunks :electric_body_chunks
+  @body_size :electric_body_size
 
   @impl Electric.Client.Fetch
   def validate_opts(opts) do
@@ -170,15 +174,15 @@ defmodule Electric.Client.Fetch.HTTP do
   defp limit_response_size(%Req.Request{} = request, max_bytes) do
     request = Req.merge(request, into: &collect_body(&1, &2, max_bytes))
 
-    %{
-      request
-      | response_steps:
-          Keyword.replace!(
-            request.response_steps,
-            :decompress_body,
-            &decompress_body_within_limit(&1, max_bytes)
-          )
-    }
+    request
+    |> Req.Request.prepend_response_steps(finalize_body: &finalize_body(&1, max_bytes))
+    |> Map.update!(:response_steps, fn steps ->
+      Keyword.replace!(
+        steps,
+        :decompress_body,
+        &decompress_body_within_limit(&1, max_bytes)
+      )
+    end)
     |> accept_gzip()
   end
 
@@ -191,25 +195,58 @@ defmodule Electric.Client.Fetch.HTTP do
   end
 
   defp collect_body({:data, data}, {request, response}, max_bytes) do
-    body = response.body <> data
+    new_size = Req.Response.get_private(response, @body_size, 0) + byte_size(data)
 
-    if byte_size(body) > max_bytes do
-      {:halt, {request, Req.Response.put_private(%{response | body: ""}, @body_over_limit, true)}}
+    if new_size > max_bytes do
+      response =
+        %{response | body: ""}
+        |> Req.Response.put_private(@body_over_limit, true)
+        |> Map.update!(:private, &Map.drop(&1, [@body_chunks, @body_size]))
+
+      {:halt, {request, response}}
     else
-      {:cont, {request, %{response | body: body}}}
+      chunks = [data | Req.Response.get_private(response, @body_chunks, [])]
+
+      response =
+        response
+        |> Req.Response.put_private(@body_chunks, chunks)
+        |> Req.Response.put_private(@body_size, new_size)
+
+      {:cont, {request, response}}
     end
   end
 
-  defp decompress_body_within_limit({request, response}, max_bytes) do
+  defp finalize_body({request, response}, max_bytes) do
     cond do
       Req.Response.get_private(response, @body_over_limit, false) ->
         {request, %ResponseTooLargeError{max_bytes: max_bytes}}
 
-      gzip_encoded?(request, response) and is_binary(response.body) and response.body != "" ->
-        inflate_response(request, response, max_bytes)
+      Map.has_key?(response.private, @body_chunks) ->
+        body =
+          response.private
+          |> Map.fetch!(@body_chunks)
+          |> Enum.reverse()
+          |> IO.iodata_to_binary()
+
+        private = Map.drop(response.private, [@body_chunks, @body_size])
+        {request, %{response | body: body, private: private}}
 
       true ->
         {request, response}
+    end
+  end
+
+  defp decompress_body_within_limit({request, response}, max_bytes) do
+    case finalize_body({request, response}, max_bytes) do
+      {request, %ResponseTooLargeError{} = error} ->
+        {request, error}
+
+      {request, response} ->
+        if gzip_encoded?(request, response) and is_binary(response.body) and response.body != "" do
+          inflate_response(request, response, max_bytes)
+        else
+          {request, response}
+        end
     end
   end
 
@@ -379,14 +416,30 @@ defmodule Electric.Client.Fetch.HTTP do
   defp retry_count(%Req.Request{} = request),
     do: Req.Request.get_private(request, :req_retry_count, 0)
 
-  # The server's `Retry-After` is a floor under the client's own backoff.
+  # Positive jitter added when the server sends `Retry-After`: up to 10% of the
+  # requested delay, capped at 5 seconds.
+  @retry_after_jitter_max_ms 5_000
+
+  # The server's `Retry-After` is a floor under the client's own backoff, with bounded
+  # positive jitter on top so clients receiving the same header do not retry in lockstep.
   defp request_delay(%Req.Request{} = request, response_or_error, retry_delay_fun) do
     backoff_ms =
       request
       |> retry_count()
       |> then(retry_delay_fun)
 
-    max(retry_after_ms(response_or_error), backoff_ms)
+    server_ms =
+      case retry_after_ms(response_or_error) do
+        0 -> 0
+        ms -> ms + retry_after_jitter_ms(ms)
+      end
+
+    max(server_ms, backoff_ms)
+  end
+
+  defp retry_after_jitter_ms(retry_after_ms) do
+    max_jitter = min(div(retry_after_ms, 10), @retry_after_jitter_max_ms)
+    if max_jitter > 0, do: :rand.uniform(max_jitter + 1) - 1, else: 0
   end
 
   # A server asking for more, or sending a date far ahead, must not park the client for days.
@@ -459,7 +512,7 @@ defmodule Electric.Client.Fetch.HTTP do
     # Full jitter strategy (AWS recommended), minimum 1ms:
     #   random_between(1, min(cap, base * 2^n))
     # See: https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/
-    delay = min(32_000, Integer.pow(2, n) * 1000)
+    delay = min(32_000, Integer.pow(2, min(n, 6)) * 1000)
     :rand.uniform(delay)
   end
 

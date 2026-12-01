@@ -69,7 +69,12 @@ defmodule Electric.Replication.Eval.Expr do
     refs =
       Map.new(refs, fn [k, v] -> {k, type_from_json_safe(v)} end)
 
-    Parser.parse_and_validate_expression(query, refs: refs, sublink_queries: sublink_queries)
+    Parser.parse_and_validate_expression(query,
+      refs: refs,
+      sublink_queries: sublink_queries,
+      validate_live?: false,
+      max_depth: :infinity
+    )
   end
 
   def from_json_safe(_, _),

@@ -1324,6 +1324,198 @@ defmodule Electric.ShapeCache.PureFileStorage.HardKillRecoveryTest do
     assert LogOffset.new(2, 0) == read_term(metadata_file(ctx, "last_written_txn_offset"))
   end
 
+  describe "storage I/O optimizations" do
+    test "update_global_persistence_information does not redundantly rewrite last_written_txn_offset.bin",
+         ctx do
+      opts = start_stack(ctx)
+      writer = PureFileStorage.init_writer!(opts, @shape)
+      PureFileStorage.set_pg_snapshot(%{xmin: 100}, opts)
+      PureFileStorage.mark_snapshot_as_started(opts)
+      PureFileStorage.make_new_snapshot!([], opts)
+
+      record_metadata_writes()
+
+      writer =
+        writer
+        |> then(
+          &PureFileStorage.append_fragment_to_log!(
+            [{LogOffset.new(1, 0), "k1", :insert, log_entry("k1")}],
+            &1
+          )
+        )
+        |> then(&PureFileStorage.signal_txn_commit!(1, &1))
+
+      PureFileStorage.terminate(writer)
+
+      assert length(metadata_writes("last_written_txn_offset.bin.tmp")) == 1
+      assert length(metadata_writes("last_persisted_txn_offset.bin.tmp")) == 1
+    end
+
+    test "chunk_file is opened without :sync and datasynced during sync_written before the durable claim",
+         ctx do
+      opts = start_stack(ctx)
+      chunk_path = chunk_file_path(ctx)
+      parent = self()
+
+      Repatch.patch(File, :open!, [mode: :local], fn path, modes ->
+        if path == chunk_path do
+          send(parent, {:chunk_open_modes, modes})
+        end
+
+        Repatch.real(File.open!(path, modes))
+      end)
+
+      record_syncs(ctx)
+
+      writer = PureFileStorage.init_writer!(opts, @shape)
+      PureFileStorage.set_pg_snapshot(%{xmin: 100}, opts)
+      PureFileStorage.mark_snapshot_as_started(opts)
+      PureFileStorage.make_new_snapshot!([], opts)
+
+      writer =
+        writer
+        |> then(
+          &PureFileStorage.append_fragment_to_log!(
+            [{LogOffset.new(1, 0), "k1", :insert, log_entry("k1")}],
+            &1
+          )
+        )
+        |> then(&PureFileStorage.signal_txn_commit!(1, &1))
+
+      assert_receive {:chunk_open_modes, modes}
+      refute :sync in modes
+
+      # Chunk index was datasynced before the durable claim became visible.
+      syncs = recorded_syncs()
+      assert Enum.any?(syncs, &match?({{:file, ^chunk_path}, _}, &1))
+
+      PureFileStorage.terminate(writer)
+    end
+
+    test "finalized snapshot chunks block-stream via :file.read without IO.binread(:line) and keep missing-EOT data loss",
+         ctx do
+      opts = start_stack(ctx)
+      writer = PureFileStorage.init_writer!(opts, @shape)
+      PureFileStorage.set_pg_snapshot(%{xmin: 100}, opts)
+      PureFileStorage.mark_snapshot_as_started(opts)
+
+      big_line = ~s|{"id":"big","pad":"#{String.duplicate("a", 70_000)}"}|
+      expected = [~s|{"id":"1"}|, big_line, ~s|{"id":"2"}|]
+      PureFileStorage.make_new_snapshot!(expected, opts)
+
+      parent = self()
+
+      tracer =
+        spawn_link(fn ->
+          loop = fn loop, binreads, block_reads ->
+            receive do
+              {:trace, _, :call, {IO, :binread, [_, :line]}} ->
+                loop.(loop, binreads + 1, block_reads)
+
+              {:trace, _, :call, {:file, :read, [_, 65_536]}} ->
+                loop.(loop, binreads, block_reads + 1)
+
+              :done ->
+                send(parent, {:snap_counts, binreads, block_reads})
+            end
+          end
+
+          loop.(loop, 0, 0)
+        end)
+
+      :erlang.trace(self(), true, [:call, {:tracer, tracer}])
+      :erlang.trace_pattern({IO, :binread, 2}, true, [:local])
+      :erlang.trace_pattern({:file, :read, 2}, true, [:local])
+
+      try do
+        assert PureFileStorage.Snapshot.stream_chunk_lines(opts, 0) |> Enum.to_list() == expected
+      after
+        :erlang.trace(self(), false, [:call])
+        :erlang.trace_pattern({IO, :binread, 2}, false, [:local])
+        :erlang.trace_pattern({:file, :read, 2}, false, [:local])
+      end
+
+      send(tracer, :done)
+      assert_receive {:snap_counts, binreads, block_reads}
+      assert binreads == 0
+      assert block_reads >= 2
+
+      # Missing EOT on a finalized chunk still reports data loss immediately.
+      snap_path = PureFileStorage.Snapshot.chunk_file_path(opts, 0)
+      raw = File.read!(snap_path)
+      File.write!(snap_path, binary_part(raw, 0, byte_size(raw) - 1))
+
+      error =
+        assert_raise Electric.ShapeCache.Storage.Error, fn ->
+          PureFileStorage.Snapshot.stream_chunk_lines(opts, 0) |> Enum.to_list()
+        end
+
+      assert error.kind == :data_loss
+      assert error.message =~ "end-of-transmission marker"
+
+      PureFileStorage.terminate(writer)
+    end
+
+    test "compaction write_log_file opens raw delayed_write and tail reads use 64 KiB blocks",
+         ctx do
+      path = Path.join(ctx.tmp_dir, "compacted.log")
+      parent = self()
+
+      Repatch.patch(File, :open!, [mode: :local], fn opened_path, modes ->
+        if opened_path == path do
+          send(parent, {:log_write_modes, modes})
+        end
+
+        Repatch.real(File.open!(opened_path, modes))
+      end)
+
+      payload = ~s|{"pad":"#{String.duplicate("z", 20_000)}"}|
+
+      PureFileStorage.LogFile.write_log_file(
+        [{LogOffset.new(1, 0), "k1", :insert, payload}],
+        path
+      )
+
+      assert_receive {:log_write_modes, modes}
+      assert :raw in modes
+      assert :delayed_write in modes
+
+      tracer =
+        spawn_link(fn ->
+          loop = fn loop, sizes ->
+            receive do
+              {:trace, _, :call, {:file, :read, [_, size]}} -> loop.(loop, [size | sizes])
+              :done -> send(parent, {:tail_read_sizes, Enum.reverse(sizes)})
+            end
+          end
+
+          loop.(loop, [])
+        end)
+
+      :erlang.trace(self(), true, [:call, {:tracer, tracer}])
+      :erlang.trace_pattern({:file, :read, 2}, true, [:local])
+
+      try do
+        assert PureFileStorage.LogFile.stream_jsons_until_offset(
+                 %PureFileStorage{},
+                 path,
+                 0,
+                 LogOffset.new(0, 0),
+                 LogOffset.new(2, 0)
+               )
+               |> Enum.to_list() == [payload]
+      after
+        :erlang.trace(self(), false, [:call])
+        :erlang.trace_pattern({:file, :read, 2}, false, [:local])
+      end
+
+      send(tracer, :done)
+      assert_receive {:tail_read_sizes, sizes}
+      assert 65_536 in sizes
+      refute 4096 in sizes
+    end
+  end
+
   # A first record that carries a commit past the claim is durable before the writer appends too,
   # since the next marker this boot writes replaces the one that named the commit.
   test "a first boot record that carries a commit past the claim is durable", ctx do

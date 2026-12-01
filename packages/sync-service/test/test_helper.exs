@@ -56,6 +56,7 @@ prewarmed_modules =
       # Patched locally, and run by every async test that deletes a shape.
       Electric.AsyncDeleter,
       Electric.StatusMonitor,
+      Electric.Telemetry.OpenTelemetry,
       Electric.Telemetry.Sampler,
       Electric.Connection.Manager,
       Electric.Connection.Restarter,
@@ -89,6 +90,7 @@ prewarmed_modules =
       Electric.Shapes.Consumer.Snapshotter,
       Electric.Shapes.ConsumerRegistry,
       Electric.Shapes.DynamicConsumerSupervisor,
+      Electric.Shapes.Filter.WhereCondition,
       Electric.Shapes.Shape,
       Electric.Shapes.Supervisor,
       Electric.Timeline,

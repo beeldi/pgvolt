@@ -89,31 +89,14 @@ defmodule Electric.AdmissionControl do
   """
   def try_acquire(stack_id, kind, opts \\ []) when kind in @allowed_kinds do
     table_name = Keyword.get(opts, :table_name, @table_name)
-
-    max_concurrent =
-      Keyword.get_lazy(opts, :max_concurrent, fn ->
-        Electric.Config.get_env(:max_concurrent_requests)
-        |> Map.fetch!(kind)
-      end)
+    max_concurrent = max_concurrent_for(kind, opts)
 
     current = incr(table_name, stack_id, kind)
 
     if current > max_concurrent do
       # At or over capacity, decrement back and reject
       decr(table_name, stack_id, kind)
-
-      # Emit telemetry event
-      :telemetry.execute(
-        [:electric, :admission_control, :reject],
-        %{count: 1, limit: max_concurrent},
-        %{
-          stack_id: stack_id,
-          reason: :overloaded,
-          kind: kind,
-          current: current
-        }
-      )
-
+      emit_reject(stack_id, kind, current, max_concurrent)
       {:error, :overloaded}
     else
       # Successfully acquired permit
@@ -224,6 +207,75 @@ defmodule Electric.AdmissionControl do
     end
   end
 
+  defmodule MonitorShard do
+    @moduledoc false
+    use GenServer
+
+    def start_link(table_name) do
+      GenServer.start_link(__MODULE__, table_name)
+    end
+
+    @impl true
+    def init(table_name) do
+      {:ok, %{table_name: table_name, owners: %{}}}
+    end
+
+    @impl true
+    def handle_cast({:watch, pid, stack_id}, %{owners: owners} = state) do
+      owners =
+        case owners do
+          %{^pid => stack_ids} ->
+            Map.put(owners, pid, MapSet.put(stack_ids, stack_id))
+
+          %{} ->
+            # A pid that is already gone gets an immediate :DOWN.
+            Process.monitor(pid)
+            Map.put(owners, pid, MapSet.new([stack_id]))
+        end
+
+      {:noreply, %{state | owners: owners}}
+    end
+
+    @impl true
+    def handle_info({:DOWN, _ref, :process, pid, _reason}, %{owners: owners} = state) do
+      {stack_ids, owners} = Map.pop(owners, pid, MapSet.new())
+
+      for stack_id <- stack_ids do
+        case :ets.take(state.table_name, {:owned, pid, stack_id}) do
+          [{_key, initial, existing}] when initial > 0 or existing > 0 ->
+            if initial > 0,
+              do:
+                Electric.AdmissionControl.decr_counter(
+                  state.table_name,
+                  stack_id,
+                  :initial,
+                  initial
+                )
+
+            if existing > 0,
+              do:
+                Electric.AdmissionControl.decr_counter(
+                  state.table_name,
+                  stack_id,
+                  :existing,
+                  existing
+                )
+
+            :telemetry.execute(
+              [:electric, :admission_control, :reclaim],
+              %{initial: initial, existing: existing},
+              %{stack_id: stack_id}
+            )
+
+          _ ->
+            :ok
+        end
+      end
+
+      {:noreply, %{state | owners: owners}}
+    end
+  end
+
   @doc """
   Like `try_acquire/3`, but the permit belongs to the calling process and is
   released for it if it exits before calling `release_owned/3`.
@@ -231,17 +283,24 @@ defmodule Electric.AdmissionControl do
   @spec try_acquire_owned(String.t(), atom(), keyword()) :: :ok | {:error, :overloaded}
   def try_acquire_owned(stack_id, kind, opts \\ []) when kind in @allowed_kinds do
     table_name = Keyword.get(opts, :table_name, @table_name)
+    max_concurrent = max_concurrent_for(kind, opts)
+    current = current_count(table_name, stack_id, kind)
 
-    watch_owner(table_name, stack_id)
-    add_owned(table_name, stack_id, kind, 1)
+    if current >= max_concurrent do
+      emit_reject(stack_id, kind, current, max_concurrent)
+      {:error, :overloaded}
+    else
+      watch_owner(table_name, stack_id)
+      add_owned(table_name, stack_id, kind, 1)
 
-    case try_acquire(stack_id, kind, opts) do
-      :ok ->
-        :ok
+      case try_acquire(stack_id, kind, Keyword.put(opts, :max_concurrent, max_concurrent)) do
+        :ok ->
+          :ok
 
-      {:error, :overloaded} = error ->
-        drop_owned(table_name, stack_id, kind)
-        error
+        {:error, :overloaded} = error ->
+          drop_owned(table_name, stack_id, kind)
+          error
+      end
     end
   end
 
@@ -295,69 +354,93 @@ defmodule Electric.AdmissionControl do
     :ok
   end
 
-  # The table belongs to the GenServer, so its owner is the process to tell.
   defp watch_owner(table_name, stack_id) do
-    GenServer.cast(:ets.info(table_name, :owner), {:watch, self(), stack_id})
+    key = {:electric_admission_watched, table_name, stack_id}
+
+    case Process.get(key) do
+      shard when is_pid(shard) ->
+        if Process.alive?(shard) do
+          :ok
+        else
+          send_watch(monitor_shard_for(table_name, self()), key, stack_id)
+        end
+
+      _ ->
+        send_watch(monitor_shard_for(table_name, self()), key, stack_id)
+    end
+  end
+
+  defp send_watch(shard, key, stack_id) do
+    GenServer.cast(shard, {:watch, self(), stack_id})
+    Process.put(key, shard)
+    :ok
+  end
+
+  defp monitor_shard_for(table_name, pid) do
+    shards = :ets.lookup_element(table_name, :monitor_shards, 2)
+    elem(shards, :erlang.phash2(pid, tuple_size(shards)))
   end
 
   @impl true
   def init(opts) do
     table_name = Keyword.get(opts, :table_name, @table_name)
+    shard_count = max(Keyword.get(opts, :monitor_shards, System.schedulers_online()), 1)
 
+    # `read_concurrency: false` with `write_concurrency: :auto` avoids OTP's rwlock
+    # read/write mode-switching barrier when concurrent requests mix `current_count/3`
+    # lookups and `update_counter/4` calls on the same `stack_id` key.
     :ets.new(table_name, [
       :named_table,
       :public,
       :set,
-      write_concurrency: true,
-      read_concurrency: true
+      write_concurrency: :auto,
+      read_concurrency: false
     ])
 
+    shards =
+      for _ <- 1..shard_count do
+        {:ok, pid} = MonitorShard.start_link(table_name)
+        pid
+      end
+      |> List.to_tuple()
+
+    :ets.insert(table_name, {:monitor_shards, shards})
+
     Logger.notice("Admission control initialized with table: #{table_name}")
-    {:ok, %{table_name: table_name, owners: %{}}}
+    {:ok, %{table_name: table_name, shards: shards}}
   end
 
-  @impl true
-  def handle_cast({:watch, pid, stack_id}, %{owners: owners} = state) do
-    owners =
-      case owners do
-        %{^pid => stack_ids} ->
-          Map.put(owners, pid, MapSet.put(stack_ids, stack_id))
-
-        %{} ->
-          # A pid that is already gone gets an immediate :DOWN.
-          Process.monitor(pid)
-          Map.put(owners, pid, MapSet.new([stack_id]))
-      end
-
-    {:noreply, %{state | owners: owners}}
+  defp max_concurrent_for(kind, opts) do
+    Keyword.get_lazy(opts, :max_concurrent, fn ->
+      Electric.Config.get_env(:max_concurrent_requests)
+      |> Map.fetch!(kind)
+    end)
   end
 
-  @impl true
-  def handle_info({:DOWN, _ref, :process, pid, _reason}, %{owners: owners} = state) do
-    {stack_ids, owners} = Map.pop(owners, pid, MapSet.new())
+  defp current_count(table_name, stack_id, kind) do
+    :ets.lookup_element(table_name, stack_id, tuple_pos(kind), 0)
+  end
 
-    for stack_id <- stack_ids do
-      case :ets.take(state.table_name, {:owned, pid, stack_id}) do
-        [{_key, initial, existing}] when initial > 0 or existing > 0 ->
-          if initial > 0, do: decr(state.table_name, stack_id, :initial, initial)
-          if existing > 0, do: decr(state.table_name, stack_id, :existing, existing)
-
-          :telemetry.execute(
-            [:electric, :admission_control, :reclaim],
-            %{initial: initial, existing: existing},
-            %{stack_id: stack_id}
-          )
-
-        _ ->
-          :ok
-      end
-    end
-
-    {:noreply, %{state | owners: owners}}
+  defp emit_reject(stack_id, kind, current, max_concurrent) do
+    :telemetry.execute(
+      [:electric, :admission_control, :reject],
+      %{count: 1, limit: max_concurrent},
+      %{
+        stack_id: stack_id,
+        reason: :overloaded,
+        kind: kind,
+        current: current
+      }
+    )
   end
 
   defp incr(table_name, stack_id, kind) do
     :ets.update_counter(table_name, stack_id, {tuple_pos(kind), 1}, {stack_id, 0, 0})
+  end
+
+  @doc false
+  def decr_counter(table_name, stack_id, kind, n) when n > 0 do
+    decr(table_name, stack_id, kind, n)
   end
 
   # `n` must be positive: with a step of 0 the threshold reads as an upper

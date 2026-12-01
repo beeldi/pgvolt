@@ -31,6 +31,7 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
     :publication_name,
     :publication_refresh_period,
     :tracked_handles_table,
+    :readiness_table,
     :persistent_kv,
     :database_timeline,
     oid_to_relation: %{},
@@ -72,6 +73,7 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
            relation_ref_counts: %{Electric.relation_id() => non_neg_integer()},
            oid_to_relation: %{Electric.relation_id() => Electric.relation()},
            tracked_handles_table: atom(),
+           readiness_table: atom(),
            prepared_relation_filters: internal_relation_filters(),
            submitted_relation_filters: internal_relation_filters(),
            committed_relation_filters: internal_relation_filters(),
@@ -234,6 +236,31 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
     GenServer.call(server, :fetch_current_filters, :infinity)
   end
 
+  @doc """
+  Lock-free ETS check for whether a tracked shape's root relation is already admitted
+  in the publication with no outstanding barriers, cleanups, or pending removals.
+  """
+  @spec shape_admitted?(stack_id(), shape_handle(), Shape.t()) :: boolean()
+  def shape_admitted?(stack_id, shape_handle, %Shape{root_table_id: oid, flags: flags}) do
+    with_gen_cols = Map.get(flags, :selects_generated_columns, false)
+
+    with [{:readiness, ready_oids, publishes_generated_columns?}] <-
+           :ets.lookup(readiness_table(stack_id), :readiness),
+         true <- not with_gen_cols or publishes_generated_columns?,
+         true <- MapSet.member?(ready_oids, oid),
+         [{^shape_handle, ^oid, _}] <-
+           :ets.lookup(tracked_handles_table(stack_id), shape_handle) do
+      true
+    else
+      _ -> false
+    end
+  rescue
+    ArgumentError -> false
+  end
+
+  defp tracked_handles_table(stack_id), do: :"relation_tracker_tracked_handles:#{stack_id}"
+  defp readiness_table(stack_id), do: :"relation_tracker_readiness:#{stack_id}"
+
   def start_link(opts) do
     stack_id = Keyword.fetch!(opts, :stack_id)
     GenServer.start_link(__MODULE__, opts, name: name(stack_id))
@@ -255,18 +282,27 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
     # enough such that defensive programming is unnecessary.
     tracked_handles_table =
       :ets.new(
-        :"relation_tracker_tracked_handles:#{opts.stack_id}",
-        [:named_table, :public, :set]
+        tracked_handles_table(opts.stack_id),
+        [:named_table, :public, :set, read_concurrency: true]
       )
 
-    state = %__MODULE__{
-      stack_id: opts.stack_id,
-      publication_name: opts.publication_name,
-      publication_refresh_period: opts.refresh_period,
-      tracked_handles_table: tracked_handles_table,
-      persistent_kv: opts.persistent_kv,
-      database_timeline: Map.get(opts, :database_timeline)
-    }
+    readiness_table =
+      :ets.new(
+        readiness_table(opts.stack_id),
+        [:named_table, :protected, :set, read_concurrency: true]
+      )
+
+    state =
+      %__MODULE__{
+        stack_id: opts.stack_id,
+        publication_name: opts.publication_name,
+        publication_refresh_period: opts.refresh_period,
+        tracked_handles_table: tracked_handles_table,
+        readiness_table: readiness_table,
+        persistent_kv: opts.persistent_kv,
+        database_timeline: Map.get(opts, :database_timeline)
+      }
+      |> sync_readiness()
 
     {:ok, schedule_refresh(state), {:continue, :restore_relations}}
   end
@@ -311,7 +347,11 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
         # Notify the Configurator of the restored filters. This is necessary
         # when the RelationTracker restarts while the Configurator is still
         # running, as the Configurator only fetches filters on its own startup.
-        state = state |> load_barrier_state() |> update_publication_if_necessary()
+        state =
+          state
+          |> load_barrier_state()
+          |> update_publication_if_necessary()
+          |> sync_readiness()
 
         {:noreply, state}
       end
@@ -341,27 +381,27 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
            Electric.DbConfigurationError.publication_missing_generated_columns(
              state.publication_name
            )},
-          state
+          sync_readiness(state)
         }
 
       MapSet.member?(state.unpersisted_barriers, oid) ->
         state = add_waiter(from, shape_handle, publication_filter, state)
-        {:noreply, hold_admission(oid_rel, state)}
+        {:noreply, hold_admission(oid_rel, state) |> sync_readiness()}
 
       relation_ready? ->
-        {:reply, :ok, admit(oid, [shape_handle], state)}
+        {:reply, :ok, admit(oid, [shape_handle], state) |> sync_readiness()}
 
       # otherwise, add the caller to the waiters list and reply when the
       # publication is ready
       true ->
         state = add_waiter(from, shape_handle, publication_filter, state)
-        {:noreply, state}
+        {:noreply, sync_readiness(state)}
     end
   end
 
   def handle_call({:remove_shape, shape_handle}, _from, state) do
     state = remove_shape_from_publication_filters(shape_handle, state)
-    state = update_publication_if_necessary(state)
+    state = state |> update_publication_if_necessary() |> sync_readiness()
 
     # never wait for removals - reply immediately and let publication manager
     # reconcile the publication, otherwise you run into issues where only the last
@@ -391,7 +431,7 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
     stale =
       Enum.reject(stale, fn {_handle, oid} -> MapSet.member?(state.unpersisted_barriers, oid) end)
 
-    state = take_shapes_predating_addition(stale, durable, state)
+    state = take_shapes_predating_addition(stale, durable, state) |> sync_readiness()
     {:reply, {state.barriers_owed, state.unpersisted_barriers, stale}, state}
   end
 
@@ -433,7 +473,7 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
 
   def handle_cast({:removals_confirmed, handles}, state) do
     record = %{barrier_record(state) | removals_owed: Map.drop(state.removals_owed, handles)}
-    {:noreply, persist_barrier_state(record, [], state)}
+    {:noreply, persist_barrier_state(record, [], state) |> sync_readiness()}
   end
 
   def handle_cast({:publication_status, status}, state) do
@@ -445,7 +485,9 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
         do: fail_generated_column_shapes(state),
         else: state
 
-    {:noreply, %{state | publishes_generated_columns?: status.publishes_generated_columns?}}
+    {:noreply,
+     %{state | publishes_generated_columns?: status.publishes_generated_columns?}
+     |> sync_readiness()}
   end
 
   def handle_cast({:relation_configuration_result, {oid, _rel}, {:ok, :dropped}}, state) do
@@ -453,12 +495,13 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
 
     state =
       clear_in_flight_if_committed(%{state | committed_relation_filters: new_committed_filters})
+      |> sync_readiness()
 
     {:noreply, state}
   end
 
   def handle_cast({:relation_configuration_result, oid_rel, {:ok, :configured}}, state) do
-    {:noreply, configure_relation(oid_rel, state.served_relations, state)}
+    {:noreply, configure_relation(oid_rel, state.served_relations, state) |> sync_readiness()}
   end
 
   def handle_cast(
@@ -466,7 +509,7 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
         state
       ) do
     served = Map.put(state.served_relations, oid, {rel, membership})
-    {:noreply, configure_relation(oid_rel, served, state)}
+    {:noreply, configure_relation(oid_rel, served, state) |> sync_readiness()}
   end
 
   def handle_cast({:relation_configuration_result, {oid, _} = oid_rel, {:error, reason}}, state)
@@ -474,7 +517,9 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
     # Revoke readiness until the next check, which still needs the saved membership to detect
     # whether the table left the publication.
     committed = MapSet.delete(state.committed_relation_filters, oid)
-    {:noreply, hold_admission(oid_rel, %{state | committed_relation_filters: committed})}
+
+    {:noreply,
+     hold_admission(oid_rel, %{state | committed_relation_filters: committed}) |> sync_readiness()}
   end
 
   # A table waiting for a barrier or for stale shape removals to reach disk. The shapes waiting
@@ -486,7 +531,7 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
       )
       when type in [:connection_not_available, :publication_admission_pending] do
     state = reply_to_relation_waiters(oid_rel, {:error, error}, state)
-    {:noreply, %{state | in_flight_relation_filters: nil}}
+    {:noreply, %{state | in_flight_relation_filters: nil} |> sync_readiness()}
   end
 
   def handle_cast({:relation_configuration_result, oid_rel, {:error, error}}, state) do
@@ -508,11 +553,14 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
       )
     end
 
-    {:noreply, %{state | in_flight_relation_filters: nil}}
+    {:noreply, %{state | in_flight_relation_filters: nil} |> sync_readiness()}
   end
 
   def handle_cast({:configuration_error, {:error, error}}, state) do
-    state = %{reply_to_all_waiters({:error, error}, state) | in_flight_relation_filters: nil}
+    state =
+      %{reply_to_all_waiters({:error, error}, state) | in_flight_relation_filters: nil}
+      |> sync_readiness()
+
     {:noreply, state}
   end
 
@@ -781,7 +829,8 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
   def handle_info(:retry_barrier_write, state) do
     state = write_barrier_state(state)
     # Recheck the publication before admitting a table whose drain was recorded by this write.
-    {:noreply, if(state.barrier_write_retry, do: state, else: update_publication(state))}
+    state = if(state.barrier_write_retry, do: state, else: update_publication(state))
+    {:noreply, sync_readiness(state)}
   end
 
   def handle_info(:refresh_publication, state) do
@@ -795,7 +844,29 @@ defmodule Electric.Replication.PublicationManager.RelationTracker do
           state
       end
 
-    {:noreply, schedule_refresh(state)}
+    {:noreply, state |> sync_readiness() |> schedule_refresh()}
+  end
+
+  defp sync_readiness(%__MODULE__{readiness_table: table} = state) do
+    removal_oids =
+      Enum.reduce(state.removals_owed, MapSet.new(), fn {_handle, oids}, acc ->
+        MapSet.union(acc, oids)
+      end)
+
+    blocked_oids =
+      state.barriers_owed
+      |> MapSet.union(state.unpersisted_barriers)
+      |> MapSet.union(state.cleanup_owed)
+      |> MapSet.union(removal_oids)
+      |> MapSet.union(MapSet.new(Map.keys(state.awaiting_admission)))
+
+    ready_oids =
+      state.committed_relation_filters
+      |> MapSet.intersection(state.submitted_relation_filters)
+      |> MapSet.difference(blocked_oids)
+
+    :ets.insert(table, {:readiness, ready_oids, state.publishes_generated_columns?})
+    state
   end
 
   # The sweep is what recovers a publication that drifted without any shape noticing — a table

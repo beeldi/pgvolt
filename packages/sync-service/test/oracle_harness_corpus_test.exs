@@ -1,6 +1,7 @@
 defmodule Support.OracleHarness.CorpusCoverageTest do
   use ExUnit.Case, async: true
 
+  alias Electric.Replication.Eval.Parser
   alias Support.OracleHarness.StandardSchema
   alias Support.OracleHarness.WhereClauseGenerator
 
@@ -27,6 +28,15 @@ defmodule Support.OracleHarness.CorpusCoverageTest do
 
       assert Enum.any?(literals, &(&1 =~ @uppercase))
       assert Enum.any?(literals, &(&1 =~ @non_ascii))
+    end
+
+    test "a new shape accepts every clause without a subquery, whatever the column collation" do
+      refs = %{["id"] => :text, ["level_3_id"] => :text, ["value"] => :text}
+
+      for {where, _optimized} <- Enum.take(WhereClauseGenerator.where_clause_gen(), 300),
+          not String.contains?(where, "SELECT") do
+        assert {:ok, _} = Parser.parse_and_validate_expression(where, refs: refs), where
+      end
     end
 
     test "LIKE patterns carry uppercase, newline and escaped metacharacters" do

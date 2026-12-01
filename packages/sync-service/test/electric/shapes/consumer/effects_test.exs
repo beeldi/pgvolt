@@ -100,4 +100,135 @@ defmodule Electric.Shapes.Consumer.EffectsTest do
       assert_receive {:query_move_in_error, %RuntimeError{}, _stack}
     end
   end
+
+  describe "execute/3 materializer_changes collection" do
+    alias Electric.Postgres.Lsn
+    alias Electric.Replication.Changes
+    alias Electric.Replication.LogOffset
+    alias Electric.ShapeCache.Storage
+    alias Electric.Shapes.Consumer.Effects.{AppendChanges, AppendControl, AppendMoveInSnapshot}
+
+    defp base_state(materializer_subscribed?) do
+      %Electric.Shapes.Consumer.State{
+        stack_id: "effects-mat-stack",
+        shape_handle: "effects-mat-handle",
+        shape: %Electric.Shapes.Shape{
+          root_table: {"public", "items"},
+          root_table_id: 1,
+          root_pk: ["id"],
+          selected_columns: ["id", "value"]
+        },
+        writer: :fake_writer,
+        materializer_subscribed?: materializer_subscribed?
+      }
+    end
+
+    test "collects unwrapped changes and normalized move controls when materializer is subscribed" do
+      offset1 = LogOffset.new(Lsn.from_integer(10), 0)
+      offset2 = LogOffset.new(Lsn.from_integer(10), 1)
+      offset3 = LogOffset.new(Lsn.from_integer(10), 2)
+
+      Repatch.patch(Storage, :append_to_log!, fn _lines, writer -> writer end)
+
+      Repatch.patch(Storage, :append_control_message!, fn _msg, writer ->
+        {{offset2, offset3}, writer}
+      end)
+
+      raw = %Changes.NewRecord{
+        relation: {"public", "items"},
+        key: ~S|"public"."items"/"1"|,
+        record: %{"id" => "1", "value" => "a"},
+        log_offset: offset1
+      }
+
+      prepared = %Changes.PreparedChange{
+        change: %{raw | key: ~S|"public"."items"/"2"|, log_offset: offset2},
+        log_items: [{offset2, ~S|"public"."items"/"2"|, :insert, ~s({"key":"2"})}],
+        total_size: 11
+      }
+
+      control = %{
+        headers: %{
+          event: "move-out",
+          patterns: [%{pos: 0, value: "tag1"}],
+          txids: [42],
+          txids8: ["8589934602"]
+        }
+      }
+
+      result =
+        Effects.execute(
+          [
+            %AppendChanges{changes: [raw, prepared], xid: 42, full_xid: 8_589_934_602},
+            %AppendControl{message: control},
+            %AppendControl{message: %{headers: %{control: "snapshot-end"}}}
+          ],
+          base_state(true)
+        )
+
+      assert result.materializer_changes == [
+               raw,
+               prepared.change,
+               %{
+                 headers: %{
+                   event: "move-out",
+                   patterns: [%{pos: 0, value: "tag1"}],
+                   txids: [42],
+                   txids8: [8_589_934_602]
+                 }
+               }
+             ]
+    end
+
+    test "falls back to disk bounds on AppendMoveInSnapshot and FramedBlock" do
+      offset1 = LogOffset.new(Lsn.from_integer(20), 0)
+      offset2 = LogOffset.new(Lsn.from_integer(20), 1)
+
+      Repatch.patch(Storage, :append_move_in_snapshot_to_log!, fn _name, writer, _skip ->
+        {{offset1, offset1}, writer}
+      end)
+
+      Repatch.patch(Storage, :append_control_message!, fn _msg, writer ->
+        {{offset1, offset2}, writer}
+      end)
+
+      Repatch.patch(Storage, :append_to_log!, fn _lines, writer -> writer end)
+
+      snapshot_result =
+        Effects.execute(
+          [
+            %AppendMoveInSnapshot{
+              snapshot_name: "snap",
+              snapshot: {1, 2, []},
+              row_count: 1,
+              row_bytes: 10
+            }
+          ],
+          base_state(true)
+        )
+
+      assert snapshot_result.materializer_changes == :fallback
+
+      block = %Changes.FramedBlock{
+        frame: "",
+        frame_size: 0,
+        count: 1,
+        payload_size: 0,
+        ets_lines: [],
+        entries_meta: {},
+        first_offset: offset1,
+        last_offset: offset1
+      }
+
+      block_result =
+        Effects.execute([%AppendChanges{changes: [block], xid: 1}], base_state(true))
+
+      assert block_result.materializer_changes == :fallback
+
+      unsubscribed_result =
+        Effects.execute([%AppendChanges{changes: [block], xid: 1}], base_state(false))
+
+      assert unsubscribed_result.materializer_changes == :not_collected
+    end
+  end
 end

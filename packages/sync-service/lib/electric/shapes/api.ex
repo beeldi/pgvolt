@@ -387,8 +387,12 @@ defmodule Electric.Shapes.Api do
   # fetch_handle_by_shape via the validate_shape_handle(nil) -> :error path.
   # Pass read_only to get fresh offsets from disk rather than stale ETS cache.
   defp get_or_create_shape_handle(%Request{read_only?: true} = request) do
-    %{params: %{handle: handle, shape_definition: shape}, api: %{stack_id: stack_id}} = request
-    Shapes.resolve_shape_handle(stack_id, handle, shape, read_only?: true)
+    %{
+      params: %{handle: handle, shape_definition: shape, validated_shape_digest: digest},
+      api: %{stack_id: stack_id}
+    } = request
+
+    Shapes.resolve_shape_handle(stack_id, handle, shape, read_only?: true, shape_digest: digest)
   end
 
   # No handle is provided so we can get the existing one for this shape
@@ -401,9 +405,27 @@ defmodule Electric.Shapes.Api do
   # A shape handle is provided so we need to return the shape that matches the
   # shape handle and the shape definition
   defp get_or_create_shape_handle(%Request{} = request) do
-    %{params: %{handle: handle, shape_definition: shape}, api: %{stack_id: stack_id}} = request
+    %{
+      params: %{handle: handle, shape_definition: shape, validated_shape_digest: digest},
+      api: %{stack_id: stack_id}
+    } = request
 
-    Shapes.resolve_shape_handle(stack_id, handle, shape)
+    Shapes.resolve_shape_handle(stack_id, handle, shape, shape_digest: digest)
+  end
+
+  defp handle_shape_info(
+         nil,
+         %Request{read_only?: true, api: api, params: %{existing_shape_only?: true}} = request
+       ) do
+    with {:ok, _} <- hold_until_stack_ready(api, require: :active) do
+      request = %{request | read_only?: false}
+      handle_shape_info(get_or_create_shape_handle(request), request)
+    end
+  end
+
+  defp handle_shape_info(nil, %Request{params: %{existing_shape_only?: true}} = request) do
+    error = Api.Error.must_refetch()
+    {:error, Response.error(request, error.message, status: error.status)}
   end
 
   defp handle_shape_info(nil, %Request{read_only?: true, api: api} = request) do
@@ -639,7 +661,7 @@ defmodule Electric.Shapes.Api do
     response =
       case if_not_modified(conn, request) do
         {:halt, response} ->
-          Response.ensure_cleanup(response)
+          Response.finalize_for_request(response, request)
 
         {:cont, request} ->
           serve_shape_response(request)
@@ -722,7 +744,7 @@ defmodule Electric.Shapes.Api do
     OpenTelemetry.with_flattened_span("serve_shape_log", fn ->
       request
       |> do_serve_shape_log()
-      |> Response.ensure_cleanup()
+      |> Response.finalize_for_request(request)
     end)
   end
 
@@ -730,7 +752,7 @@ defmodule Electric.Shapes.Api do
     response =
       case if_not_modified(conn, request) do
         {:halt, response} ->
-          Response.ensure_cleanup(response)
+          Response.finalize_for_request(response, request)
 
         {:cont, request} ->
           serve_shape_log(request)
@@ -808,7 +830,9 @@ defmodule Electric.Shapes.Api do
       div(request.api.long_poll_timeout, 2)
     )
 
-    handle_live_request(request)
+    request
+    |> handle_live_request()
+    |> Response.ensure_cleanup()
   end
 
   defp do_serve_shape_log(%Request{} = request) do
@@ -829,24 +853,26 @@ defmodule Electric.Shapes.Api do
            snapshot_status: request.snapshot_status
          ) do
       {:ok, log} ->
-        if live? && Enum.take(log, 1) == [] do
-          handle_live_request(request)
-        else
-          up_to_date_lsn =
-            if live? do
-              # In live mode, if we've gotten an actual update and are here and not in `no_change_response`,
-              # then for this shape and this request we trust the locally last seen LSN.
-              chunk_end_offset.tx_offset
-            else
-              # In non-live mode, we're reading from disk. We trust the global max because it's updated
-              # after all disk writes. We take the max because we might be reading from disk before a global update.
-              max(global_last_seen_lsn, chunk_end_offset.tx_offset)
-            end
+        case peek_live_log(log, live?) do
+          :empty ->
+            handle_live_request(request)
 
-          request = cover_chunk_end(request)
-          log_stream = Stream.concat(log, maybe_up_to_date(request, up_to_date_lsn))
+          {:ok, log} ->
+            up_to_date_lsn =
+              if live? do
+                # In live mode, if we've gotten an actual update and are here and not in `no_change_response`,
+                # then for this shape and this request we trust the locally last seen LSN.
+                chunk_end_offset.tx_offset
+              else
+                # In non-live mode, we're reading from disk. We trust the global max because it's updated
+                # after all disk writes. We take the max because we might be reading from disk before a global update.
+                max(global_last_seen_lsn, chunk_end_offset.tx_offset)
+              end
 
-          %{response | chunked: true, body: encode_log(request, log_stream)}
+            request = cover_chunk_end(request)
+            log_stream = Stream.concat(log, maybe_up_to_date(request, up_to_date_lsn))
+
+            %{response | chunked: true, body: encode_log(request, log_stream)}
         end
 
       {:error, %Api.Error{} = error} ->
@@ -908,6 +934,15 @@ defmodule Electric.Shapes.Api do
     end
   end
 
+  defp peek_live_log(log, false), do: {:ok, log}
+
+  defp peek_live_log(log, true) do
+    case StreamSplit.take_and_drop(log, 1) do
+      {[], _rest} -> :empty
+      {head, rest} -> {:ok, Stream.concat(head, rest)}
+    end
+  end
+
   defp handle_live_request(%Request{params: %{live_sse: true}} = request) do
     request
     |> update_attrs(%{ot_is_immediate_response: false})
@@ -937,7 +972,7 @@ defmodule Electric.Shapes.Api do
       new_changes_ref: ref,
       last_offset: last_offset,
       handle: shape_handle,
-      params: %{shape_definition: shape_def},
+      params: %{shape_definition: shape_def, validated_shape_digest: digest},
       api: %{stack_id: stack_id}
     } = request
 
@@ -946,7 +981,8 @@ defmodule Electric.Shapes.Api do
     )
 
     case Shapes.resolve_shape_handle(stack_id, shape_handle, shape_def,
-           read_only?: request.read_only?
+           read_only?: request.read_only?,
+           shape_digest: digest
          ) do
       {^shape_handle, ^last_offset} ->
         # no-op, shape is still present and unchanged
@@ -1353,7 +1389,13 @@ defmodule Electric.Shapes.Api do
       {^ref, :shape_rotation} ->
         {[], %{state | mode: :done}}
 
+      {^ref, :shape_rotation, _new_handle} ->
+        {[], %{state | mode: :done}}
+
       {^ref, :out_of_bounds_timeout} ->
+        {[], %{state | mode: :done}}
+
+      {:bandit, {:rst_stream, _error_code}} ->
         {[], %{state | mode: :done}}
 
       {:sse_keepalive, ^ref} ->
@@ -1387,13 +1429,9 @@ defmodule Electric.Shapes.Api do
   defp next_sse_event(%SseState{mode: :emit} = state) do
     %{stream: stream, catch_up_offset: catch_up_offset} = state
 
-    # Can change the number taken to adjust the grouping. Currently three
-    # because there's typically 3 elements per SSE -- the actual message
-    # and the "data: " and "\n\n" delimiters around it.
-    #
-    # The JSON encoder groups stream elements by 500. So perhaps this
-    # could be a larger number for more efficiency?
-    case StreamSplit.take_and_drop(stream, 3) do
+    # Encoder.SSE.log/1 batches up to 100 events / 64 KiB into each stream element,
+    # so taking one element emits one framed iodata batch.
+    case StreamSplit.take_and_drop(stream, 1) do
       {[], _tail} when is_nil(catch_up_offset) ->
         {[], %{state | mode: :receive, stream: nil}}
 
@@ -1417,6 +1455,15 @@ defmodule Electric.Shapes.Api do
   defp sse_stop_pending?(ref) do
     receive do
       {:sse_timeout, ^ref} ->
+        true
+
+      {^ref, :shape_rotation} ->
+        true
+
+      {^ref, :shape_rotation, _new_handle} ->
+        true
+
+      {:bandit, {:rst_stream, _error_code}} ->
         true
 
       {:EXIT, _from, :shutdown} = shutdown ->
@@ -1498,7 +1545,7 @@ defmodule Electric.Shapes.Api do
          }}
 
       {:error, _error} ->
-        {[], state}
+        {[], %{state | mode: :done}}
     end
   end
 
@@ -1632,6 +1679,33 @@ defmodule Electric.Shapes.Api do
 
   def schema(_req) do
     nil
+  end
+
+  @doc false
+  def encoded_schema(
+        %Response{
+          api: %Api{inspector: {Electric.Postgres.Inspector.EtsInspector, opts}},
+          shape_definition: %Shapes.Shape{} = shape
+        } = response
+      ) do
+    key = {
+      shape.root_table_id,
+      shape.selected_columns,
+      Map.get(shape, :locale),
+      Map.get(shape, :localized_columns, []),
+      Map.get(shape, :localized_backing_columns, [])
+    }
+
+    Electric.Postgres.Inspector.EtsInspector.fetch_or_store_encoded_schema(key, opts, fn ->
+      case schema(response) do
+        nil -> {:nocache, "null"}
+        schema_map -> {:cache, Jason.encode!(schema_map)}
+      end
+    end)
+  end
+
+  def encoded_schema(response) do
+    response |> schema() |> Jason.encode!()
   end
 
   @impl Access

@@ -86,25 +86,76 @@ defmodule Electric.Telemetry.OpenTelemetry do
     )
   end
 
-  defp do_with_span(name, attributes, stack_id, fun, include_otel_span?) do
-    erlang_telemetry_event = [
-      :electric | name |> String.split(".", trim: true) |> Enum.map(&String.to_atom/1)
+  @has_handler_table_lookup Code.ensure_loaded?(:telemetry_handler_table) and
+                              function_exported?(:telemetry_handler_table, :list_for_event, 1)
+
+  @hot_span_names [
+    "filter.filter_using_indexes",
+    "filter.filter_other_shapes",
+    "shape_write.consumer.handle_txn",
+    "shape_read.stream_initial_data",
+    "shape_snapshot.execute_for_shape",
+    "shape_snapshot.start_readonly_txn",
+    "shape_snapshot.query_snapshot_info",
+    "shape_status.add_shape",
+    "shape_status.list_shapes",
+    "shape_status.fetch_handle_by_shape",
+    "shape_status.fetch_shape_by_handle",
+    "shape_status.mark_snapshot_complete"
+  ]
+
+  for span_name <- @hot_span_names do
+    prefix = [
+      :electric | span_name |> String.split(".", trim: true) |> Enum.map(&String.to_atom/1)
     ]
 
-    stack_id = stack_id || get_from_baggage("stack_id")
-    stack_attributes = get_stack_span_attrs(stack_id)
-    all_attributes = stack_attributes |> Map.merge(Map.new(attributes))
+    start_ev = prefix ++ [:start]
+    stop_ev = prefix ++ [:stop]
+    exc_ev = prefix ++ [:exception]
 
-    :telemetry.span(erlang_telemetry_event, all_attributes, fn ->
-      fun_result =
-        if include_otel_span? do
-          with_otel_span(name, all_attributes, stack_id, fun)
-        else
-          fun.()
-        end
+    defp span_events(unquote(span_name)),
+      do: {unquote(prefix), unquote(start_ev), unquote(stop_ev), unquote(exc_ev)}
+  end
 
-      {fun_result, %{}}
-    end)
+  defp span_events(name) do
+    prefix = [:electric | name |> String.split(".", trim: true) |> Enum.map(&String.to_atom/1)]
+    {prefix, prefix ++ [:start], prefix ++ [:stop], prefix ++ [:exception]}
+  end
+
+  if @has_handler_table_lookup do
+    # Exact O(1) lookups against the three events `:telemetry.span/3` emits, avoiding
+    # `:telemetry.list_handlers/1` which performs an O(N) prefix scan across every
+    # attached handler in the VM.
+    defp telemetry_span_observed?(start_ev, stop_ev, exc_ev) do
+      :telemetry_handler_table.list_for_event(start_ev) != [] or
+        :telemetry_handler_table.list_for_event(stop_ev) != [] or
+        :telemetry_handler_table.list_for_event(exc_ev) != []
+    end
+  else
+    defp telemetry_span_observed?(_start_ev, _stop_ev, _exc_ev), do: true
+  end
+
+  defp do_with_span(name, attributes, stack_id, fun, include_otel_span?) do
+    {erlang_telemetry_event, start_ev, stop_ev, exc_ev} = span_events(name)
+
+    if not include_otel_span? and not telemetry_span_observed?(start_ev, stop_ev, exc_ev) do
+      fun.()
+    else
+      stack_id = stack_id || get_from_baggage("stack_id")
+      stack_attributes = get_stack_span_attrs(stack_id)
+      all_attributes = stack_attributes |> Map.merge(Map.new(attributes))
+
+      :telemetry.span(erlang_telemetry_event, all_attributes, fn ->
+        fun_result =
+          if include_otel_span? do
+            with_otel_span(name, all_attributes, stack_id, fun)
+          else
+            fun.()
+          end
+
+        {fun_result, %{}}
+      end)
+    end
   end
 
   defp with_otel_span(name, attributes, stack_id, fun) do
@@ -479,6 +530,10 @@ defmodule Electric.Telemetry.OpenTelemetry do
     current_span_context() != :undefined
   end
 
+  @doc """
+  Returns `true` when the current process has an active OpenTelemetry span that is recording.
+  """
+  @spec recording_span?() :: boolean()
   # A sampler that drops a trace still leaves a span context, one that records nothing.
-  defp recording_span?, do: in_span_context?() and :otel_span.is_recording(current_span_context())
+  def recording_span?, do: in_span_context?() and :otel_span.is_recording(current_span_context())
 end

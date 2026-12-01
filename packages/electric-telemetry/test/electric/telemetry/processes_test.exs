@@ -424,6 +424,26 @@ defmodule ElectricTelemetry.ProcessesTest do
     end
   end
 
+  describe "top_memory_and_bin_memory_by_type/[0, 1, 2]" do
+    test "returns both memory and bin_memory rankings from a single scan" do
+      pid_bin =
+        spawn_with_label(:combined_big_bin, fn ->
+          Process.put(:bin, :crypto.strong_rand_bytes(2 * 1024 * 1024))
+        end)
+
+      pid_heap =
+        spawn_with_label(:combined_big_heap, fn ->
+          Process.put(:list, Enum.to_list(1..200_000))
+        end)
+
+      %{memory: mem, bin_memory: bin_mem} =
+        top_memory_and_bin_memory_by_type([pid_bin, pid_heap], {:count, 2})
+
+      assert [%{type: :combined_big_heap}, %{type: :combined_big_bin}] = mem
+      assert [%{type: :combined_big_bin}, %{type: :combined_big_heap}] = bin_mem
+    end
+  end
+
   defp spawn_with_label(label, fun \\ fn -> nil end) do
     parent = self()
 

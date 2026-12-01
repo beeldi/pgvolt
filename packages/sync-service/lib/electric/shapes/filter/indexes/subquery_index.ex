@@ -257,6 +257,7 @@ defmodule Electric.Shapes.Filter.Indexes.SubqueryIndex do
   @spec add_value(t(), term(), [String.t()], non_neg_integer(), term()) :: :ok
   def add_value(table, shape_handle, _subquery_ref, dep_index, value) do
     sid = intern_handle(table, shape_handle)
+    value = copy_retained(value)
     member = node_member_value(value)
 
     for {node_int, polarity, next_condition_id, _branch_key} <-
@@ -684,8 +685,9 @@ defmodule Electric.Shapes.Filter.Indexes.SubqueryIndex do
 
       [] ->
         id = :erlang.unique_integer([:positive, :monotonic])
+        copied_handle = copy_retained(handle)
 
-        if :ets.insert_new(table, {{:handle_id, handle}, id}) do
+        if :ets.insert_new(table, {{:handle_id, copied_handle}, id}) do
           id
         else
           [{_, existing}] = :ets.lookup(table, {:handle_id, handle})
@@ -693,6 +695,21 @@ defmodule Electric.Shapes.Filter.Indexes.SubqueryIndex do
         end
     end
   end
+
+  # Detach retained sub-binaries from larger WAL packet binaries before storing them in ETS.
+  defp copy_retained(bin) when is_binary(bin), do: :binary.copy(bin)
+  defp copy_retained(list) when is_list(list), do: Enum.map(list, &copy_retained/1)
+
+  defp copy_retained(tuple) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> Enum.map(&copy_retained/1) |> List.to_tuple()
+
+  defp copy_retained(%PgInterop.Array.Bounded{elements: elements} = array),
+    do: %{array | elements: copy_retained(elements)}
+
+  defp copy_retained(%Electric.Replication.Eval.SublinkKey.Text{text: text} = key),
+    do: %{key | text: :binary.copy(text)}
+
+  defp copy_retained(other), do: other
 
   # Lookup-only counterpart for read/cleanup paths. Returns `:undefined` when the
   # handle was never interned; since writes always intern a real positive integer

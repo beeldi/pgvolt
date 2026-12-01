@@ -80,7 +80,13 @@ defmodule Electric.Shapes.Shape.Subset do
          {:ok, subqueries} <- Parser.extract_subqueries(where),
          :ok <- assert_no_subqueries(subqueries),
          :ok <- Validators.validate_parameters(params),
-         {:ok, where} <- Parser.validate_where_ast(where, params: params, refs: refs, env: env),
+         {:ok, where} <-
+           Parser.validate_where_ast(where,
+             params: params,
+             refs: refs,
+             env: env,
+             validate_live?: false
+           ),
          {:ok, where} <- Validators.validate_where_return_type(where) do
       {:ok, where}
     else

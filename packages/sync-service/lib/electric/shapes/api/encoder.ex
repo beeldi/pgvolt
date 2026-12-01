@@ -15,6 +15,30 @@ defmodule Electric.Shapes.Api.Encoder do
             "Expected a module that implements the #{inspect(__MODULE__)} protocol. Got #{inspect(invalid)}"
     end
   end
+
+  @doc false
+  def chunk_by_count_and_bytes(stream, max_items, max_bytes) do
+    Stream.transform(
+      stream,
+      fn -> {[], 0, 0} end,
+      fn item, {acc, count, bytes} ->
+        acc = [item | acc]
+        count = count + 1
+        bytes = bytes + IO.iodata_length(item)
+
+        if count >= max_items or bytes >= max_bytes do
+          {[Enum.reverse(acc)], {[], 0, 0}}
+        else
+          {[], {acc, count, bytes}}
+        end
+      end,
+      fn
+        {[], _count, _bytes} -> {[], nil}
+        {acc, _count, _bytes} -> {[Enum.reverse(acc)], nil}
+      end,
+      fn _acc -> :ok end
+    )
+  end
 end
 
 defmodule Electric.Shapes.Api.Encoder.JSON do
@@ -87,47 +111,21 @@ defmodule Electric.Shapes.Api.Encoder.JSON do
       Stream.intersperse(items, @json_item_separator),
       [@json_list_end]
     ])
-    |> chunk_by_count_and_bytes(@max_batch_items, @max_batch_bytes)
-  end
-
-  defp chunk_by_count_and_bytes(stream, max_items, max_bytes) do
-    Stream.transform(
-      stream,
-      fn -> {[], 0, 0} end,
-      fn item, {acc, count, bytes} ->
-        acc = [item | acc]
-        count = count + 1
-        bytes = bytes + IO.iodata_length(item)
-
-        if count >= max_items or bytes >= max_bytes do
-          {[Enum.reverse(acc)], {[], 0, 0}}
-        else
-          {[], {acc, count, bytes}}
-        end
-      end,
-      fn
-        {[], _count, _bytes} -> {[], nil}
-        {acc, _count, _bytes} -> {[Enum.reverse(acc)], nil}
-      end,
-      fn _acc -> :ok end
-    )
+    |> Electric.Shapes.Api.Encoder.chunk_by_count_and_bytes(@max_batch_items, @max_batch_bytes)
   end
 end
 
 defmodule Electric.Shapes.Api.Encoder.SSE do
   @behaviour Electric.Shapes.Api.Encoder
 
+  @max_batch_items 100
+  @max_batch_bytes 64 * 1024
+
   @impl Electric.Shapes.Api.Encoder
   def log(item_stream) do
-    # Note that, unlike the JSON log encoder, this doesn't currently use
-    # `Stream.chunk_every/1`.
-    #
-    # This is because it's only handling live events and is usually used
-    # for small updates (the point of enabling SSE mode is to avoid request
-    # overhead when consuming small changes).
-
     item_stream
-    |> Stream.flat_map(&message/1)
+    |> Stream.map(&message/1)
+    |> Electric.Shapes.Api.Encoder.chunk_by_count_and_bytes(@max_batch_items, @max_batch_bytes)
   end
 
   @impl Electric.Shapes.Api.Encoder

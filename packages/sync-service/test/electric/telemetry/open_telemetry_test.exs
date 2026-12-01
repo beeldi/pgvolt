@@ -137,12 +137,15 @@ defmodule Electric.Telemetry.OpenTelemetryTest do
         Repatch.real(:otel_span, :set_attributes, [ctx, attrs])
       end)
 
-      result =
-        OpenTelemetry.with_span("test_span", %{}, @stack_id, fn ->
-          OpenTelemetry.with_flattened_span("inner_op", fn -> :some_result end)
+      {result, memory_calls} =
+        count_process_memory_calls(fn ->
+          OpenTelemetry.with_span("test_span", %{}, @stack_id, fn ->
+            OpenTelemetry.with_flattened_span("inner_op", fn -> :some_result end)
+          end)
         end)
 
       assert result == :some_result
+      assert memory_calls == 2
 
       assert_received {:set_attributes,
                        %{
@@ -199,9 +202,13 @@ defmodule Electric.Telemetry.OpenTelemetryTest do
       # What a sampler that drops the trace leaves current: a span context that records nothing.
       :otel_tracer.set_current_span(:otel_tracer.from_remote_span(1, 1, 0))
 
-      assert OpenTelemetry.with_flattened_span("inner_op", fn -> :some_result end) ==
-               :some_result
+      {result, memory_calls} =
+        count_process_memory_calls(fn ->
+          OpenTelemetry.with_flattened_span("inner_op", fn -> :some_result end)
+        end)
 
+      assert result == :some_result
+      assert memory_calls == 0
       refute_received {:set_attributes, _}
     end
   end
@@ -282,8 +289,143 @@ defmodule Electric.Telemetry.OpenTelemetryTest do
       # What a sampler that drops the trace leaves current: a span context that records nothing.
       :otel_tracer.set_current_span(:otel_tracer.from_remote_span(1, 1, 0))
 
-      assert OpenTelemetry.add_process_memory_attributes(:start) == false
+      {result, memory_calls} =
+        count_process_memory_calls(fn ->
+          OpenTelemetry.add_process_memory_attributes(:start)
+        end)
+
+      assert result == false
+      assert memory_calls == 0
       refute_received {:set_attributes, _}
+    end
+  end
+
+  describe "recording_span?/0 and unobserved span fast path" do
+    test "recording_span?/0 reflects active recording span state" do
+      refute OpenTelemetry.recording_span?()
+
+      OpenTelemetry.with_span("recording_test", %{}, @stack_id, fn ->
+        assert OpenTelemetry.recording_span?()
+      end)
+
+      :otel_tracer.set_current_span(:otel_tracer.from_remote_span(1, 1, 0))
+      refute OpenTelemetry.recording_span?()
+
+      OpenTelemetry.with_span("non_recording_child", %{}, @stack_id, fn ->
+        refute OpenTelemetry.recording_span?()
+      end)
+    end
+
+    test "skips telemetry span setup when OTel span is excluded and no handlers are attached" do
+      test_pid = self()
+      Repatch.patch(Sampler, :include_span?, fn _ -> false end)
+
+      Repatch.patch(OpenTelemetry, :get_stack_span_attrs, fn stack_id ->
+        send(test_pid, {:fetched_stack_attrs, stack_id})
+        %{}
+      end)
+
+      assert :fast_result =
+               OpenTelemetry.with_span("unobserved_fast_span", [k: "v"], @stack_id, fn ->
+                 :fast_result
+               end)
+
+      refute_received {:fetched_stack_attrs, _}
+    end
+
+    test "still runs :telemetry.span when a handler is attached to :stop" do
+      pid = self()
+      handler_id = {:stop_handler, make_ref()}
+
+      :telemetry.attach(
+        handler_id,
+        [:electric, :observed_stop_span, :stop],
+        fn _, _, _, _ -> send(pid, :span_stopped) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      Repatch.patch(Sampler, :include_span?, fn _ -> false end)
+
+      assert :ok =
+               OpenTelemetry.with_span("observed_stop_span", %{}, @stack_id, fn ->
+                 :ok
+               end)
+
+      assert_receive :span_stopped
+    end
+
+    test "still runs :telemetry.span when a handler is attached to :exception" do
+      pid = self()
+      handler_id = {:exception_handler, make_ref()}
+
+      :telemetry.attach(
+        handler_id,
+        [:electric, :filter, :filter_using_indexes, :exception],
+        fn _, _, _, _ -> send(pid, :span_exception) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      Repatch.patch(Sampler, :include_span?, fn _ -> false end)
+
+      assert_raise RuntimeError, "boom", fn ->
+        OpenTelemetry.with_span("filter.filter_using_indexes", %{}, @stack_id, fn ->
+          raise "boom"
+        end)
+      end
+
+      assert_receive :span_exception
+    end
+  end
+
+  defp count_process_memory_calls(fun) do
+    Code.ensure_loaded!(OpenTelemetry)
+    target = self()
+
+    tracer =
+      spawn_link(fn ->
+        trace_collector(target, 0)
+      end)
+
+    :erlang.trace(target, true, [:call, {:tracer, tracer}])
+
+    assert :erlang.trace_pattern({OpenTelemetry, :process_memory_attributes, 1}, true, [:local]) ==
+             1
+
+    try do
+      result = fun.()
+      send(tracer, {:stop, self()})
+
+      receive do
+        {:trace_count, ^tracer, count} -> {result, count}
+      end
+    after
+      :erlang.trace_pattern({OpenTelemetry, :process_memory_attributes, 1}, false, [:local])
+      :erlang.trace(target, false, [:call])
+    end
+  end
+
+  defp trace_collector(target, count) do
+    receive do
+      {:trace, ^target, :call, {OpenTelemetry, :process_memory_attributes, _}} ->
+        trace_collector(target, count + 1)
+
+      {:stop, caller} ->
+        ref = :erlang.trace_delivered(target)
+        drain_until_delivered(target, caller, ref, count)
+    end
+  end
+
+  defp drain_until_delivered(target, caller, ref, count) do
+    receive do
+      {:trace, ^target, :call, {OpenTelemetry, :process_memory_attributes, _}} ->
+        drain_until_delivered(target, caller, ref, count + 1)
+
+      {:trace_delivered, ^target, ^ref} ->
+        send(caller, {:trace_count, self(), count})
     end
   end
 end

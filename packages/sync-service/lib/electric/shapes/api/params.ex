@@ -2,6 +2,8 @@ defmodule Electric.Shapes.Api.Params do
   use Ecto.Schema
 
   alias Electric.Replication.LogOffset
+  alias Electric.ShapeCache.ShapeStatus
+  alias Electric.Shapes
   alias Electric.Shapes.Api
   alias Electric.Shapes.DnfPlan
   alias Electric.Shapes.Shape
@@ -9,6 +11,8 @@ defmodule Electric.Shapes.Api.Params do
   import Ecto.Changeset
 
   @tmp_compaction_flag :experimental_compaction
+  @max_cache_handles 50_000
+  @max_variants_per_handle 4
 
   @primary_key false
   defmodule ColumnList do
@@ -163,6 +167,8 @@ defmodule Electric.Shapes.Api.Params do
     field(:locale, :string)
     field(:localized_columns, ColumnList)
     field(:shape_definition, :string)
+    field(:existing_shape_only?, :boolean, default: false, virtual: true)
+    field(:validated_shape_digest, :binary, virtual: true)
     field(:replica, Ecto.Enum, values: [:default, :full], default: :default)
     field(:params, {:map, :string}, default: %{})
     field(@tmp_compaction_flag, :boolean, default: false)
@@ -437,11 +443,64 @@ defmodule Electric.Shapes.Api.Params do
     end
   end
 
+  @doc false
+  def cache_table(stack_id) when is_binary(stack_id) do
+    :"#{inspect(__MODULE__)}.Cache:#{stack_id}"
+  end
+
+  @doc false
+  def init_cache(stack_id) when is_binary(stack_id) do
+    :ets.new(cache_table(stack_id), [
+      :named_table,
+      :public,
+      :set,
+      read_concurrency: true,
+      write_concurrency: true
+    ])
+  end
+
+  @doc false
+  def invalidate_handle(stack_id, handle) when is_binary(stack_id) and is_binary(handle) do
+    case :ets.whereis(cache_table(stack_id)) do
+      :undefined -> :ok
+      table -> :ets.delete(table, handle)
+    end
+
+    :ok
+  end
+
+  @doc false
+  def invalidate_schema(stack_id) when is_binary(stack_id) do
+    try do
+      :ets.update_counter(
+        Electric.StackConfig.table(stack_id),
+        :params_cache_schema_epoch,
+        {2, 1},
+        {:params_cache_schema_epoch, 0}
+      )
+    rescue
+      ArgumentError -> :ok
+    end
+
+    :ok
+  end
+
+  @doc false
+  def clear_cache(stack_id) when is_binary(stack_id) do
+    case :ets.whereis(cache_table(stack_id)) do
+      :undefined -> :ok
+      table -> :ets.delete_all_objects(table)
+    end
+
+    :ok
+  end
+
   defp define_shape(%Ecto.Changeset{valid?: false} = changeset, _api) do
     changeset
   end
 
   defp define_shape(%Ecto.Changeset{} = changeset, api) do
+    handle = get_change(changeset, :handle)
     table = fetch_change!(changeset, :table)
     where = fetch_field!(changeset, :where)
     columns = get_change(changeset, :columns, nil)
@@ -451,61 +510,200 @@ defmodule Electric.Shapes.Api.Params do
     replica = fetch_field!(changeset, :replica)
     params = fetch_field!(changeset, :params)
     compaction_enabled? = fetch_field!(changeset, @tmp_compaction_flag)
+    log_mode = fetch_field!(changeset, :log)
     source_positions = fetch_field!(changeset, :source_positions)
 
-    case Shape.new(
-           table,
-           where: where,
-           params: params,
-           columns: columns,
-           queryable_columns: queryable_columns,
-           locale: locale,
-           localized_columns: localized_columns,
-           replica: replica,
-           inspector: api.inspector,
-           feature_flags: api.feature_flags,
-           storage: %{
-             compaction:
-               if(compaction_enabled? and source_positions == :legacy,
-                 do: :enabled,
-                 else: :disabled
-               )
-           },
-           log_mode: fetch_field!(changeset, :log),
-           source_positions: source_positions,
-           source_generation:
-             if(source_positions == :full_xid,
-               do: Electric.StackConfig.lookup(api.stack_id, :full_xid_source_generation),
-               else: nil
-             )
-         ) do
-      {:ok, shape} ->
-        case DnfPlan.compile(shape) do
-          {:error, reason} ->
-            add_error(changeset, :where, reason)
+    source_generation =
+      if source_positions == :full_xid do
+        Electric.StackConfig.lookup(api.stack_id, :full_xid_source_generation)
+      else
+        nil
+      end
 
-          _ok ->
-            put_change(changeset, :shape_definition, shape)
+    cache_key =
+      if is_binary(handle) do
+        {
+          table,
+          where,
+          columns,
+          queryable_columns,
+          locale,
+          localized_columns,
+          replica,
+          params,
+          compaction_enabled?,
+          log_mode,
+          source_positions,
+          source_generation,
+          api.feature_flags,
+          api.inspector
+        }
+      end
+
+    schema_epoch = if cache_key, do: current_schema_epoch(api.stack_id), else: nil
+
+    case lookup_cached_shape(api.stack_id, handle, cache_key, schema_epoch) do
+      {:ok, shape, existing_only?, digest} ->
+        changeset
+        |> put_change(:shape_definition, shape)
+        |> put_change(:existing_shape_only?, existing_only?)
+        |> put_change(:validated_shape_digest, digest)
+
+      :miss ->
+        case new_or_existing_shape(
+               table,
+               api.stack_id,
+               handle,
+               where: where,
+               params: params,
+               columns: columns,
+               queryable_columns: queryable_columns,
+               locale: locale,
+               localized_columns: localized_columns,
+               replica: replica,
+               inspector: api.inspector,
+               feature_flags: api.feature_flags,
+               storage: %{
+                 compaction:
+                   if(compaction_enabled? and source_positions == :legacy,
+                     do: :enabled,
+                     else: :disabled
+                   )
+               },
+               log_mode: log_mode,
+               source_positions: source_positions,
+               source_generation: source_generation
+             ) do
+          {:ok, shape, existing_only?} ->
+            case DnfPlan.compile(shape) do
+              {:error, reason} ->
+                add_error(changeset, :where, reason)
+
+              _ok ->
+                digest =
+                  maybe_cache_shape(
+                    api.stack_id,
+                    handle,
+                    cache_key,
+                    schema_epoch,
+                    shape,
+                    existing_only?
+                  )
+
+                changeset
+                |> put_change(:shape_definition, shape)
+                |> put_change(:existing_shape_only?, existing_only?)
+                |> maybe_put_validated_digest(digest)
+            end
+
+          {:error, :connection_not_available} ->
+            add_error(
+              changeset,
+              :connection,
+              "Cannot connect to the database to verify the table. Please try again later."
+            )
+
+          {:error, {field, reasons}} ->
+            Enum.reduce(List.wrap(reasons), changeset, fn
+              {message, keys}, changeset ->
+                add_error(changeset, field, message, keys)
+
+              message, changeset when is_binary(message) ->
+                add_error(changeset, field, message)
+            end)
+
+          {:error, %NimbleOptions.ValidationError{message: message, key: key}} ->
+            add_error(changeset, key, message)
+        end
+    end
+  end
+
+  defp maybe_put_validated_digest(changeset, nil), do: changeset
+
+  defp maybe_put_validated_digest(changeset, digest),
+    do: put_change(changeset, :validated_shape_digest, digest)
+
+  defp current_schema_epoch(stack_id) do
+    :ets.lookup_element(Electric.StackConfig.table(stack_id), :params_cache_schema_epoch, 2, 0)
+  rescue
+    ArgumentError -> 0
+  end
+
+  defp lookup_cached_shape(_stack_id, nil, _cache_key, _schema_epoch), do: :miss
+
+  defp lookup_cached_shape(stack_id, handle, cache_key, schema_epoch) do
+    with table when table != :undefined <- :ets.whereis(cache_table(stack_id)),
+         true <- ShapeStatus.available?(stack_id),
+         [{^handle, entries}] <- :ets.lookup(table, handle),
+         {^cache_key, ^schema_epoch, shape, existing_only?, digest} <-
+           List.keyfind(entries, cache_key, 0) do
+      if ShapeStatus.validate_shape_handle_digest(stack_id, handle, digest) == :ok do
+        {:ok, shape, existing_only?, digest}
+      else
+        :ets.delete(table, handle)
+        :miss
+      end
+    else
+      _ -> :miss
+    end
+  rescue
+    ArgumentError -> :miss
+  end
+
+  defp maybe_cache_shape(_stack_id, nil, _cache_key, _schema_epoch, _shape, _existing_only?),
+    do: nil
+
+  defp maybe_cache_shape(stack_id, handle, cache_key, schema_epoch, shape, existing_only?) do
+    with table when table != :undefined <- :ets.whereis(cache_table(stack_id)),
+         true <- ShapeStatus.available?(stack_id),
+         digest = Shape.comparable_digest(shape),
+         :ok <- ShapeStatus.validate_shape_handle_digest(stack_id, handle, digest),
+         true <- current_schema_epoch(stack_id) == schema_epoch do
+      entry = {cache_key, schema_epoch, shape, existing_only?, digest}
+
+      case :ets.lookup(table, handle) do
+        [{^handle, entries}] ->
+          updated =
+            [entry | Enum.reject(entries, &(elem(&1, 0) == cache_key))]
+            |> Enum.take(@max_variants_per_handle)
+
+          :ets.insert(table, {handle, updated})
+
+        [] ->
+          if :ets.info(table, :size) >= @max_cache_handles do
+            case :ets.first(table) do
+              :"$end_of_table" -> :ok
+              evict_key -> :ets.delete(table, evict_key)
+            end
+          end
+
+          :ets.insert(table, {handle, [entry]})
+      end
+
+      digest
+    else
+      _ -> nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
+  defp new_or_existing_shape(table, stack_id, handle, opts) do
+    case Shape.new(table, opts) do
+      {:ok, shape} ->
+        {:ok, shape, false}
+
+      {:error, {:where, _}} = error when is_binary(handle) ->
+        # The URI must describe the shape already registered under this handle.
+        with {:ok, shape} <- Shape.parse_existing(table, opts),
+             :ok <- Shapes.validate_shape_handle(stack_id, handle, shape) do
+          {:ok, shape, true}
+        else
+          _ -> error
         end
 
-      {:error, :connection_not_available} ->
-        add_error(
-          changeset,
-          :connection,
-          "Cannot connect to the database to verify the table. Please try again later."
-        )
-
-      {:error, {field, reasons}} ->
-        Enum.reduce(List.wrap(reasons), changeset, fn
-          {message, keys}, changeset ->
-            add_error(changeset, field, message, keys)
-
-          message, changeset when is_binary(message) ->
-            add_error(changeset, field, message)
-        end)
-
-      {:error, %NimbleOptions.ValidationError{message: message, key: key}} ->
-        add_error(changeset, key, message)
+      error ->
+        error
     end
   end
 
