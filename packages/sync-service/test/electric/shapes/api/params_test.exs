@@ -40,6 +40,18 @@ defmodule Electric.Shapes.Api.ParamsTest do
     end
   end
 
+  describe "ColumnList.cast/1" do
+    test "accepts non-empty list of non-empty strings and rejects non-string elements" do
+      assert {:ok, ["id", "name"]} = Params.ColumnList.cast(["id", "name"])
+      assert :error = Params.ColumnList.cast([])
+      assert :error = Params.ColumnList.cast(["id", 123])
+      assert :error = Params.ColumnList.cast(["id", nil])
+
+      assert {:error, message: "Invalid zero-length identifier"} =
+               Params.ColumnList.cast(["id", ""])
+    end
+  end
+
   describe "steady-state shape param validation cache" do
     @describetag :tmp_dir
 

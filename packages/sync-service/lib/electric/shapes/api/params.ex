@@ -39,7 +39,8 @@ defmodule Electric.Shapes.Api.Params do
     defp validate_column_names(columns) do
       Enum.reduce_while(columns, {:ok, columns}, fn
         "", _acc -> {:halt, {:error, message: "Invalid zero-length identifier"}}
-        _, acc -> {:cont, acc}
+        col, acc when is_binary(col) -> {:cont, acc}
+        _, _acc -> {:halt, :error}
       end)
     end
   end

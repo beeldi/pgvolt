@@ -54,7 +54,8 @@ The name in brackets is the one a changeset uses. Before editing `packages/sync-
 - Anything the fork adds to the HTTP API or the protocol is opt-in. Its section in
   `packages/sync-service/README.md` is titled "(experimental)" and says the protocol may change. Today:
   subset snapshot row cap, full transaction provenance, live-request multiplexing, locale-projected
-  columns, covered LSN wait, shape generation reclaim, and read-only health probes.
+  columns, covered LSN wait, shape generation reclaim, read-only health probes, and stateless
+  request-body shape requests.
 - A request that opts into nothing gets upstream's protocol: same responses, same headers, same shape
   identity. An upstream client keeps working against this service unchanged.
 - Performance features are environment switches, off when unset. CI runs the service suite and part of

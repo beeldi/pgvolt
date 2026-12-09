@@ -80,6 +80,41 @@ defmodule Electric.ConfigTest do
     end
   end
 
+  test "runtime config wires ELECTRIC_MAX_SHAPE_REQUEST_BODY_BYTES and post_shape_requests flag" do
+    assert Electric.Config.parse_feature_flags("post_shape_requests") == ["post_shape_requests"]
+
+    assert Electric.Config.parse_feature_flags("full_xid_source_positions, post_shape_requests") ==
+             ["full_xid_source_positions", "post_shape_requests"]
+
+    read_config =
+      runtime_option("ELECTRIC_MAX_SHAPE_REQUEST_BODY_BYTES", :max_shape_request_body_bytes)
+
+    assert read_config.(nil) == nil
+    assert Electric.Config.default(:max_shape_request_body_bytes) == 262_144
+    assert read_config.("65536") == 65_536
+
+    assert %{max_shape_request_body_bytes: 65_536} =
+             Electric.Application.api(max_shape_request_body_bytes: 65_536)
+
+    original = Application.fetch_env(:electric, :max_shape_request_body_bytes)
+
+    on_exit(fn ->
+      case original do
+        {:ok, value} -> Application.put_env(:electric, :max_shape_request_body_bytes, value)
+        :error -> Application.delete_env(:electric, :max_shape_request_body_bytes)
+      end
+    end)
+
+    Application.put_env(:electric, :max_shape_request_body_bytes, 131_072)
+    assert %{max_shape_request_body_bytes: 131_072} = Electric.Application.api([])
+
+    for invalid <- ["0", "-1", "1.5", "8388609", "not-a-number"] do
+      assert_raise RuntimeError, ~r/ELECTRIC_MAX_SHAPE_REQUEST_BODY_BYTES/, fn ->
+        read_config.(invalid)
+      end
+    end
+  end
+
   test "runtime config switches :default_formatter to JsonFormatter when ELECTRIC_LOG_FORMAT=json" do
     original_format = System.get_env("ELECTRIC_LOG_FORMAT")
     original_colors = System.get_env("ELECTRIC_LOG_COLORS")

@@ -211,6 +211,43 @@ defmodule Electric.Plug.UtilsTest do
              end)
     end
 
+    test "emits allowlisted body shape and nested subset attrs when body_shape_request? is true" do
+      conn =
+        Plug.Test.conn(:post, "/v1/shape")
+        |> Plug.Conn.fetch_query_params()
+        |> Plug.Conn.assign(:body_shape_request?, true)
+        |> Plug.Conn.assign(:body_params, %{
+          "table" => "employees",
+          "where" => "firm_id = $1",
+          "params" => %{"1" => "10"},
+          "columns" => ["id", "name"],
+          "offset" => "-1",
+          "live" => false,
+          "secret" => "must-never-export",
+          "attacker_key" => "must-never-export",
+          "subset" => %{
+            "where" => "division_id = 1",
+            "limit" => 5,
+            "order_by" => "id ASC"
+          }
+        })
+
+      attrs = Utils.common_open_telemetry_attrs(conn)
+
+      assert attrs["http.body_param.table"] == "employees"
+      assert attrs["http.body_param.where"] == "firm_id = $1"
+      assert attrs["http.body_param.params"] == ~s(%{"1" => "10"})
+      assert attrs["http.body_param.columns"] == "id,name"
+      assert attrs["http.body_param.offset"] == "-1"
+      assert attrs["http.body_param.live"] == false
+      assert attrs["http.body_param.subset.where"] == "division_id = 1"
+      assert attrs["http.body_param.subset.limit"] == 5
+      assert attrs["http.body_param.subset.order_by"] == "id ASC"
+      refute Map.has_key?(attrs, "http.body_param.secret")
+      refute Map.has_key?(attrs, "http.body_param.attacker_key")
+      refute Map.has_key?(attrs, "http.body_param.subset.offset")
+    end
+
     test "bounds request header attributes to the telemetry allowlist" do
       attacker_headers = for i <- 1..200, do: {"x-attacker-#{i}", "v"}
 

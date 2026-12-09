@@ -222,6 +222,7 @@ defmodule Electric.Application do
       send_cache_headers?: get_env(opts, :send_cache_headers?),
       max_concurrent_requests: get_env(opts, :max_concurrent_requests),
       subset_max_rows: get_env(opts, :subset_max_rows),
+      max_shape_request_body_bytes: get_env(opts, :max_shape_request_body_bytes),
       secret: Application.get_env(:electric, :secret)
     )
     |> Keyword.merge(Keyword.take(opts, [:encoder, :inspector]))

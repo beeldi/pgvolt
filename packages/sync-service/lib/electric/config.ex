@@ -36,7 +36,7 @@ defmodule Electric.Config do
 
   @type instance_id :: String.t()
 
-  @known_feature_flags ~w[full_xid_source_positions]
+  @known_feature_flags ~w[full_xid_source_positions post_shape_requests]
   @default_storage_dir "./persistent"
 
   @defaults [
@@ -89,6 +89,9 @@ defmodule Electric.Config do
     consumer_partitions: nil,
     # This value should be tuned for the hardware it's running on.
     max_concurrent_requests: %{initial: 300, existing: 10_000},
+    # Maximum JSON request body size accepted by POST /v1/shape when the
+    # `post_shape_requests` feature flag is enabled.
+    max_shape_request_body_bytes: 262_144,
     ## Storage
     storage_dir: @default_storage_dir,
     storage: &Electric.Config.Defaults.storage/0,
@@ -939,6 +942,27 @@ defmodule Electric.Config do
     do: {:ok, rows}
 
   def validate_subset_max_rows(_), do: {:error, @subset_max_rows_error}
+
+  @max_shape_request_body_bytes_limit 8 * 1024 * 1024
+  @max_shape_request_body_bytes_error "must be an integer between 1 and #{@max_shape_request_body_bytes_limit}"
+
+  def parse_max_shape_request_body_bytes!(value) do
+    with {bytes, ""} <- Integer.parse(value),
+         {:ok, bytes} <- validate_max_shape_request_body_bytes(bytes) do
+      bytes
+    else
+      _ ->
+        raise Dotenvy.Error,
+          message: "ELECTRIC_MAX_SHAPE_REQUEST_BODY_BYTES #{@max_shape_request_body_bytes_error}"
+    end
+  end
+
+  def validate_max_shape_request_body_bytes(bytes)
+      when is_integer(bytes) and bytes in 1..@max_shape_request_body_bytes_limit,
+      do: {:ok, bytes}
+
+  def validate_max_shape_request_body_bytes(_),
+    do: {:error, @max_shape_request_body_bytes_error}
 
   @valid_spawn_opts ~w[min_bin_vheap_size min_heap_size priority fullsweep_after message_queue_data]
 
