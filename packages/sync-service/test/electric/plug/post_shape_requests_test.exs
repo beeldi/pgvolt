@@ -980,6 +980,7 @@ defmodule Electric.Plug.PostShapeRequestsTest do
       # 6. HTTP/2 (h2c) sub-MinRate trickle hits Bandit HTTP/2's read_timeout cleanly -> 408
       #    with no-store and NO forbidden `connection: close` header.
       {:ok, h2_408_conn} = Mint.HTTP2.connect(:http, "127.0.0.1", port)
+      h2_408_socket = Mint.HTTP2.get_socket(h2_408_conn)
 
       try do
         {:ok, h2_408_conn, req_ref} =
@@ -1000,7 +1001,9 @@ defmodule Electric.Plug.PostShapeRequestsTest do
             case Mint.HTTP2.stream_request_body(conn_acc, req_ref, " ") do
               {:ok, conn_acc} ->
                 receive do
-                  msg when elem(msg, 0) in [:tcp, :tcp_closed, :tcp_error] ->
+                  msg
+                  when elem(msg, 0) in [:tcp, :tcp_closed, :tcp_error] and
+                         elem(msg, 1) == h2_408_socket ->
                     {:ok, conn_acc, responses} = Mint.HTTP2.stream(conn_acc, msg)
 
                     next_status =
@@ -1046,6 +1049,10 @@ defmodule Electric.Plug.PostShapeRequestsTest do
       #    which continuously extends Bandit HTTP/2's internal deadline) is cut off by
       #    ServeWatchdog (RST_STREAM) and reclaims its admission permit BEFORE client close.
       {:ok, h2_conn} = Mint.HTTP2.connect(:http, "127.0.0.1", port)
+      h2_socket = Mint.HTTP2.get_socket(h2_conn)
+      # A frame from step 6's closed connection can arrive late. Mint answers `:unknown` for a
+      # message from another socket, so the loop below only takes its own socket's messages.
+      send(self(), {:tcp, h2_408_socket, <<>>})
 
       try do
         {:ok, h2_conn, req_ref} =
@@ -1067,7 +1074,9 @@ defmodule Electric.Plug.PostShapeRequestsTest do
             case Mint.HTTP2.stream_request_body(conn_acc, req_ref, String.duplicate(" ", 32)) do
               {:ok, conn_acc} ->
                 receive do
-                  msg when elem(msg, 0) in [:tcp, :tcp_closed, :tcp_error] ->
+                  msg
+                  when elem(msg, 0) in [:tcp, :tcp_closed, :tcp_error] and
+                         elem(msg, 1) == h2_socket ->
                     case Mint.HTTP2.stream(conn_acc, msg) do
                       {:ok, conn_acc, responses} ->
                         case Enum.find(responses, &match?({:error, ^req_ref, _}, &1)) do
