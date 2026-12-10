@@ -112,6 +112,8 @@ defmodule Electric.StackSupervisor.Telemetry do
       # shape responses killed because their client stopped reading. Untagged: the shape
       # handle is unbounded, and the warning log names it.
       Telemetry.Metrics.sum("electric.plug.serve_shape.reaped.count"),
+      # POST shape body reads killed because the client stalled past the read deadline.
+      Telemetry.Metrics.sum("electric.plug.body_shape_request.reaped.count"),
       # the replication socket has been paused longer than the retry budget, i.e. an ack nobody is
       # going to send. This is the only detector for a slot held open by such a pause, and the
       # check that watches for it reports rather than acts, so the report has to arrive somewhere.

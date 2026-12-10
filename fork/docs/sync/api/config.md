@@ -293,6 +293,20 @@ without a `limit` return `400` if the result would exceed the cap.
 
 </EnvVarConfig>
 
+### ELECTRIC_MAX_SHAPE_REQUEST_BODY_BYTES
+
+<EnvVarConfig
+    name="ELECTRIC_MAX_SHAPE_REQUEST_BODY_BYTES"
+    defaultValue="262144"
+    example="524288">
+
+Added by this fork. Default: `262144` (256 KiB). Maximum JSON request body size, in bytes,
+accepted for stateless `POST /v1/shape` body shape requests when the `post_shape_requests` feature
+flag is enabled. Accepts a positive integer up to `8388608` (8 MiB). Requests whose body exceeds
+this limit receive `413 Payload Too Large`.
+
+</EnvVarConfig>
+
 ### ELECTRIC_SECRET
 
 <EnvVarConfig
@@ -613,9 +627,10 @@ Feature flags enable staged rollouts of new capabilities that are not yet enable
     name="ELECTRIC_FEATURE_FLAGS"
     defaultValue="">
 
-Comma-separated list of feature flags to enable. This fork has one:
+Comma-separated list of feature flags to enable. This fork defines:
 
 - `full_xid_source_positions` lets shape requests ask for full transaction provenance with `source_positions=full_xid`. Without the flag such a request gets `426`. See [full transaction provenance](../../../../packages/sync-service/README.md#full-transaction-provenance-experimental) in the sync service README.
+- `post_shape_requests` lets `POST /v1/shape` accept shape and tailing parameters in an `application/json` request body instead of the URL query string. Off by default; bounded by `ELECTRIC_MAX_SHAPE_REQUEST_BODY_BYTES`. See [stateless request-body shape requests](../../../../packages/sync-service/README.md#stateless-request-body-shape-requests-experimental) in the sync service README.
 
 </EnvVarConfig>
 

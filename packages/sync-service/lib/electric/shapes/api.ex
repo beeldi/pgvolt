@@ -29,6 +29,10 @@ defmodule Electric.Shapes.Api do
     stale_age: [type: :integer],
     send_cache_headers?: [type: :boolean],
     subset_max_rows: [type: {:custom, Electric.Config, :validate_subset_max_rows, []}],
+    max_shape_request_body_bytes: [
+      type: {:custom, Electric.Config, :validate_max_shape_request_body_bytes, []},
+      default: Electric.Config.default(:max_shape_request_body_bytes)
+    ],
     encoder: [type: :atom],
     max_concurrent_requests: [
       type: :map,
@@ -53,6 +57,7 @@ defmodule Electric.Shapes.Api do
     :feature_flags,
     :max_concurrent_requests,
     :subset_max_rows,
+    max_shape_request_body_bytes: Electric.Config.default(:max_shape_request_body_bytes),
     allow_shape_deletion: false,
     keepalive_interval: 21_000,
     long_poll_timeout: 20_000,
@@ -766,7 +771,8 @@ defmodule Electric.Shapes.Api do
   def if_not_modified(conn, request) do
     etag = Response.etag(request.response, quote: false)
 
-    if is_nil(request.params.subset) and etag in if_none_match(conn) do
+    if conn.assigns[:body_shape_request?] != true and is_nil(request.params.subset) and
+         etag in if_none_match(conn) do
       %{response: response} =
         Request.update_response(
           request,

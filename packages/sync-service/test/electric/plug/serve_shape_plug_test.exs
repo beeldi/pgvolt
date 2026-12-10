@@ -91,11 +91,18 @@ defmodule Electric.Plug.ServeShapePlugTest do
       stack_id: ctx.stack_id,
       inspector: Access.get(ctx, :inspector, @inspector),
       feature_flags: Access.get(ctx, :feature_flags, []),
+      max_shape_request_body_bytes:
+        Access.get(
+          ctx,
+          :max_shape_request_body_bytes,
+          Electric.Config.default(:max_shape_request_body_bytes)
+        ),
       stack_ready_timeout: Access.get(ctx, :stack_ready_timeout, 100),
       long_poll_timeout: long_poll_timeout(ctx),
       sse_timeout: sse_timeout(ctx),
       max_age: max_age(ctx),
       stale_age: stale_age(ctx),
+      send_cache_headers?: Access.get(ctx, :send_cache_headers?, true),
       max_concurrent_requests:
         Access.get(ctx, :max_concurrent_requests, %{initial: 300, existing: 10_000})
     )
@@ -2619,6 +2626,584 @@ defmodule Electric.Plug.ServeShapePlugTest do
       ~s("#{@test_shape_handle}:#{offset}:#{@test_offset}")
     )
     |> call_serve_shape_plug(ctx)
+  end
+
+  describe "stateless POST body shape requests (post_shape_requests flag)" do
+    setup :with_lsn_tracker
+
+    setup ctx do
+      {:via, _, {registry_name, registry_key}} =
+        Electric.Shapes.Supervisor.name(ctx.stack_id)
+
+      {:ok, _} = Registry.register(registry_name, registry_key, nil)
+      set_status_to_active(ctx)
+
+      patch_storage(
+        for_shape: fn @test_shape_handle, _opts -> @test_opts end,
+        get_chunk_end_log_offset: fn _, @test_opts -> @test_offset end,
+        get_log_stream: fn _, _, @test_opts -> [] end
+      )
+
+      :ok
+    end
+
+    defp post_body_shape(body, ctx, opts \\ []) do
+      path = Keyword.get(opts, :path, "/")
+      content_type = Keyword.get(opts, :content_type, "application/json")
+      raw_body = if is_binary(body), do: body, else: Jason.encode!(body)
+
+      conn = Plug.Test.conn(:post, path, raw_body)
+
+      conn =
+        case content_type do
+          nil -> conn
+          ct -> put_req_header(conn, "content-type", ct)
+        end
+
+      conn =
+        Enum.reduce(Keyword.get(opts, :headers, []), conn, fn {k, v}, acc ->
+          put_req_header(acc, k, v)
+        end)
+
+      call_serve_shape_plug(conn, ctx)
+    end
+
+    test "rejects body-only POST shape requests cleanly when feature flag is OFF", ctx do
+      conn = post_body_shape(%{"table" => "public.users", "offset" => "-1"}, ctx)
+
+      assert conn.status == 400
+      assert %{"errors" => %{"offset" => ["can't be blank"]}} = Jason.decode!(conn.resp_body)
+    end
+
+    test "preserves legacy 304 Not Modified and error headers on POST when feature flag is OFF",
+         ctx do
+      patch_shape_cache(
+        resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+          {@test_shape_handle, @test_offset}
+        end,
+        has_shape?: fn @test_shape_handle, _opts -> true end,
+        await_snapshot_start: fn @test_shape_handle, _opts -> :started end
+      )
+
+      conn_304 =
+        post_body_shape(
+          "",
+          ctx,
+          path: "/?table=public.users&offset=#{@start_offset_50}&handle=#{@test_shape_handle}",
+          headers: [
+            {"if-none-match", ~s("#{@test_shape_handle}:#{@start_offset_50}:#{@test_offset}")}
+          ]
+        )
+
+      assert conn_304.status == 304
+
+      bad_json_conn =
+        post_body_shape(
+          "not json",
+          ctx,
+          path: "/?table=public.users&offset=-1"
+        )
+
+      assert bad_json_conn.status == 400
+
+      assert get_resp_header(bad_json_conn, "cache-control") == [
+               "max-age=0, private, must-revalidate"
+             ]
+
+      assert get_resp_header(bad_json_conn, "surrogate-control") == []
+    end
+
+    @tag feature_flags: ["post_shape_requests"]
+    test "serves a shape from JSON body with no-store cache headers and no ETag when flag is ON",
+         ctx do
+      patch_shape_cache(
+        get_or_create_shape_handle: fn @test_shape, _stack_id, _opts ->
+          {@test_shape_handle, @test_offset}
+        end,
+        await_snapshot_start: fn @test_shape_handle, _opts -> :started end
+      )
+
+      conn =
+        post_body_shape(
+          %{
+            "table" => "public.users",
+            "offset" => "-1",
+            "live" => false
+          },
+          ctx,
+          content_type: "APPLICATION/JSON; charset=UTF-8"
+        )
+
+      assert conn.status == 200
+      assert get_resp_header(conn, "electric-handle") == [@test_shape_handle]
+      assert get_resp_header(conn, "cache-control") == ["no-store"]
+      assert get_resp_header(conn, "surrogate-control") == ["no-store"]
+      assert get_resp_header(conn, "etag") == []
+      assert conn.assigns.request.params.live == false
+      # Raw decoded JSON body is cleared after validation so long-polls do not pin it.
+      assert conn.assigns.body_params == %{}
+    end
+
+    @tag feature_flags: ["post_shape_requests"], send_cache_headers?: false
+    test "enforces no-store unconditionally even when send_cache_headers? is false (including 500)",
+         ctx do
+      patch_shape_cache(
+        get_or_create_shape_handle: fn @test_shape, _stack_id, _opts ->
+          if Process.get(:raise_in_shape_cache) do
+            raise "boom"
+          else
+            {@test_shape_handle, @test_offset}
+          end
+        end,
+        await_snapshot_start: fn @test_shape_handle, _opts -> :started end
+      )
+
+      ok_conn = post_body_shape(%{"table" => "public.users", "offset" => "-1"}, ctx)
+      assert ok_conn.status == 200
+      assert get_resp_header(ok_conn, "cache-control") == ["no-store"]
+      assert get_resp_header(ok_conn, "surrogate-control") == ["no-store"]
+      assert get_resp_header(ok_conn, "etag") == []
+
+      Process.put(:raise_in_shape_cache, true)
+
+      err =
+        assert_raise Plug.Conn.WrapperError, fn ->
+          post_body_shape(%{"table" => "public.users", "offset" => "-1"}, ctx)
+        end
+
+      assert err.conn.status == 500
+      assert get_resp_header(err.conn, "cache-control") == ["no-store"]
+      assert get_resp_header(err.conn, "surrogate-control") == ["no-store"]
+    end
+
+    @tag feature_flags: ["post_shape_requests"]
+    test "enforces strict application/json Content-Type with 415 and HTTP/1 Connection: close",
+         ctx do
+      for ct <- [
+            nil,
+            "text/plain",
+            "application/x-www-form-urlencoded",
+            "application/problem+json",
+            "application/json; charset=iso-8859-1"
+          ] do
+        conn =
+          post_body_shape(%{"table" => "public.users", "offset" => "-1"}, ctx, content_type: ct)
+
+        assert {415, %{"error" => "Content-Type must be application/json"}} =
+                 {conn.status, Jason.decode!(conn.resp_body)}
+
+        assert get_resp_header(conn, "cache-control") == ["no-store"]
+        assert get_resp_header(conn, "surrogate-control") == ["no-store"]
+        assert get_resp_header(conn, "connection") == ["close"]
+      end
+    end
+
+    @tag feature_flags: ["post_shape_requests"], max_shape_request_body_bytes: 128
+    test "returns 413 with Connection: close for oversized body or declared Content-Length",
+         ctx do
+      oversized = %{
+        "table" => "public.users",
+        "offset" => "-1",
+        "where" => "value = '" <> String.duplicate("x", 200) <> "'"
+      }
+
+      conn = post_body_shape(oversized, ctx)
+
+      assert {413, %{"error" => "Request body too large"}} =
+               {conn.status, Jason.decode!(conn.resp_body)}
+
+      assert get_resp_header(conn, "cache-control") == ["no-store"]
+      assert get_resp_header(conn, "surrogate-control") == ["no-store"]
+      assert get_resp_header(conn, "connection") == ["close"]
+
+      # Oversized declared Content-Length fails immediately before reading body.
+      declared_conn =
+        post_body_shape(
+          %{"table" => "public.users", "offset" => "-1"},
+          ctx,
+          headers: [{"content-length", "999999"}]
+        )
+
+      assert {413, %{"error" => "Request body too large"}} =
+               {declared_conn.status, Jason.decode!(declared_conn.resp_body)}
+
+      assert get_resp_header(declared_conn, "connection") == ["close"]
+    end
+
+    @tag feature_flags: ["post_shape_requests"]
+    test "rejects empty, invalid, non-object, invalid UTF-8, deep, and duplicate-member JSON bodies with 400",
+         ctx do
+      deep_json =
+        String.duplicate("{\"a\":", 10) <> "1" <> String.duplicate("}", 10)
+
+      many_items_json =
+        "{\"columns\":[" <> Enum.map_join(1..4_100, ",", &"\"c#{&1}\"") <> "]}"
+
+      for {raw, expected_error} <- [
+            {"", "Request body must be a JSON object"},
+            {"not valid json", "Invalid JSON in request body"},
+            {<<"{", 0xFF, "}">>, "Invalid JSON in request body"},
+            {Jason.encode!(["not", "an", "object"]), "Request body must be a JSON object"},
+            {~s({"table":"public.users","table":"public.users","offset":"-1"}),
+             "Duplicate JSON member in request body"},
+            {~s({"table":"public.users","\\u0074able":"public.users","offset":"-1"}),
+             "Duplicate JSON member in request body"},
+            {~s({"table":"public.users","offset":"-1","subset":{"limit":1,"limit":2}}),
+             "Duplicate JSON member in request body"},
+            {deep_json, "Request body exceeds maximum JSON nesting or size"},
+            {many_items_json, "Request body exceeds maximum JSON nesting or size"}
+          ] do
+        conn = post_body_shape(raw, ctx)
+
+        assert {400, %{"error" => ^expected_error}} = {conn.status, Jason.decode!(conn.resp_body)}
+        assert get_resp_header(conn, "cache-control") == ["no-store"]
+        assert get_resp_header(conn, "surrogate-control") == ["no-store"]
+      end
+    end
+
+    defmodule TimeoutMoreAdapter do
+      @moduledoc false
+      def read_req_body(state, opts) do
+        Process.sleep(min(Keyword.get(opts, :read_timeout, 10), 20))
+        {:more, "{\"table\":", state}
+      end
+
+      def get_http_protocol(protocol), do: protocol
+      def send_resp(state, status, headers, body), do: {:ok, body, {status, headers, state}}
+    end
+
+    @tag feature_flags: ["post_shape_requests"]
+    test "maps short incomplete :more past read deadline to 408 rather than 413", ctx do
+      api = build_plug_opts(ctx)[:api]
+
+      conn =
+        Plug.Test.conn(:post, "/")
+        |> put_req_header("content-type", "application/json")
+        |> Map.put(:adapter, {TimeoutMoreAdapter, :"HTTP/1.1"})
+        |> Electric.Plug.BodyShapeRequest.read_and_parse(api, read_timeout_ms: 5)
+
+      assert conn.status == 408
+      assert %{"error" => "Request body read timed out"} = Jason.decode!(conn.resp_body)
+      assert get_resp_header(conn, "cache-control") == ["no-store"]
+      assert get_resp_header(conn, "surrogate-control") == ["no-store"]
+      assert get_resp_header(conn, "connection") == ["close"]
+
+      # HTTP/2 must never emit the forbidden `connection: close` header.
+      h2_conn =
+        Plug.Test.conn(:post, "/")
+        |> put_req_header("content-type", "application/json")
+        |> Map.put(:adapter, {TimeoutMoreAdapter, :"HTTP/2"})
+        |> Electric.Plug.BodyShapeRequest.read_and_parse(api, read_timeout_ms: 5)
+
+      assert h2_conn.status == 408
+      assert get_resp_header(h2_conn, "connection") == []
+    end
+
+    test "bounds body telemetry strings in bytes as well as graphemes" do
+      # Each grapheme is 41 bytes (`a` + 20 two-byte combining accents): 200 graphemes = 8200 bytes.
+      heavy_grapheme = "a" <> String.duplicate(<<0xCC, 0x81>>, 20)
+      wide_where = String.duplicate(heavy_grapheme, 200)
+
+      snapshot =
+        Electric.Plug.BodyShapeRequest.telemetry_snapshot(
+          %{"table" => "public.users", "where" => wide_where},
+          false
+        )
+
+      assert byte_size(snapshot.where) <= 4_096
+      assert String.valid?(snapshot.where)
+      assert byte_size(snapshot.body_attrs["http.body_param.where"]) <= 4_096
+      assert String.valid?(snapshot.body_attrs["http.body_param.where"])
+    end
+
+    @tag feature_flags: ["post_shape_requests"]
+    test "rejects invalid JSON field types without crashing", ctx do
+      cases = [
+        {%{"table" => "public.users", "offset" => "-1", "live" => nil}, "live"},
+        {%{"table" => "public.users", "offset" => "-1", "live" => 1}, "live"},
+        {%{"table" => "public.users", "offset" => "-1", "live" => ""}, "live"},
+        {%{
+           "table" => "public.users",
+           "offset" => "-1",
+           "live" => true,
+           "live_sse" => true,
+           "experimental_live_sse" => false
+         }, "live_sse"},
+        {%{"table" => "public.users", "offset" => "-1", "columns" => nil}, "columns"},
+        {%{"table" => "public.users", "offset" => "-1", "columns" => ["id", 123]}, "columns"},
+        {%{"table" => "public.users", "offset" => "-1", "columns" => []}, "columns"},
+        {%{"table" => "public.users", "offset" => "-1", "params" => nil}, "params"},
+        {%{"table" => "public.users", "offset" => "-1", "params" => %{"1" => 123}}, "params"},
+        {%{"table" => "public.users", "offset" => "-1", "replica" => nil}, "replica"},
+        {%{"table" => "public.users", "offset" => "-1", "log" => nil}, "log"},
+        {%{"table" => "public.users", "offset" => "-1", "cursor" => 123}, "cursor"},
+        {%{"table" => "public.users", "offset" => "-1", "cursor" => String.duplicate("9", 65)},
+         "cursor"},
+        {%{"table" => "public.users", "offset" => "-1", "wait_for_lsn" => nil}, "wait_for_lsn"},
+        {%{"table" => "public.users", "offset" => "-1", "subset" => "bad"}, "subset"},
+        {%{"table" => "public.users", "offset" => "-1", "subset" => %{"params" => ~s({"1":"a"})}},
+         "subset"},
+        {%{"table" => "public.users", "offset" => "-1", "limit" => 10}, "limit"},
+        {%{"table" => "public.users", "offset" => "-1", "order_by" => "id"}, "order_by"}
+      ]
+
+      for {body, expected_field} <- cases do
+        conn = post_body_shape(body, ctx)
+        assert conn.status == 400
+        assert %{"errors" => errors} = Jason.decode!(conn.resp_body)
+
+        assert Map.has_key?(errors, expected_field),
+               "expected error on #{expected_field}, got #{inspect(errors)}"
+      end
+    end
+
+    @tag feature_flags: ["post_shape_requests"]
+    test "fails closed on non-credential or odd-spelled query params and rejects mixed body shape params",
+         ctx do
+      for {path, body, expected_keys} <- [
+            {"/?table=public.users&offset=-1", %{"table" => "public.users"}, ["table"]},
+            {"/?table=public.users&offset=-1&where=id+%3D+1",
+             %{"table" => "public.users", "where" => "id = 2"}, ["table", "where"]},
+            {"/?offset=-1", %{"table" => "public.users", "offset" => "-1"}, ["table", "offset"]},
+            {"/?live=true", %{"table" => "public.users", "offset" => "0_0", "handle" => "h1"},
+             ["table", "handle"]},
+            {"/?TABLE=public.users", %{"table" => "public.users", "offset" => "-1"}, ["table"]},
+            {"/?%20table=public.users", %{"table" => "public.users", "offset" => "-1"},
+             ["table"]},
+            {"/?table%00x=1", %{"table" => "public.users", "offset" => "-1"}, ["table"]},
+            {"/?t%61ble=public.users", %{"table" => "public.users", "offset" => "-1"}, ["table"]},
+            {"/?unknown_param=1", %{"table" => "public.users", "offset" => "-1"}, ["table"]},
+            {"/?secret=a&secret=b", %{"table" => "public.users", "offset" => "-1"}, ["table"]}
+          ] do
+        conn = post_body_shape(body, ctx, path: path)
+        assert conn.status == 400
+        assert %{"errors" => errors} = Jason.decode!(conn.resp_body)
+
+        for key <- expected_keys do
+          assert Map.has_key?(errors, key),
+                 "expected error on #{key} for #{path}, got #{inspect(errors)}"
+        end
+      end
+    end
+
+    @tag feature_flags: ["post_shape_requests"]
+    test "still serves legacy subset POST and 304 when shape params are in the query string",
+         ctx do
+      patch_shape_cache(
+        resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+          {@test_shape_handle, @test_offset}
+        end,
+        has_shape?: fn @test_shape_handle, _opts -> true end,
+        await_snapshot_start: fn @test_shape_handle, _opts -> :started end
+      )
+
+      conn_304 =
+        post_body_shape(
+          "",
+          ctx,
+          path: "/?table=public.users&offset=#{@start_offset_50}&handle=#{@test_shape_handle}",
+          headers: [
+            {"if-none-match", ~s("#{@test_shape_handle}:#{@start_offset_50}:#{@test_offset}")}
+          ]
+        )
+
+      assert conn_304.status == 304
+
+      conn =
+        post_body_shape(
+          %{"where" => "no_such_column = 1", "subset" => %{"limit" => 10}},
+          ctx,
+          path: "/?table=public.users&offset=-1&subset__order_by=id&where=id+%3D+1"
+        )
+
+      assert conn.status == 400
+      assert conn.resp_body =~ "no_such_column"
+    end
+
+    @tag feature_flags: ["post_shape_requests"]
+    test "never returns 304 Not Modified for body-mode POST even with matching If-None-Match",
+         ctx do
+      patch_shape_cache(
+        resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+          {@test_shape_handle, @test_offset}
+        end,
+        has_shape?: fn @test_shape_handle, _opts -> true end,
+        await_snapshot_start: fn @test_shape_handle, _opts -> :started end
+      )
+
+      conn =
+        post_body_shape(
+          %{
+            "table" => "public.users",
+            "offset" => "#{@start_offset_50}",
+            "handle" => @test_shape_handle
+          },
+          ctx,
+          headers: [
+            {"if-none-match", ~s("#{@test_shape_handle}:#{@start_offset_50}:#{@test_offset}")}
+          ]
+        )
+
+      assert conn.status == 200
+      assert get_resp_header(conn, "cache-control") == ["no-store"]
+      assert get_resp_header(conn, "surrogate-control") == ["no-store"]
+      assert get_resp_header(conn, "etag") == []
+    end
+
+    @tag feature_flags: ["post_shape_requests"], long_poll_timeout: 100
+    test "advances electric-cursor from cursor passed in JSON body on live POST", ctx do
+      patch_shape_cache(
+        resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+          {@test_shape_handle, @test_offset}
+        end,
+        has_shape?: fn @test_shape_handle, _opts -> true end,
+        await_snapshot_start: fn @test_shape_handle, _opts -> :started end
+      )
+
+      prev_cursor =
+        Electric.Plug.Utils.get_next_interval_timestamp(100, nil)
+        |> Integer.to_string()
+
+      conn =
+        post_body_shape(
+          %{
+            "table" => "public.users",
+            "offset" => "#{@test_offset}",
+            "handle" => @test_shape_handle,
+            "live" => true,
+            "cursor" => prev_cursor
+          },
+          ctx
+        )
+
+      assert conn.status == 200
+      assert [next_cursor] = get_resp_header(conn, "electric-cursor")
+      assert String.to_integer(next_cursor) > String.to_integer(prev_cursor)
+      assert get_resp_header(conn, "cache-control") == ["no-store"]
+      assert get_resp_header(conn, "surrogate-control") == ["no-store"]
+    end
+
+    @tag feature_flags: ["post_shape_requests"],
+         max_concurrent_requests: %{initial: 10, existing: 0}
+    test "bounds body ingestion by :existing admission permit before reading body", ctx do
+      conn = post_body_shape(%{"table" => "public.users", "offset" => "-1"}, ctx)
+
+      assert conn.status == 503
+      assert get_resp_header(conn, "cache-control") == ["no-store"]
+      assert get_resp_header(conn, "surrogate-control") == ["no-store"]
+      assert get_resp_header(conn, "connection") == ["close"]
+      assert %{initial: 0, existing: 0} == Electric.AdmissionControl.get_current(ctx.stack_id)
+    end
+
+    @tag feature_flags: ["post_shape_requests"],
+         max_concurrent_requests: %{initial: 0, existing: 10}
+    test "classifies known-handle body POST under :existing and -1/-1_0/mismatched under :initial",
+         ctx do
+      Repatch.patch(Electric.ShapeCache.ShapeStatus, :has_shape_handle?, fn _stack_id,
+                                                                            @test_shape_handle ->
+        true
+      end)
+
+      Repatch.patch(Electric.ShapeCache.ShapeStatus, :validate_shape_handle, fn
+        _stack_id, @test_shape_handle, @test_shape -> :ok
+        _stack_id, _handle, _shape -> :error
+      end)
+
+      patch_shape_cache(
+        resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+          {@test_shape_handle, @test_offset}
+        end,
+        has_shape?: fn @test_shape_handle, _opts -> true end,
+        await_snapshot_start: fn @test_shape_handle, _opts -> :started end
+      )
+
+      # Existing shape catch-up succeeds even when :initial limit is 0.
+      ok_conn =
+        post_body_shape(
+          %{
+            "table" => "public.users",
+            "offset" => "#{@start_offset_50}",
+            "handle" => @test_shape_handle
+          },
+          ctx
+        )
+
+      assert ok_conn.status == 200
+      assert %{initial: 0, existing: 0} == Electric.AdmissionControl.get_current(ctx.stack_id)
+
+      # Both "-1" and "-1_0" discard the handle and swap to :initial (refused when cap is 0).
+      for initial_offset <- ["-1", "-1_0"] do
+        initial_conn =
+          post_body_shape(
+            %{
+              "table" => "public.users",
+              "offset" => initial_offset,
+              "handle" => @test_shape_handle
+            },
+            ctx
+          )
+
+        assert initial_conn.status == 503
+      end
+
+      # Known handle paired with a different shape definition is moved to :initial and refused.
+      mismatch_conn =
+        post_body_shape(
+          %{
+            "table" => "public.users",
+            "where" => "id = 1",
+            "offset" => "#{@start_offset_50}",
+            "handle" => @test_shape_handle
+          },
+          ctx
+        )
+
+      assert mismatch_conn.status == 503
+      assert %{initial: 0, existing: 0} == Electric.AdmissionControl.get_current(ctx.stack_id)
+    end
+
+    @tag feature_flags: ["post_shape_requests"],
+         max_concurrent_requests: %{initial: 1, existing: 10}
+    test "successfully swaps :existing to :initial on mismatched handle when :initial has capacity",
+         ctx do
+      mismatched_shape = Shape.new!("public.users", inspector: @inspector, where: "id = 1")
+      new_handle = "new-shape-handle"
+
+      Repatch.patch(Electric.ShapeCache.ShapeStatus, :has_shape_handle?, fn _stack_id,
+                                                                            @test_shape_handle ->
+        true
+      end)
+
+      Repatch.patch(Electric.ShapeCache.ShapeStatus, :validate_shape_handle, fn
+        _stack_id, @test_shape_handle, @test_shape -> :ok
+        _stack_id, _handle, _shape -> :error
+      end)
+
+      patch_shape_cache(
+        resolve_shape_handle: fn @test_shape_handle, ^mismatched_shape, _stack_id, _opts ->
+          {new_handle, @test_offset}
+        end,
+        has_shape?: fn ^new_handle, _opts -> true end,
+        await_snapshot_start: fn ^new_handle, _opts -> :started end
+      )
+
+      conn =
+        post_body_shape(
+          %{
+            "table" => "public.users",
+            "where" => "id = 1",
+            "offset" => "#{@start_offset_50}",
+            "handle" => @test_shape_handle
+          },
+          ctx
+        )
+
+      assert conn.status == 409
+      assert get_resp_header(conn, "electric-handle") == [new_handle]
+      assert get_resp_header(conn, "cache-control") == ["no-store"]
+      assert get_resp_header(conn, "surrogate-control") == ["no-store"]
+      assert %{initial: 0, existing: 0} == Electric.AdmissionControl.get_current(ctx.stack_id)
+    end
   end
 
   defp max_age(ctx), do: Access.get(ctx, :max_age, 60)

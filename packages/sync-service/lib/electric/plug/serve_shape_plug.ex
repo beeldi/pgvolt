@@ -34,6 +34,7 @@ defmodule Electric.Plug.ServeShapePlug do
 
   use Plug.Builder
 
+  alias Electric.Plug.BodyShapeRequest
   alias Electric.Plug.TraceContextPlug
   alias Electric.ShapeCache
   alias Electric.ShapeCache.ShapeStatus
@@ -62,8 +63,10 @@ defmodule Electric.Plug.ServeShapePlug do
   # put_resp_content_type runs first so admission rejections (503) still
   # carry `Content-Type: application/json`.
   plug :put_resp_content_type, "application/json"
+  plug :validate_body_shape_headers
   plug :check_admission
   plug :parse_body
+  plug :reclassify_body_shape_admission
   plug :reject_ambiguous_shape_params
   plug :validate_request
   plug :reject_subquery_shape_compaction_request
@@ -82,6 +85,7 @@ defmodule Electric.Plug.ServeShapePlug do
       conn
       |> assign(:config, opts)
       |> fetch_query_params()
+      |> BodyShapeRequest.init(opts)
       |> start_telemetry_span()
 
     try do
@@ -184,8 +188,21 @@ defmodule Electric.Plug.ServeShapePlug do
     send_resp(conn, conn.status, Jason.encode!(%{error: "Internal server error"}))
   end
 
+  defp validate_body_shape_headers(
+         %Conn{assigns: %{body_shape_request?: true, config: config}} = conn,
+         _
+       ) do
+    BodyShapeRequest.validate_headers(conn, Access.fetch!(config, :api))
+  end
+
+  defp validate_body_shape_headers(conn, _), do: conn
+
   # Parse JSON body for POST requests to support subset parameters in body
   # This allows clients to send longer subset queries that would exceed URL length limits
+  defp parse_body(%Conn{assigns: %{body_shape_request?: true, config: config}} = conn, _) do
+    BodyShapeRequest.read_and_parse(conn, Access.fetch!(config, :api))
+  end
+
   defp parse_body(%Conn{method: "POST"} = conn, _) do
     case Conn.read_body(conn) do
       {:ok, "", conn} ->
@@ -269,6 +286,9 @@ defmodule Electric.Plug.ServeShapePlug do
   defp json_to_plain(values) when is_list(values), do: Enum.map(values, &json_to_plain/1)
   defp json_to_plain(value), do: value
 
+  defp reject_ambiguous_shape_params(%Conn{assigns: %{body_shape_request?: true}} = conn, _),
+    do: conn
+
   defp reject_ambiguous_shape_params(%Conn{assigns: %{config: config}} = conn, _) do
     Electric.Plug.Utils.reject_ambiguous_shape_params(conn, Access.fetch!(config, :api))
   end
@@ -288,14 +308,28 @@ defmodule Electric.Plug.ServeShapePlug do
       "Query String: #{query}"
     end)
 
-    query_params = Utils.extract_prefixed_keys_into_map(conn.query_params, "subset", "__")
     api = Access.fetch!(config, :api)
 
-    with {:ok, merged_params} <- merge_body_params(query_params, body_params, api),
-         {:ok, request} <-
-           Api.validate_params(api, request_params(merged_params, conn.path_params)) do
-      assign(conn, :request, request)
-    else
+    result =
+      if conn.assigns[:body_shape_request?] do
+        with {:ok, normalized_params} <- BodyShapeRequest.normalize_params(body_params, api) do
+          Api.validate_params(api, Map.merge(normalized_params, conn.path_params))
+        end
+      else
+        query_params = Utils.extract_prefixed_keys_into_map(conn.query_params, "subset", "__")
+
+        with :ok <- BodyShapeRequest.check_mixed_body_shape_params(query_params, body_params, api),
+             {:ok, merged_params} <- merge_body_params(query_params, body_params, api) do
+          Api.validate_params(api, request_params(merged_params, conn.path_params))
+        end
+      end
+
+    conn = BodyShapeRequest.release_body_params(conn)
+
+    case result do
+      {:ok, request} ->
+        assign(conn, :request, request)
+
       {:error, response} ->
         conn
         |> Api.Response.send(response)
@@ -418,9 +452,40 @@ defmodule Electric.Plug.ServeShapePlug do
         conn
 
       {:error, :overloaded} ->
+        conn =
+          if conn.assigns[:body_shape_request?],
+            do: BodyShapeRequest.maybe_close_http1_unread(conn),
+            else: conn
+
         send_overloaded(conn, config, kind, max_concurrent)
     end
   end
+
+  defp reclassify_body_shape_admission(
+         %Conn{assigns: %{body_shape_request?: true, config: config, body_params: body_params}} =
+           conn,
+         _
+       ) do
+    with {stack_id, :existing} <- Process.get(@admission_permit_key),
+         :initial <- BodyShapeRequest.admission_kind(body_params, stack_id) do
+      max_concurrent = Map.fetch!(config[:api].max_concurrent_requests, :initial)
+
+      case Electric.AdmissionControl.try_swap_owned(stack_id, :existing, :initial,
+             max_concurrent: max_concurrent
+           ) do
+        :ok ->
+          Process.put(@admission_permit_key, {stack_id, :initial})
+          conn
+
+        {:error, :overloaded} ->
+          send_overloaded(conn, config, :initial, max_concurrent)
+      end
+    else
+      _ -> conn
+    end
+  end
+
+  defp reclassify_body_shape_admission(conn, _), do: conn
 
   defp send_overloaded(conn, config, kind, max_concurrent) do
     response =
@@ -442,6 +507,10 @@ defmodule Electric.Plug.ServeShapePlug do
     |> Api.Response.send(response)
     |> halt()
   end
+
+  # Body-shape POSTs acquire an `:existing` permit before reading the request body so
+  # concurrent reads are bounded, then swap to `:initial` if the decoded body requires it.
+  defp admission_kind(%Conn{assigns: %{body_shape_request?: true}}, _stack_id), do: :existing
 
   defp admission_kind(conn, stack_id) do
     handle = conn.query_params["handle"]
@@ -714,33 +783,59 @@ defmodule Electric.Plug.ServeShapePlug do
     maybe_up_to_date = Map.get(response, :up_to_date, false)
 
     is_live_req =
-      if is_nil(params[:live]),
-        do: !is_nil(conn.query_params["live"]) && conn.query_params["live"] != "false",
-        else: params[:live]
+      cond do
+        not is_nil(params[:live]) ->
+          params[:live]
+
+        assigns[:body_shape_request?] ->
+          BodyShapeRequest.fallback_attr(assigns, :live)
+
+        true ->
+          !is_nil(conn.query_params["live"]) && conn.query_params["live"] != "false"
+      end
 
     replica =
       if is_nil(params[:replica]),
-        do: conn.query_params["replica"],
+        do: conn.query_params["replica"] || BodyShapeRequest.fallback_attr(assigns, :replica),
         else: to_string(params[:replica])
 
     columns =
-      if is_nil(params[:columns]),
-        do: conn.query_params["columns"],
-        else: Enum.join(params[:columns], ",")
+      if is_nil(params[:columns]) do
+        conn.query_params["columns"] || BodyShapeRequest.fallback_attr(assigns, :columns)
+      else
+        joined = Enum.join(params[:columns], ",")
 
-    where = conn.query_params["where"] || params[:where]
+        if assigns[:body_shape_request?],
+          do: BodyShapeRequest.bound_telemetry_string(joined),
+          else: joined
+      end
+
+    where =
+      conn.query_params["where"] || params[:where] ||
+        BodyShapeRequest.fallback_attr(assigns, :where)
 
     where_attrs =
-      if RequestValues.enabled?(),
-        do: RequestValues.summary("shape_req.where", where),
-        else: %{"shape.where" => where}
+      if RequestValues.enabled?() do
+        RequestValues.summary("shape_req.where", where)
+      else
+        bounded_where =
+          if assigns[:body_shape_request?] == true and is_binary(where),
+            do: BodyShapeRequest.bound_telemetry_string(where),
+            else: where
+
+        %{"shape.where" => bounded_where}
+      end
 
     OpenTelemetry.get_stack_span_attrs(get_in(conn.assigns, [:config, :stack_id]))
     |> Map.merge(Electric.Plug.Utils.common_open_telemetry_attrs(conn))
     |> Map.merge(where_attrs)
     |> Map.merge(%{
-      "shape.handle" => conn.query_params["handle"] || params[:handle] || request[:handle],
-      "shape.root_table" => conn.query_params["table"] || params[:table],
+      "shape.handle" =>
+        conn.query_params["handle"] || params[:handle] || request[:handle] ||
+          BodyShapeRequest.fallback_attr(assigns, :handle),
+      "shape.root_table" =>
+        conn.query_params["table"] || params[:table] ||
+          BodyShapeRequest.fallback_attr(assigns, :table),
       "shape.columns" => columns,
       # # Very verbose info to add to spans - keep out unless we explicitly need it
       # "shape.definition" =>
@@ -749,7 +844,10 @@ defmodule Electric.Plug.ServeShapePlug do
       #   ),
       "shape.replica" => replica,
       "shape_req.is_live" => is_live_req,
-      "shape_req.offset" => conn.query_params["offset"],
+      "shape_req.offset" =>
+        conn.query_params["offset"] ||
+          format_telemetry_offset(params[:offset]) ||
+          BodyShapeRequest.fallback_attr(assigns, :offset),
       "shape_req.is_shape_rotated" => attrs[:ot_is_shape_rotated] || false,
       "shape_req.is_long_poll_timeout" => attrs[:ot_is_long_poll_timeout] || false,
       "shape_req.client_disconnected" =>
@@ -762,6 +860,12 @@ defmodule Electric.Plug.ServeShapePlug do
       "shape_req.is_up_to_date" => maybe_up_to_date
     })
   end
+
+  defp format_telemetry_offset(nil), do: nil
+  defp format_telemetry_offset(:now), do: "now"
+  defp format_telemetry_offset(offset) when is_binary(offset), do: offset
+  defp format_telemetry_offset(%Electric.Replication.LogOffset{} = offset), do: to_string(offset)
+  defp format_telemetry_offset(_), do: nil
 
   defp bare_map(%_{} = struct), do: Map.from_struct(struct)
   defp bare_map(map) when is_map(map), do: map

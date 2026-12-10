@@ -371,3 +371,74 @@ the live handles and removes nothing on that page.
 `GET /v1/health?require=read_only` returns `200` as soon as the stack can serve existing shapes in
 read-only mode, instead of `202` until it becomes fully active. The JSON `status` text (`waiting`
 or `starting`) is unchanged, and `/v1/health` without the query parameter keeps upstream behaviour.
+
+## Stateless request-body shape requests (experimental)
+
+> Experimental and opt-in. This is an addition of this fork, not part of upstream Electric, and
+> its protocol may change between releases.
+
+Enable `post_shape_requests` in `ELECTRIC_FEATURE_FLAGS` to accept stateless `POST /v1/shape`
+requests whose shape and tailing parameters live in a JSON request body rather than the HTTP
+request line. This avoids HTTP/1 request-line length limits (HTTP `414`) for shapes with long
+`where` predicates or wide column lists on internal proxy-to-Electric hops where shared HTTP
+caching is not used.
+
+Send `POST /v1/shape` with `Content-Type: application/json` (optional `charset=utf-8`), an empty
+query string (or only a canonical `secret` / `api_secret` query parameter), and a JSON object body
+using the same parameter names as `GET /v1/shape`:
+
+```json
+{
+  "table": "employees",
+  "where": "firm_id = $1 AND division_id IN (100, 101)",
+  "params": {"1": "10"},
+  "columns": ["id", "name"],
+  "replica": "full",
+  "offset": "-1",
+  "live": false
+}
+```
+
+- Every shape and request parameter supported on `GET /v1/shape` is accepted in the body (`table`,
+  `where`, `params`, `columns`, `queryable_columns`, `locale`, `localized_columns`, `replica`,
+  `log`, `experimental_compaction`, `source_positions`, `offset`, `handle`, `live`, `live_sse`,
+  `experimental_live_sse`, `wait_for_lsn`, `cursor`, and nested `subset`). Omit optional fields
+  rather than sending `null` (except `cursor`, which accepts a string up to 64 bytes or `null`).
+- **Exact GET-to-POST translations:**
+  - `columns`, `queryable_columns`, and `localized_columns` accept either a comma-separated SQL
+    identifier string (parsed identically to `GET`, where unquoted identifiers fold to lowercase)
+    or a non-empty JSON array of literal column name strings (equivalent to quoting each identifier
+    on `GET`, so `["MixedCase"]` matches `columns="MixedCase"`, not unquoted `columns=MixedCase`).
+  - Boolean flags (`live`, `live_sse`, `experimental_live_sse`, `experimental_compaction`) accept
+    only native JSON booleans or `"true"` / `"false"` (unlike `GET`'s permissive query parsing),
+    and `live_sse` cannot be combined with `experimental_live_sse`.
+  - Top-level `params` values must be JSON strings (e.g. `{"1": "10"}`), and `subset.params`
+    must be a JSON object rather than a JSON-encoded string. `wait_for_lsn` accepts an integer or
+    decimal string.
+- Equivalent GET and POST requests normalize to the exact same shape definition and handle, so GET
+  and POST callers share shapes and handles, and offset, live long-poll, SSE, `409` must-refetch,
+  and `DELETE` semantics stay identical.
+- Authentication matches `GET /v1/shape` (`Authorization: Bearer <secret>` is recommended;
+  `?secret=` and `?api_secret=` remain accepted for parity, while credentials in the JSON body are
+  never used for authentication). Unauthenticated `401` rejections happen earlier in the router,
+  identically to `GET`.
+- The JSON body size is bounded by `ELECTRIC_MAX_SHAPE_REQUEST_BODY_BYTES` (default `262144`
+  bytes / 256 KiB; larger bodies return `413`), with a bounded total read deadline and JSON
+  nesting/item caps (`400`). Stalled reads return `408`; a slow trickle that stays blocked inside
+  the transport past the deadline is terminated by the read watchdog (closing the HTTP/1 connection
+  or resetting the HTTP/2 stream). Missing or non-`application/json` `Content-Type` returns `415`.
+  HTTP/1 rejections of unread or overflowing bodies (`413`, `415`, `408`, pre-read `503`) include
+  `Connection: close` to avoid draining large unread payloads on keep-alive sockets.
+- Authenticated body-shape responses handled by `ServeShapePlug` unconditionally carry
+  `Cache-Control: no-store` and `Surrogate-Control: no-store` (even when `send_cache_headers?` is
+  `false` or an error occurs), omit `ETag`, and never answer `304 Not Modified`.
+- Upstream `POST /v1/shape` subset requests that carry non-credential query parameters (such as
+  URL-pinned shape parameters) stay on the URL-pinned path: bodies containing only subset fields
+  keep working unchanged, while mixing non-subset shape parameters into the body returns `400`.
+- Intended for trusted server-to-server or proxy-to-Electric hops. Direct cross-origin browser
+  `POST` requests with `Content-Type: application/json` or `Authorization` require CORS preflight
+  handling terminated by a proxy (`OPTIONS /v1/shape` does not advertise those request headers).
+- When the flag is off (the default), `POST /v1/shape` keeps exact baseline subset-only behaviour
+  and ignores shape parameters in the body. Only enable `post_shape_requests` when the caller
+  building the POST body is trusted (such as an authorizing proxy), never when forwarding untrusted
+  end-user POST bodies without URL-pinning the shape.

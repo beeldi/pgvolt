@@ -410,9 +410,21 @@ defmodule Electric.Plug.Utils do
       end
 
     body_params_map =
-      assigns
-      |> Map.get(:body_params, %{})
-      |> telemetry_body_params(redact_values?)
+      case assigns do
+        %{body_shape_telemetry: %{body_attrs: attrs}} ->
+          attrs
+
+        %{body_shape_request?: true} ->
+          Electric.Plug.BodyShapeRequest.telemetry_body_params(
+            Map.get(assigns, :body_params, %{}),
+            redact_values?
+          )
+
+        _ ->
+          assigns
+          |> Map.get(:body_params, %{})
+          |> telemetry_body_params(redact_values?)
+      end
 
     %{
       "error.type" => assigns[:error_str],
@@ -525,10 +537,11 @@ defmodule Electric.Plug.Utils do
   defp scalar_attr_value(value) when is_boolean(value) or is_number(value), do: {:ok, value}
   defp scalar_attr_value(_value), do: :skip
 
-  defp truncate_telemetry_string(value) do
+  @doc false
+  def truncate_telemetry_string(value, max_graphemes \\ @max_telemetry_string_graphemes) do
     value
     |> trim_invalid_utf8()
-    |> String.slice(0, @max_telemetry_string_graphemes)
+    |> String.slice(0, max_graphemes)
   end
 
   defp trim_invalid_utf8(value) do

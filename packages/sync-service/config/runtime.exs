@@ -341,6 +341,12 @@ config :electric,
     env!("ELECTRIC_SUBQUERY_BUFFER_MAX_TRANSACTIONS", :integer, nil),
   subset_max_rows:
     env!("ELECTRIC_SUBSET_MAX_ROWS", &Electric.Config.parse_subset_max_rows!/1, nil),
+  max_shape_request_body_bytes:
+    env!(
+      "ELECTRIC_MAX_SHAPE_REQUEST_BODY_BYTES",
+      &Electric.Config.parse_max_shape_request_body_bytes!/1,
+      nil
+    ),
   txn_buffer_max_changes: env!("ELECTRIC_TXN_BUFFER_MAX_CHANGES", :integer, nil),
   shape_hibernate_after: shape_hibernate_after,
   shape_enable_suspend?: shape_enable_suspend?,

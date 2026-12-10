@@ -270,7 +270,7 @@ defmodule Electric.Shapes.Api.Response do
   defp put_resp_headers(conn, %__MODULE__{response_type: :subset} = response) do
     conn
     |> put_source_positions_header(response)
-    |> put_cache_header("cache-control", "no-cache", response.api)
+    |> put_subset_cache_headers(response)
     |> Plug.Conn.put_resp_header(@electric_snapshot_header, "true")
     |> put_shape_handle_header(response)
     |> put_schema_header(response)
@@ -292,6 +292,17 @@ defmodule Electric.Shapes.Api.Response do
     |> put_known_error_header(response)
     |> put_retry_after_header(response)
     |> put_sse_headers(response)
+  end
+
+  defp put_subset_cache_headers(
+         %Plug.Conn{assigns: %{body_shape_request?: true}} = conn,
+         _response
+       ) do
+    Electric.Plug.BodyShapeRequest.put_no_store_headers(conn)
+  end
+
+  defp put_subset_cache_headers(conn, %__MODULE__{api: api}) do
+    put_cache_header(conn, "cache-control", "no-cache", api)
   end
 
   defp put_source_positions_header(conn, %__MODULE__{
@@ -487,6 +498,12 @@ defmodule Electric.Shapes.Api.Response do
     conn
   end
 
+  # Body-parameterized POST responses depend on the request body, which shared caches do
+  # not key on; forbid storing them unconditionally regardless of `send_cache_headers?`.
+  defp put_cache_headers(%Plug.Conn{assigns: %{body_shape_request?: true}} = conn, _response) do
+    Electric.Plug.BodyShapeRequest.put_no_store_headers(conn)
+  end
+
   # Do not cache responses for any methods other then GET and OPTIONS
   defp put_cache_headers(%Plug.Conn{method: method} = conn, %__MODULE__{api: api})
        when method not in ["GET", "OPTIONS"] do
@@ -570,21 +587,40 @@ defmodule Electric.Shapes.Api.Response do
 
   # For live requests we want short cache lifetimes and to update the live cursor
   defp put_cursor_headers(
-         %{query_params: query_params} = conn,
+         %{query_params: query_params, assigns: assigns} = conn,
          %__MODULE__{params: %{live: true}, api: api} = _response
        ) do
+    prev_cursor =
+      case assigns do
+        %{body_shape_request?: true, body_shape_cursor: cursor} when is_binary(cursor) ->
+          cursor
+
+        %{body_shape_request?: true, body_params: %{"cursor" => cursor}} when is_binary(cursor) ->
+          cursor
+
+        %{body_shape_request?: true} ->
+          nil
+
+        _ ->
+          query_params["cursor"]
+      end
+
     conn
     |> Plug.Conn.put_resp_header(
       "electric-cursor",
       api.long_poll_timeout
-      |> Utils.get_next_interval_timestamp(query_params["cursor"])
+      |> Utils.get_next_interval_timestamp(prev_cursor)
       |> Integer.to_string()
     )
   end
 
   defp put_cursor_headers(conn, _), do: conn
 
-  # Responses that don't correspond to a shape should not be revalidateable
+  # Responses that don't correspond to a shape, or body-parameterized POSTs (always no-store
+  # and never 304-revalidated), should not carry an ETag.
+  defp put_etag_headers(%Plug.Conn{assigns: %{body_shape_request?: true}} = conn, _response),
+    do: conn
+
   defp put_etag_headers(conn, %__MODULE__{handle: nil}), do: conn
 
   defp put_etag_headers(conn, %__MODULE__{} = response) do
