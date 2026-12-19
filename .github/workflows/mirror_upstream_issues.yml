@@ -1,0 +1,83 @@
+# Mirrors the open issues of upstream Electric into this repository, labelled
+# `upstream`, so a fix here can track and close them (`Fixes #N`). A mirror
+# whose upstream issue closes gets `upstream: closed` and stays open.
+#
+# Experimental. Off until the repository variable MIRROR_UPSTREAM_ISSUES is
+# `true`. Each run creates at most `max_create` issues (never more than 100),
+# oldest first, so a first backfill takes several runs; dispatch with a higher
+# `max_create` to go faster. A mirror is found again by the hidden marker on
+# the first line of its description.
+name: Mirror upstream issues
+
+on:
+  schedule:
+    - cron: '41 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Log what would change, write nothing'
+        type: boolean
+        default: false
+      max_create:
+        description: 'Most issues to create in this run'
+        type: number
+        default: 25
+  pull_request:
+    paths:
+      - '.github/workflows/mirror_upstream_issues.yml'
+      - 'scripts/mirror-upstream-issues*.mjs'
+
+concurrency:
+  # Mirror runs queue behind each other, so two never create the same issue.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.number || 'mirror' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test the mirror script
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: '.tool-versions'
+      - run: node --test scripts/mirror-upstream-issues.test.mjs
+
+  mirror:
+    name: Mirror upstream issues
+    if: github.event_name != 'pull_request' && vars.MIRROR_UPSTREAM_ISSUES == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v9.0.0
+        env:
+          UPSTREAM_REPO: neondatabase/electric
+          DRY_RUN: ${{ inputs.dry_run }}
+          MAX_CREATE: ${{ inputs.max_create }}
+        with:
+          retries: 3
+          script: |
+            const { run } = await import(
+              `${process.env.GITHUB_WORKSPACE}/scripts/mirror-upstream-issues.mjs`
+            )
+            await run({
+              github,
+              core,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              upstream: process.env.UPSTREAM_REPO,
+              dryRun: process.env.DRY_RUN === 'true',
+              maxCreate: Number(process.env.MAX_CREATE || 25),
+            })
