@@ -290,8 +290,24 @@ async function ensureLabel({ github, owner, repo }, name) {
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+// A refusal that passes: GitHub's primary limit (no requests left) or its
+// secondary one. Any other refusal, such as an organisation's IP allow list,
+// fails the run.
+export function rateLimited(error) {
+  if (error?.status === 429) return true
+  if (error?.status !== 403) return false
+  return (
+    error.response?.headers?.[`x-ratelimit-remaining`] === `0` ||
+    /rate limit/i.test(error.message ?? ``)
+  )
+}
+
+// `upstreamGithub` reads the upstream repository and nothing else. An
+// organisation's IP allow list refuses a token from another repository's
+// workflow, while a public repository reads without one.
 export async function run({
   github,
+  upstreamGithub = github,
   core,
   owner,
   repo,
@@ -319,16 +335,37 @@ export async function run({
     if (!known || issue.number < known.number) mirrors.set(source.number, issue)
   }
 
-  const open = (
-    await github.paginate(github.rest.issues.listForRepo, {
-      owner: upstreamOwner,
-      repo: upstreamRepo,
-      state: `open`,
-      sort: `created`,
-      direction: `asc`,
-      per_page: 100,
-    })
-  )
+  let upstreamIssues
+  try {
+    upstreamIssues = await upstreamGithub.paginate(
+      upstreamGithub.rest.issues.listForRepo,
+      {
+        owner: upstreamOwner,
+        repo: upstreamRepo,
+        state: `open`,
+        sort: `created`,
+        direction: `asc`,
+        per_page: 100,
+      }
+    )
+  } catch (error) {
+    if (!rateLimited(error)) throw error
+    // A partial list would read as closed upstream, so nothing changes.
+    core.warning(
+      `${upstream}: rate limited listing its issues, so this run changes nothing.`
+    )
+    return {
+      created: [],
+      planned: [],
+      plain: [],
+      skipped: [],
+      flagged: [],
+      unflagged: [],
+      remaining: null,
+      deferredLabels: 0,
+    }
+  }
+  const open = upstreamIssues
     .filter((issue) => !issue.pull_request)
     .sort((a, b) => a.number - b.number)
   const openNumbers = new Set(open.map((issue) => issue.number))
