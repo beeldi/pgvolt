@@ -40,6 +40,13 @@ Be sure to include a title and clear description, as much relevant information a
 
 If the bug also reproduces on upstream Electric, say so in the issue.
 
+When the `MIRROR_UPSTREAM_ISSUES` repository variable is `true`, an experimental workflow
+mirrors the open issues of upstream Electric here with the `upstream` label, so a fix in this
+fork can close them (`Fixes #N`). The discussion stays upstream; the mirror links to it. A
+mirror whose upstream issue closes gets the `upstream: closed` label and stays open until
+someone checks whether this fork still needs the fix. Keep the first line of a mirror's
+description: its hidden marker stops the workflow from mirroring the issue again.
+
 ### Did you write a patch that fixes a bug?
 
 - open a new GitHub pull request with the patch
