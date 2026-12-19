@@ -74,6 +74,9 @@ jobs:
             )
             await run({
               github,
+              // No token: the upstream organisation's IP allow list refuses
+              // this repository's token, and its public issues read without.
+              upstreamGithub: new github.constructor({}),
               core,
               owner: context.repo.owner,
               repo: context.repo.repo,

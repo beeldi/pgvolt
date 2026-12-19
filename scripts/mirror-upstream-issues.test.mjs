@@ -11,6 +11,7 @@ import {
   notifies,
   parseMarker,
   plainMirrorBody,
+  rateLimited,
   rewriteMarkdown,
   run,
   splitCode,
@@ -374,4 +375,65 @@ test(`a run changes at most ${MAX_LABEL_WRITES_PER_RUN} labels`, async () => {
   assert.ok(
     core.lines.includes(`notice: 4 label changes wait for the next run.`)
   )
+})
+
+const refusal = (status, message, headers = {}) =>
+  Object.assign(new Error(message), { status, response: { headers } })
+
+test(`upstream is read through its own client, writes through the token`, async () => {
+  const { github, calls } = fakeGithub({ upstream: [issue(5)] })
+  const read = []
+  const upstreamGithub = {
+    paginate: async (method, params) => {
+      read.push([method, params.owner, params.repo])
+      return [issue(1)]
+    },
+    rest: { issues: { listForRepo: `anonymous list` } },
+  }
+  const result = await run(options(github, fakeCore(), { upstreamGithub }))
+  assert.deepEqual(read, [[`anonymous list`, `up`, `electric`]])
+  assert.deepEqual(result.planned, [1])
+  assert.equal(calls.create.length, 1)
+  assert.equal(calls.render, 1)
+})
+
+test(`a rate-limited upstream read changes nothing, another refusal fails`, async () => {
+  const flagged = [{ name: MIRROR_LABEL }, { name: UPSTREAM_CLOSED_LABEL }]
+  const refusing = (error) => ({
+    paginate: async () => {
+      throw error
+    },
+    rest: { issues: { listForRepo: () => {} } },
+  })
+  for (const error of [
+    refusal(403, `Forbidden`, { 'x-ratelimit-remaining': `0` }),
+    refusal(403, `You have exceeded a secondary rate limit.`),
+    refusal(429, `Too Many Requests`),
+  ]) {
+    const { github, calls } = fakeGithub({
+      ours: [mirrorOf(1), mirrorOf(2, { labels: flagged })],
+    })
+    const core = fakeCore()
+    const result = await run(
+      options(github, core, { upstreamGithub: refusing(error) })
+    )
+    assert.deepEqual(result.flagged, [])
+    assert.deepEqual(result.planned, [])
+    assert.equal(calls.addLabels.length + calls.removeLabel.length, 0)
+    assert.equal(calls.create.length + calls.createLabel.length, 0)
+    assert.ok(core.lines.some((line) => line.startsWith(`warning: `)))
+  }
+
+  const allowList = refusal(
+    403,
+    `the organization has an IP allow list enabled, and your IP address is not permitted to access this resource.`,
+    { 'x-ratelimit-remaining': `4999` }
+  )
+  assert.ok(!rateLimited(allowList))
+  const { github } = fakeGithub()
+  await assert.rejects(
+    run(options(github, fakeCore(), { upstreamGithub: refusing(allowList) })),
+    allowList
+  )
+  assert.ok(!rateLimited(refusal(404, `Not Found`)))
 })
