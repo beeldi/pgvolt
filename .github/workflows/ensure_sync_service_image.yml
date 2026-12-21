@@ -40,8 +40,11 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           IMAGE_TAG: ${{ inputs.tag }}
         run: |
-          echo "IMAGE=ghcr.io/${REPOSITORY,,}/sync-service" >> $GITHUB_ENV
-          echo "TAG=$IMAGE_TAG" >> $GITHUB_ENV
+          {
+            echo "IMAGE=ghcr.io/${REPOSITORY,,}/sync-service"
+            echo "TAG=$IMAGE_TAG"
+            echo "BASE_IMAGE_REGISTRY=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/electric"
+          } >> "$GITHUB_ENV"
 
       - name: Login to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -55,15 +58,15 @@ jobs:
         run: |
           echo "TAG=$(
             git log -1 --format='%H' -- packages/electric-telemetry/ packages/sync-service/
-          )" >> $GITHUB_ENV
+          )" >> "$GITHUB_ENV"
 
       - name: Check if image tag already exists
         id: exists
         run: |
           if docker manifest inspect "${IMAGE}:${TAG}" > /dev/null 2>&1; then
-            echo "exists=true" >> $GITHUB_OUTPUT
+            echo "exists=true" >> "$GITHUB_OUTPUT"
           else
-            echo "exists=false" >> $GITHUB_OUTPUT
+            echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
       # The builder and base images come from the GHCR copies (build_postgres_image.yml), out of
@@ -83,7 +86,7 @@ jobs:
           build-contexts: |
             electric-telemetry=packages/electric-telemetry
           build-args: |
-            BASE_IMAGE_REGISTRY=ghcr.io/beeldi/electric
+            BASE_IMAGE_REGISTRY=${{ env.BASE_IMAGE_REGISTRY }}
           push: true
           provenance: false
           sbom: false
@@ -94,4 +97,4 @@ jobs:
       - name: Output image ref
         id: out
         run: |
-          echo "image=${IMAGE}:${TAG}" >> $GITHUB_OUTPUT
+          echo "image=${IMAGE}:${TAG}" >> "$GITHUB_OUTPUT"
