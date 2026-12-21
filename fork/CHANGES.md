@@ -642,7 +642,7 @@ dropped from one that includes it.
 ### Release image
 
 - All three Dockerfile base images (builder, `runtime-packages`, and distroless `cc-debian12`
-  runner) are pinned by digest, targeting Erlang/OTP 29.1.3 and Elixir 1.20.5 without `curl`,
+  runner) are pinned by digest, targeting Erlang/OTP 29.2 and Elixir 1.20.5 without `curl`,
   `apt`, `dpkg`, or `perl`.
 - Scheduler threads get a 32 MB stack (`+sss 4096` in `rel/vm.args.eex`), which the SQL parser
   needs for the most deeply nested where clause its input limit admits.
