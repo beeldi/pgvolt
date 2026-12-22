@@ -248,7 +248,7 @@ defmodule Electric.Shapes.Consumer do
   def handle_call({:handle_event, event, trace_context}, _from, state) do
     OpenTelemetry.set_current_context(trace_context)
 
-    case handle_event(event, state) do
+    case event |> handle_event(state) |> check_log_bound() do
       %{terminating?: true} = state ->
         {:reply, :ok, state, {:continue, :stop_and_clean}}
 
@@ -316,7 +316,7 @@ defmodule Electric.Shapes.Consumer do
       # request and for any flushes the collector is already waiting for.
       state = State.reply_to_snapshot_waiters(state, {:error, error})
       schedule_publication_retry()
-      {:noreply, state, state.hibernate_after}
+      {:noreply, %{state | snapshotter_reported?: true}, state.hibernate_after}
     else
       handle_cast({:snapshot_failed, shape_handle, error}, state)
     end
@@ -364,7 +364,13 @@ defmodule Electric.Shapes.Consumer do
   end
 
   def handle_cast({:snapshot_exists, shape_handle}, %{shape_handle: shape_handle} = state) do
+    state = %{state | snapshotter_reported?: true}
     {:noreply, State.mark_snapshot_started(state), state.hibernate_after}
+  end
+
+  # The snapshot's start comes from the task that writes it, and may still be on its way.
+  def handle_cast({:snapshot_written, shape_handle}, %{shape_handle: shape_handle} = state) do
+    {:noreply, %{state | snapshotter_reported?: true}, state.hibernate_after}
   end
 
   @impl GenServer
@@ -396,8 +402,7 @@ defmodule Electric.Shapes.Consumer do
   def handle_info(:retry_publication_admission, %{snapshotter: nil} = state) do
     case start_snapshotter(state, nil) do
       {:ok, pid} ->
-        {:noreply, %{state | snapshotter: Process.monitor(pid, tag: :snapshotter_down)},
-         state.hibernate_after}
+        {:noreply, watch_snapshotter(state, pid), state.hibernate_after}
 
       {:error, {:already_started, _pid}} ->
         schedule_publication_retry()
@@ -500,8 +505,22 @@ defmodule Electric.Shapes.Consumer do
     stop_and_clean(state)
   end
 
-  def handle_info({:snapshotter_down, ref, :process, _pid, _reason}, %{snapshotter: ref} = state) do
-    {:noreply, %{state | snapshotter: nil}, state.hibernate_after}
+  # A snapshotter's report precedes its DOWN. Without a report, release the
+  # waiters and reuse the admission or streaming failure path for this attempt.
+  def handle_info({:snapshotter_down, ref, :process, _pid, reason}, %{snapshotter: ref} = state) do
+    state = %{state | snapshotter: nil}
+    error = SnapshotError.exited(reason)
+
+    cond do
+      state.snapshotter_reported? ->
+        {:noreply, state, state.hibernate_after}
+
+      is_snapshot_started(state) ->
+        handle_cast({:snapshot_failed, state.shape_handle, error}, state)
+
+      true ->
+        handle_cast({:publication_admission_failed, state.shape_handle, error}, state)
+    end
   end
 
   def handle_info({:materializer_shape_invalidated, shape_handle}, state) do
@@ -910,6 +929,40 @@ defmodule Electric.Shapes.Consumer do
   end
 
   defp check_snapshot_wait_buffer_size(state), do: state
+
+  # A shape's log only grows, so a client that loads the shape from its start replays all of it.
+  # Past the bound the shape is reported, once per run of this process, and in enforce mode removed
+  # as on a truncate: its clients load a fresh snapshot, which the next request builds. An inner
+  # shape is only reported, since removing it removes the outer shapes, whose own logs the bound
+  # already measures.
+  defp check_log_bound(
+         %State{shape_log_max_bytes: max, log_bound_reached?: false, terminating?: false} = state
+       )
+       when is_integer(max) and not is_nil(state.writer) do
+    bytes = ShapeCache.Storage.log_bytes(state.writer)
+
+    if bytes > max do
+      remove? = state.shape_log_bound_mode == :enforce and not state.materializer_subscribed?
+
+      Logger.warning(
+        "Shape #{state.shape_handle} log holds #{bytes} bytes, over the bound of #{max} - " <>
+          if(remove?, do: "terminating shape", else: "reporting only")
+      )
+
+      OpenTelemetry.execute(
+        [:electric, :shape, :log_bound_reached],
+        %{count: 1, bytes: bytes},
+        Map.new([action: if(remove?, do: :remove, else: :report)] ++ State.telemetry_attrs(state))
+      )
+
+      state = %{state | log_bound_reached?: true}
+      if remove?, do: mark_for_removal(state), else: state
+    else
+      state
+    end
+  end
+
+  defp check_log_bound(state), do: state
 
   defp skip_txn_fragment(state, %TransactionFragment{commit: nil}), do: state
 
@@ -1477,9 +1530,14 @@ defmodule Electric.Shapes.Consumer do
   end
 
   defp confirm_flushed_and_notify(state, flushed_offset) do
-    {state, txn_offset} = State.align_offset_to_txn_boundary(state, flushed_offset)
-    ShapeLogCollector.notify_flushed(state.stack_id, state.shape_handle, txn_offset)
-    state
+    case State.align_offset_to_txn_boundary(state, flushed_offset) do
+      {state, :skip} ->
+        state
+
+      {state, txn_offset} ->
+        ShapeLogCollector.notify_flushed(state.stack_id, state.shape_handle, txn_offset)
+        state
+    end
   end
 
   # After a pending transaction completes and txn_offset_mapping is populated, process the
@@ -1587,7 +1645,7 @@ defmodule Electric.Shapes.Consumer do
           else
             {:ok, pid} = start_snapshotter(state, otel_ctx)
 
-            {:noreply, %{state | snapshotter: Process.monitor(pid, tag: :snapshotter_down)}}
+            {:noreply, watch_snapshotter(state, pid)}
           end
 
         {:error, state} ->
@@ -1606,6 +1664,11 @@ defmodule Electric.Shapes.Consumer do
       storage: state.storage,
       otel_ctx: otel_ctx
     })
+  end
+
+  defp watch_snapshotter(state, pid) do
+    monitor = Process.monitor(pid, tag: :snapshotter_down)
+    %{state | snapshotter: monitor, snapshotter_reported?: false}
   end
 
   defp schedule_publication_retry do

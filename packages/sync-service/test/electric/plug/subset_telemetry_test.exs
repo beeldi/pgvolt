@@ -150,6 +150,49 @@ defmodule Electric.Plug.SubsetTelemetryTest do
   end
 
   @tag :request_value_redaction
+  test "a shape whose consumer fails to register keeps its predicate out of the logs", ctx do
+    Application.put_env(:electric, :telemetry_redact_request_values?, true)
+    previous_level = Logger.level()
+
+    on_exit(fn ->
+      Application.delete_env(:electric, :telemetry_redact_request_values?)
+      Logger.configure(level: previous_level)
+    end)
+
+    Logger.configure(level: :info)
+
+    :ok =
+      Supervisor.terminate_child(
+        Electric.Replication.ShapeLogCollector.Supervisor.name(ctx.stack_id),
+        Electric.Replication.ShapeLogCollector.RequestBatcher
+      )
+
+    query =
+      URI.encode_query(%{
+        "table" => "items",
+        "offset" => "-1",
+        "where" => "value != 'register-log-marker' AND value != $1",
+        "params[1]" => "register-param-marker"
+      })
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :info], fn ->
+        try do
+          Router.call(conn("GET", "/v1/shape?" <> query), ctx.opts)
+        catch
+          _kind, _reason -> :ok
+        end
+      end)
+
+    assert log =~ "items"
+    refute log =~ "register-log-marker"
+    refute log =~ "register-param-marker"
+
+    assert inspect(%Shape{root_table: {"public", "items"}, root_table_id: 1, where: "id = 1"}) =~
+             ~s|where: "6 bytes"|
+  end
+
+  @tag :request_value_redaction
   test "snapshot and consumer telemetry summarize the shape predicate" do
     Application.put_env(:electric, :telemetry_redact_request_values?, true)
     on_exit(fn -> Application.delete_env(:electric, :telemetry_redact_request_values?) end)

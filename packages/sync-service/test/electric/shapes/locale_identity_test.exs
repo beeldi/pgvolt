@@ -90,7 +90,10 @@ defmodule Electric.Shapes.LocaleIdentityTest do
 
   describe "guarding what can actually be projected" do
     defp catalogue(names_generated),
-      do: Enum.map(names_generated, fn {n, g} -> %{name: n, is_generated: g} end)
+      do:
+        Enum.map(names_generated, fn {n, g} ->
+          %{name: n, is_generated: g, generated_from: if(g, do: ["name"])}
+        end)
 
     test "declines a language the table was never migrated for" do
       # Arrange
@@ -126,6 +129,35 @@ defmodule Electric.Shapes.LocaleIdentityTest do
 
       # Assert
       assert declared == ["name"]
+    end
+
+    for {label, sources} <- [
+          {"another column", ["salary"]},
+          {"the column and another", ["name", "salary"]},
+          {"no column", []},
+          {"sources the inspector cache does not know", :missing}
+        ] do
+      test "declines a backing column generated from #{label}" do
+        # Arrange
+        backing =
+          case unquote(sources) do
+            :missing -> %{name: "name_pay", is_generated: true}
+            sources -> %{name: "name_pay", is_generated: true, generated_from: sources}
+          end
+
+        columns = catalogue([{"name", false}, {"salary", false}]) ++ [backing]
+
+        # Act
+        declared =
+          Shape.localized_columns(
+            %{locale: "pay", localized_columns: ["name"]},
+            ["name"],
+            columns
+          )
+
+        # Assert
+        assert declared == []
+      end
     end
 
     test "declines a backing column left out of queryable_columns" do

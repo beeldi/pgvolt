@@ -15,7 +15,7 @@ defmodule Electric.Plug.Router do
   plug :capture_head_request
   # converts HEAD requests to GET requests
   plug Plug.Head
-  plug RemoteIp
+  plug :remote_ip
   plug :match
   plug Electric.Plug.LabelProcessPlug
   plug Electric.Plug.TraceContextPlug
@@ -27,36 +27,57 @@ defmodule Electric.Plug.Router do
   plug :put_cors_headers
   plug :dispatch
 
-  match "/", via: [:get, :head], do: send_resp(conn, 200, "")
+  match "/",
+    via: [:get, :head],
+    private: %{electric_access: :public},
+    do: send_resp(conn, 200, "")
 
   get "/v1/shape",
     to: PassAssignToOptsPlug,
-    init_opts: [plug: Electric.Plug.ServeShapePlug, assign_key: :config]
+    init_opts: [plug: Electric.Plug.ServeShapePlug, assign_key: :config],
+    private: %{electric_access: :shape}
 
   get "/v1/shape/multiplex",
     to: PassAssignToOptsPlug,
-    init_opts: [plug: Electric.Plug.ShapeMultiplexPlug, assign_key: :config]
+    init_opts: [plug: Electric.Plug.ShapeMultiplexPlug, assign_key: :config],
+    private: %{electric_access: :shape}
 
   post "/v1/shape",
     to: PassAssignToOptsPlug,
-    init_opts: [plug: Electric.Plug.ServeShapePlug, assign_key: :config]
+    init_opts: [plug: Electric.Plug.ServeShapePlug, assign_key: :config],
+    private: %{electric_access: :shape}
 
   delete "/v1/shape",
     to: PassAssignToOptsPlug,
-    init_opts: [plug: Electric.Plug.DeleteShapePlug, assign_key: :config]
+    init_opts: [plug: Electric.Plug.DeleteShapePlug, assign_key: :config],
+    private: %{electric_access: :shape}
 
-  options "/v1/shape", to: Electric.Plug.OptionsShapePlug
+  options "/v1/shape", to: Electric.Plug.OptionsShapePlug, private: %{electric_access: :shape}
 
   post "/v1/admin/shape-generations/reclaim",
     to: PassAssignToOptsPlug,
-    init_opts: [plug: Electric.Plug.ReclaimShapeGenerationsPlug, assign_key: :config]
+    init_opts: [plug: Electric.Plug.ReclaimShapeGenerationsPlug, assign_key: :config],
+    private: %{electric_access: :admin}
 
-  get "/v1/health", to: Electric.Plug.HealthCheckPlug
+  get "/v1/health", to: Electric.Plug.HealthCheckPlug, private: %{electric_access: :public}
 
-  match _, do: send_resp(conn, 404, "Not found")
+  match _, private: %{electric_access: :public}, do: send_resp(conn, 404, "Not found")
 
   def server_header(conn, version),
     do: conn |> Plug.Conn.put_resp_header("electric-server", "ElectricSQL/#{version}")
+
+  @remote_ip_opts RemoteIp.init([])
+  @forwarding_headers RemoteIp.Options.default(:headers)
+
+  # RemoteIp's parsers take more than linear time in the header bytes, before authentication.
+  defp remote_ip(conn, _opts) do
+    sizes =
+      for {name, value} <- conn.req_headers, name in @forwarding_headers, do: byte_size(value)
+
+    if length(sizes) <= 8 and Enum.sum(sizes) <= 1_024,
+      do: RemoteIp.call(conn, @remote_ip_opts),
+      else: conn
+  end
 
   defp put_sentry_request_context(conn, opts),
     do: Electric.Telemetry.Sentry.put_request_context(conn, opts)
@@ -69,16 +90,25 @@ defmodule Electric.Plug.Router do
   # OPTIONS requests should not be authenticated
   def authenticate(%Plug.Conn{method: "OPTIONS"} = conn, _opts), do: conn
 
-  # Gate on the route `plug :match` already resolved, never on `request_path` or `path_info`. Neither
-  # of those is what dispatch uses: `request_path` is the raw target, and `path_info` keeps segments
-  # percent-encoded, so "/v1/%73hape" stays ["v1", "%73hape"] and misses a match on ["v1", "shape"]
-  # while the router decodes at match time and serves it. The prefix form gates anything routing under
-  # /v1/shape, so a future subpath is covered by default rather than by remembering to add it.
-  def authenticate(
-        %Plug.Conn{private: %{plug_route: {<<"/v1/shape", _::binary>>, _}}} = conn,
-        _opts
-      ) do
-    api_secret = conn.assigns.config[:secret]
+  def authenticate(%Plug.Conn{private: %{electric_access: :public}} = conn, _opts), do: conn
+
+  # Admin routes take the secret from the authorization header only, never from the query string a
+  # proxy or load balancer may log, and do not exist in insecure mode.
+  def authenticate(%Plug.Conn{private: %{electric_access: :admin}} = conn, _opts) do
+    if secret_matches?(api_secret(conn), bearer_token(conn)) do
+      conn
+    else
+      conn
+      |> send_resp(401, Jason.encode!(%{message: "Unauthorized - Invalid API secret"}))
+      |> halt()
+    end
+  end
+
+  # Gate on the access level the matched route sets, never on `request_path`, `path_info` (still
+  # percent-encoded) or the route string (prefixed by a router that forwards here). A route without
+  # one is gated, so a new route stays closed until it says otherwise.
+  def authenticate(conn, _opts) do
+    api_secret = api_secret(conn)
 
     if is_nil(api_secret) do
       # We're in insecure mode, so we don't need to authenticate
@@ -101,23 +131,12 @@ defmodule Electric.Plug.Router do
     end
   end
 
-  # Admin routes take the secret from the authorization header only, never from the query string a
-  # proxy or load balancer may log, and do not exist in insecure mode.
-  def authenticate(
-        %Plug.Conn{private: %{plug_route: {<<"/v1/admin/", _::binary>>, _}}} = conn,
-        _opts
-      ) do
-    if secret_matches?(conn.assigns.config[:secret], bearer_token(conn)) do
-      conn
-    else
-      conn
-      |> send_resp(401, Jason.encode!(%{message: "Unauthorized - Invalid API secret"}))
-      |> halt()
+  defp api_secret(conn) do
+    case conn.assigns.config[:secret] do
+      secret when is_function(secret, 0) -> secret.()
+      secret -> secret
     end
   end
-
-  # For unmatched routes, just pass through
-  def authenticate(conn, _opts), do: conn
 
   defp bearer_token(conn) do
     case get_req_header(conn, "authorization") do
@@ -138,11 +157,8 @@ defmodule Electric.Plug.Router do
   defp secret_matches?(_api_secret, _presented), do: false
 
   # Same basis as `authenticate/2` above, and for the same reason.
-  def put_cors_headers(
-        %Plug.Conn{private: %{plug_route: {<<"/v1/shape", _::binary>>, _}}} = conn,
-        _opts
-      ),
-      do: CORSHeaderPlug.call(conn, %{methods: ["GET", "POST", "HEAD", "DELETE", "OPTIONS"]})
+  def put_cors_headers(%Plug.Conn{private: %{electric_access: :shape}} = conn, _opts),
+    do: CORSHeaderPlug.call(conn, %{methods: ["GET", "POST", "HEAD", "DELETE", "OPTIONS"]})
 
   def put_cors_headers(conn, _opts),
     do: CORSHeaderPlug.call(conn, %{methods: ["GET", "HEAD"]})

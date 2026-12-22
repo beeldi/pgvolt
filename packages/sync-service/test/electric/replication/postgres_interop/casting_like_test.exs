@@ -134,5 +134,57 @@ defmodule Electric.Replication.PostgresInterop.CastingLikeTest do
       assert like?(String.duplicate("a", 40) <> "c", pattern)
       assert like?(String.duplicate("A", 40) <> "C", pattern, true)
     end
+
+    test "ILIKE matches each segment where the one before it ended" do
+      assert like?("xxABCyyDEzzF", "%abc%d_%f", true)
+      assert like?("aXbYc", "%_B_%", true)
+      assert like?("ÉÉaXbÉÉcYd", "%A_B%C_D", true)
+      assert like?("ÉÉaXbÉÉcYdÉ", "%A_B%C_D%", true)
+      refute like?("ÉÉaXbÉÉcYdÉ", "%C_D%A_B%", true)
+      assert like?("ÉxAyBÀ", "%é%a_b%à", true)
+      refute like?("ÉxAyBÀ", "%é%b_a%à", true)
+      refute like?("aXbYc", "%Y%_B_%", true)
+    end
+
+    test "ILIKE work grows linearly when the text and the segment count double" do
+      reductions = fn n ->
+        text = String.duplicate("LOREM IPSUM DOLOR SIT AMET, ", n)
+        pattern = "%" <> String.duplicate("e%", n)
+        {:reductions, before} = Process.info(self(), :reductions)
+        assert like?(text, pattern, true)
+        {:reductions, after_match} = Process.info(self(), :reductions)
+        after_match - before
+      end
+
+      assert reductions.(2_000) < 3 * reductions.(1_000)
+    end
+
+    test "a segment retried at every offset stops after a step budget" do
+      text = String.duplicate("a", 16_384)
+
+      assert_raise ArgumentError, fn ->
+        like?(text, "%" <> String.duplicate("a_", 2_000) <> "b%")
+      end
+
+      assert_raise ArgumentError, fn ->
+        like?(text, "%" <> String.duplicate("_a", 2_000) <> "b%")
+      end
+
+      assert_raise ArgumentError, fn ->
+        like?(String.upcase(text), "%" <> String.duplicate("a_", 2_000) <> "b%", true)
+      end
+
+      assert_raise ArgumentError, fn ->
+        like?(String.duplicate("É", 16_384), "%" <> String.duplicate("é_", 2_000) <> "b%", true)
+      end
+    end
+
+    test "a text longer than the step budget is still scanned to its end" do
+      text = String.duplicate("summer ", 200_000) <> "ÉTÉ"
+
+      assert like?(text, "%été%", true)
+      assert like?(text, "%r_É%")
+      refute like?(text, "%r_É_x%")
+    end
   end
 end

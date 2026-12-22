@@ -104,9 +104,17 @@ defmodule PgInterop.Interval.PostgresAndSQLParser do
 
   def parse(<<?@, rest::binary>>), do: parse(rest)
 
+  # Postgres keeps an interval's fields in 256 bytes, and the part regexes rescan whitespace runs.
+  def parse(str) do
+    case String.replace(str, ~r/\s+/, " ") do
+      collapsed when byte_size(collapsed) > 1024 -> {:error, "invalid input syntax"}
+      collapsed -> parse_collapsed(collapsed)
+    end
+  end
+
   # Postgres takes one `ago`, as the last word: the rest is parsed as plain parts, so a second
   # `ago` is invalid input rather than a second negation, and the input is scanned once.
-  def parse(str) do
+  defp parse_collapsed(str) do
     case Regex.run(~r/\A(?<parts>.*\S)\s+ago\s*\z/is, str, capture: ["parts"]) do
       [parts] ->
         with {:ok, interval} <- parse_parts(parts), do: {:ok, Interval.scale(interval, -1)}

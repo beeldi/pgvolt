@@ -79,6 +79,8 @@ defmodule Electric.Replication.ShapeLogCollector.FlushTracker do
        `last_global_flushed_offset = max(last_global_flushed_offset, min(for {_, {_, last_flushed}} <- Mapping, do: last_flushed))`
        We take the maximum between the already last flushed offset, and the lowest flushed offset across shapes that
        had not caught up. Because this `min` is expected to be called very often, we use a lookup structure to get this `min` in a fast manner
+    2. Cap that lowest flushed offset at `last_seen_offset`: a flush from a commit not registered yet, which scatter-ahead
+       allows, proves nothing about the commits delivered before it and not registered either.
   4. On last_global_flushed_offset update - notify the replication client with actual transaction LSN:
     1. If flushes are caught up (i.e. Mapping is empty), then notify with LSN = tx_offset of the last flushed offset
     2. Otherwise, it's complicated to determine which transactions have been flushed completely without keeping track of
@@ -320,13 +322,17 @@ defmodule Electric.Replication.ShapeLogCollector.FlushTracker do
   defp update_global_offset(
          %__MODULE__{
            min_incomplete_flush_tree: min_incomplete_flush_tree,
-           last_global_flushed_offset: prev_last_global_flushed_offset
+           last_global_flushed_offset: prev_last_global_flushed_offset,
+           last_seen_offset: last_seen
          } = state
        ) do
     {offset, _} = :gb_trees.smallest(min_incomplete_flush_tree)
 
     last_global_flushed_offset =
-      LogOffset.max(prev_last_global_flushed_offset, LogOffset.new(offset))
+      LogOffset.max(
+        prev_last_global_flushed_offset,
+        LogOffset.min(LogOffset.new(offset), last_seen)
+      )
 
     if prev_last_global_flushed_offset != last_global_flushed_offset do
       %{state | last_global_flushed_offset: last_global_flushed_offset}

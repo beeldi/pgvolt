@@ -43,6 +43,7 @@ defmodule Electric.Replication.TxnJournal do
       committed_recorded?: false,
       gen_coverage: nil,
       gen_last_commit: nil,
+      ends_at_boundary?: false,
       gen_last_commit_log_offset: nil,
       gen_high_water: nil,
       gen_lacks_full_xid?: false
@@ -354,6 +355,9 @@ defmodule Electric.Replication.TxnJournal do
       %{
         writer
         | buffer: [writer.buffer, frame],
+          ends_at_boundary?:
+            match?({:idle_slot_boundary, _}, event) or
+              match?(%TransactionFragment{commit: commit} when not is_nil(commit), event),
           buffer_size: writer.buffer_size + frame_size,
           position: writer.position + frame_size,
           dirty?: true
@@ -493,7 +497,9 @@ defmodule Electric.Replication.TxnJournal do
        when position < roll_bytes,
        do: writer
 
-  defp maybe_roll(%Writer{} = writer) do
+  defp maybe_roll(%Writer{} = writer), do: roll(writer)
+
+  defp roll(writer) do
     File.close(writer.file)
 
     write_generation_meta!(writer)
@@ -507,6 +513,7 @@ defmodule Electric.Replication.TxnJournal do
       | file: file,
         gen: gen,
         position: 0,
+        ends_at_boundary?: false,
         closed_gens: [{writer.gen, writer.last_synced_tx_offset} | writer.closed_gens],
         gen_coverage: nil,
         gen_last_commit: nil,
@@ -515,6 +522,56 @@ defmodule Electric.Replication.TxnJournal do
         gen_lacks_full_xid?: false
     }
   end
+
+  @doc """
+  Close a drained writer at shutdown. Sync its replacement before ordinary GC can
+  remove the last transaction. A stop at any intermediate step leaves replay intact.
+  """
+  def checkpoint!(
+        %Writer{
+          closed_gens: [],
+          dirty?: false,
+          ends_at_boundary?: true,
+          gen_last_commit: last,
+          last_synced_tx_offset: wal,
+          gen_high_water: wal
+        } = writer,
+        durable
+      )
+      when is_integer(last) and is_integer(durable) and last <= durable and wal >= last do
+    # Any advance beyond the consumer watermark is idle WAL in this generation.
+    # No other generation may be collected against that higher watermark.
+    writer =
+      writer
+      |> roll()
+      |> append_event!({:idle_slot_boundary, wal})
+      |> sync!(wal, allow_roll?: false)
+      |> gc!(wal)
+
+    :ok = File.close(writer.file)
+    true
+  end
+
+  def checkpoint!(%Writer{}, _durable), do: false
+
+  @doc """
+  Recognize only the exact, single-frame replacement written by checkpoint!/2.
+  The ordinary replay reader tolerates a torn tail and cannot prove this.
+  """
+  def checkpoint?(base_path, [gen], expected) do
+    with %{committed?: true, reclaimed: wal} when is_integer(wal) <- coverage_record(base_path),
+         true <- expected == :reclaimed or expected == wal,
+         bin = :erlang.term_to_binary({:idle_slot_boundary, wal}),
+         path = gen_path(Path.join(base_path, @journal_dir), gen),
+         {:ok, %{size: size}} when size == byte_size(bin) + 8 <- File.stat(path),
+         {:ok, frame} <- File.read(path) do
+      frame == <<byte_size(bin)::32, :erlang.crc32(bin)::32, bin::binary>>
+    else
+      _ -> false
+    end
+  end
+
+  def checkpoint?(_base_path, _generations, _expected), do: false
 
   defp write_generation_meta!(%Writer{} = writer) do
     bin_size = File.stat!(gen_path(writer.dir, writer.gen)).size

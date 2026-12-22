@@ -44,6 +44,10 @@ defmodule Electric.Connection.ManagerJournalTailTest do
     insert!(ctx, 1)
     assert wait_for_ids(ctx, handle, [1])
 
+    assert Support.TestUtils.wait_until(fn ->
+             ShapeCache.ShapeStatus.ShapeDb.snapshot_complete?(ctx.stack_id, handle) == true
+           end)
+
     %{handle: handle}
   end
 

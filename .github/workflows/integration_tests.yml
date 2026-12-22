@@ -141,6 +141,9 @@ jobs:
       ELECTRIC_INGEST_PRIORITY_HIGH: 'true'
       ELECTRIC_FILTER_ROUTING_MEMO: 'true'
       ELECTRIC_ACK_AFTER_JOURNAL: 'true'
+      ELECTRIC_JOURNAL_BACKLOG_MAX_BYTES: '33554432'
+      ELECTRIC_MULTIPLEX_DEADLINE_BATCH_SIZE: '128'
+      ELECTRIC_CLEAN_RESTART: 'true'
       ELECTRIC_REPLICATION_PIPELINE_WINDOW: '4'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -209,6 +212,7 @@ jobs:
         run: >-
           ./run.sh
           tests/crash-recovery.lux
+          tests/clean-journal-restart.lux
           tests/rolling-deploy.lux
           tests/replication-keepalive-during-backpressure.lux
           tests/exceedingly-large-transaction.lux

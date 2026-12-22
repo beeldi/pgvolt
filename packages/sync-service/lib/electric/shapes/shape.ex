@@ -499,8 +499,8 @@ defmodule Electric.Shapes.Shape do
   @doc """
   The columns this shape projects to a single locale: those the caller declared as locale-keyed JSON and
   that the shape actually selects. Declaring a column the shape does not carry is a caller mistake that
-  would otherwise sit unnoticed in the shape identity. Under `queryable_columns`, the column backing the
-  locale has to be queryable too.
+  would otherwise sit unnoticed in the shape identity. The column backing the locale has to be generated
+  from the declared column alone, and under `queryable_columns` it has to be queryable too.
   """
   @spec localized_columns(map(), [String.t()], [map()]) :: [String.t()]
   def localized_columns(opts, selected_columns, column_info) do
@@ -531,7 +531,8 @@ defmodule Electric.Shapes.Shape do
 
     (is_nil(queryable_columns) or backing in queryable_columns) and
       Enum.any?(column_info, fn candidate ->
-        candidate.name == backing and Map.get(candidate, :is_generated, false)
+        candidate.name == backing and Map.get(candidate, :is_generated, false) and
+          Map.get(candidate, :generated_from) == [column]
       end)
   end
 
@@ -557,6 +558,13 @@ defmodule Electric.Shapes.Shape do
          {:ok, dependency_refs} <- build_dependency_refs(shape_dependencies, inspector),
          all_refs =
            Map.merge(refs, expand_dependency_refs(dependency_refs, sublink_dependency_indexes)),
+         {:ok, nondeterministic_collations} <-
+           nondeterministic_collations(
+             columns,
+             shape_dependencies,
+             sublink_dependency_indexes,
+             inspector
+           ),
          :ok <- Validators.validate_parameters(opts[:params]),
          {:ok, where} <-
            Parser.validate_where_ast(where,
@@ -569,6 +577,7 @@ defmodule Electric.Shapes.Shape do
                end),
              default_collation_byte_order?:
                Map.get(hd(columns), :default_collation_byte_order) == true,
+             nondeterministic_collations: nondeterministic_collations,
              sublink_queries:
                expand_sublink_queries(shape_dependencies, sublink_dependency_indexes)
            ),
@@ -676,6 +685,37 @@ defmodule Electric.Shapes.Shape do
         {:ok, Map.put(acc, ["$sublink", "#{i}"], {:array, type})}
       end
     end)
+  end
+
+  defp nondeterministic_collations(columns, dependencies, sublink_dependency_indexes, inspector) do
+    own = for %{name: name, deterministic_collation: false} <- columns, do: [name]
+
+    dependencies
+    |> Enum.with_index()
+    |> Utils.reduce_while_ok([], fn {shape, i}, acc ->
+      with {:ok, column_info, _} <-
+             load_column_info({shape.root_table_id, shape.root_table}, inspector) do
+        nondeterministic? =
+          Enum.any?(column_info, fn column ->
+            column.name in shape.explicitly_selected_columns and
+              Map.get(column, :deterministic_collation) == false
+          end)
+
+        {:ok, if(nondeterministic?, do: [i | acc], else: acc)}
+      end
+    end)
+    |> case do
+      {:ok, nondeterministic} ->
+        sublinks =
+          for {occurrence, dependency} <- sublink_dependency_indexes,
+              dependency in nondeterministic,
+              do: ["$sublink", "#{occurrence}"]
+
+        {:ok, own ++ sublinks}
+
+      error ->
+        error
+    end
   end
 
   defp expand_dependency_refs(dependency_refs, sublink_dependency_indexes) do
@@ -918,9 +958,16 @@ defmodule Electric.Shapes.Shape do
     end)
   end
 
+  # Read as replication sends them, unlike a text cast of a char(n), an inet or a domain.
   defp bpchar_columns(column_info) do
-    for %{name: name, type: type} <- column_info, type in ["bpchar", :bpchar], do: name
+    for %{name: name} = column <- column_info, output_text_column?(column), do: name
   end
+
+  defp output_text_column?(%{type: type}) when type in ["bpchar", :bpchar, "inet", :inet],
+    do: true
+
+  defp output_text_column?(%{type_kind: :domain}), do: true
+  defp output_text_column?(_column), do: false
 
   @spec validate_relation(map(), term()) ::
           {:ok, Electric.oid_relation()} | {:error, {:table, [String.t()]}}
@@ -1554,7 +1601,7 @@ defmodule Electric.Shapes.Shape do
 
         where ->
           refs = Inspector.columns_to_expr(column_info)
-          {:ok, where} = Parser.parse_query(where)
+          {:ok, where} = Parser.parse_query(where, max_depth: :infinity)
 
           Parser.validate_where_ast(where,
             params: Map.get(data, "params", %{}),
@@ -1646,8 +1693,8 @@ defimpl Inspect, for: Electric.Shapes.Shape do
     # some tests have invalid, unparsed, where clauses
     kwlist =
       case shape.where do
-        %{query: query} -> [{:where, query} | kwlist]
-        query when is_binary(query) -> [{:where, query} | kwlist]
+        %{query: query} -> [{:where, where_doc(query)} | kwlist]
+        query when is_binary(query) -> [{:where, where_doc(query)} | kwlist]
         nil -> kwlist
       end
 
@@ -1691,6 +1738,12 @@ defimpl Inspect, for: Electric.Shapes.Shape do
     else
       concat(base, ")")
     end
+  end
+
+  defp where_doc(query) do
+    if Electric.Telemetry.RequestValues.enabled?(),
+      do: Electric.Telemetry.RequestValues.query_summary(query),
+      else: query
   end
 end
 

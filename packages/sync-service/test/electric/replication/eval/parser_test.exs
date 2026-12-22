@@ -6,6 +6,8 @@ defmodule Electric.Replication.Eval.ParserTest do
   alias Electric.Replication.Eval.Parser.{Array, Const, Func, Ref}
   alias Electric.Replication.Eval.Env
   alias Electric.Replication.Eval.Expr
+  alias Electric.Replication.Eval.Runner
+  alias Electric.Replication.Eval.SqlGenerator
 
   @int_to_bool_casts %{
     {:int4, :bool} => {ExplicitCasts, :int4_to_bool},
@@ -839,6 +841,43 @@ defmodule Electric.Replication.Eval.ParserTest do
                Parser.parse_and_validate_expression(nots(99), refs: %{["test"] => :bool})
     end
 
+    test "a clause too deep for libpg_query is refused before it is parsed" do
+      clauses = [
+        "1" <> String.duplicate(" + 1", 3_000) <> " = 1",
+        String.duplicate("CASE WHEN true THEN ", 1_700) <>
+          "true" <> String.duplicate(" END", 1_700),
+        String.duplicate("test IN (SELECT val FROM tester WHERE ", 1_000) <>
+          "true" <> String.duplicate(")", 1_000)
+      ]
+
+      for clause <- clauses do
+        assert {:error, "the where clause nests deeper than 100 levels"} =
+                 Parser.parse_query(clause)
+
+        assert {:error, "the where clause nests deeper than 100 levels"} =
+                 Parser.parse_and_validate_expression(clause, refs: %{["test"] => :int4})
+      end
+    end
+
+    test "a long flat clause is parsed whatever its length" do
+      clauses = [
+        Enum.map_join(1..3_000, " OR ", &"test = #{&1}"),
+        "test IN (" <> Enum.map_join(1..8_000, ", ", &to_string/1) <> ")",
+        "CASE " <> Enum.map_join(1..1_000, " ", &"WHEN test = #{&1} THEN #{&1}") <> " END = 1"
+      ]
+
+      for clause <- clauses do
+        assert {:ok, %PgQuery.Node{}} = Parser.parse_query(clause)
+      end
+    end
+
+    test "a stored clause is read back whatever its depth" do
+      assert {:error, "the where clause nests deeper than 100 levels"} =
+               Parser.parse_query(nots(1_500))
+
+      assert {:ok, %PgQuery.Node{}} = Parser.parse_query(nots(1_500), max_depth: :infinity)
+    end
+
     test "the body of a subquery counts towards the depth" do
       subquery = "SELECT val FROM tester WHERE " <> nots(99)
 
@@ -847,6 +886,65 @@ defmodule Electric.Replication.Eval.ParserTest do
                  "test IN (#{subquery})",
                  refs: %{["test"] => :int4, ["$sublink", "0"] => {:array, :int4}},
                  sublink_queries: %{0 => subquery}
+               )
+    end
+  end
+
+  describe "parse_and_validate_expression/3 expanded size" do
+    @refs %{["test"] => :int4}
+
+    defp distinct_from(levels),
+      do:
+        Enum.reduce(1..levels, "test IS DISTINCT FROM 1", fn _, clause ->
+          "(#{clause}) IS DISTINCT FROM true"
+        end)
+
+    defp nested_in(levels),
+      do:
+        Enum.reduce(1..levels, "test IN (1, 2)", fn _, clause ->
+          "(#{clause}) IN (true, false, true, false, true, false, true, false)"
+        end)
+
+    defp between_symmetric(levels),
+      do:
+        Enum.reduce(1..levels, "test", fn _, clause ->
+          "(#{clause} BETWEEN SYMMETRIC 1 AND 2)::int"
+        end) <> " = 1"
+
+    defp row_order(levels),
+      do:
+        Enum.reduce(1..levels, "test", fn _, clause -> "((#{clause}, 1) < (1, 1))::int" end) <>
+          " = 1"
+
+    defp in_list(lhs, count), do: "#{lhs} IN (#{Enum.join(1..count, ", ")})"
+
+    test "a clause whose repeated operands expand past 150,000 terms is refused" do
+      for clause <- [
+            distinct_from(15),
+            nested_in(5),
+            between_symmetric(9),
+            row_order(17),
+            in_list("greatest(#{Enum.join(List.duplicate("test", 500), ", ")})", 500)
+          ] do
+        assert {:error, "At location " <> message} =
+                 Parser.parse_and_validate_expression(clause, refs: @refs)
+
+        assert message =~ "expands to more than 150000 terms"
+      end
+    end
+
+    test "a long IN list over an expression is accepted" do
+      assert {:ok, %Expr{}} =
+               Parser.parse_and_validate_expression(in_list("coalesce(test, 0)", 10_000),
+                 refs: @refs
+               )
+    end
+
+    test "a stored clause is read back whatever it expands to" do
+      assert {:ok, %Expr{}} =
+               Parser.parse_and_validate_expression(distinct_from(15),
+                 refs: @refs,
+                 max_depth: :infinity
                )
     end
   end
@@ -936,6 +1034,65 @@ defmodule Electric.Replication.Eval.ParserTest do
 
         assert {:ok, _} =
                  Parser.parse_and_validate_expression("score = 9007199254740992", refs: refs)
+      end
+    end
+
+    for clause <- [
+          "amount = 123456789012345000 + 0",
+          "amount < 123456789012345000 * 1",
+          "amount = 4503599627370497 * 2 + 1",
+          "score <> 2147483647 * 2147483647",
+          "amount = 123456789012345000::float8",
+          "amount = CAST(123456789012345000 AS float4)",
+          "amount = '123456789012345000'::int8::float8",
+          "amount = (123456789012345000 + 0)::float8",
+          "amount = ANY(ARRAY[123456789012345000])",
+          "amount = ANY('{123456789012345000}'::int8[])",
+          "amount IN (123456789012345000 + 0, 1)",
+          "score = greatest(123456789012345000 + 0, 1)"
+        ] do
+      test "refuses #{clause}" do
+        refs = %{["amount"] => :numeric, ["score"] => :float8}
+
+        assert {:error, message} =
+                 Parser.parse_and_validate_expression(unquote(clause), refs: refs)
+
+        assert message =~ "exceeds the exact float64 integer range"
+
+        assert {:ok, _} =
+                 Parser.parse_and_validate_expression(unquote(clause),
+                   refs: refs,
+                   validate_live?: false
+                 )
+      end
+    end
+
+    test "accepts integer constants within the exact float64 range, and any on an int8 column" do
+      refs = %{["amount"] => :numeric, ["id"] => :int8}
+
+      for clause <- [
+            "amount = 9007199254740991 + 1",
+            "amount = 4503599627370496::float8 * 2",
+            "id = 123456789012345000 + 0",
+            "id = ANY(ARRAY[123456789012345000])"
+          ] do
+        assert {:ok, _} = Parser.parse_and_validate_expression(clause, refs: refs)
+      end
+    end
+
+    test "computes ^ in double precision and keeps an integer power a double holds exactly" do
+      assert {:ok, %Expr{eval: %Const{value: 1024}}} =
+               Parser.parse_and_validate_expression("2 ^ 10")
+
+      assert {:ok, %Expr{eval: %Const{value: 0.5}}} =
+               Parser.parse_and_validate_expression("2 ^ -1")
+
+      assert {:ok, %Expr{eval: %Const{value: 1.152921504606847e18}}} =
+               Parser.parse_and_validate_expression("2 ^ 60")
+
+      for clause <- ["10 ^ 400", "2 ^ 4194000", "1 = ANY(ARRAY[2 ^ 4194000, 3 ^ 2646270])"] do
+        assert {:error, _} =
+                 Parser.parse_and_validate_expression(clause, validate_live?: false)
       end
     end
 
@@ -1113,6 +1270,88 @@ defmodule Electric.Replication.Eval.ParserTest do
     end
   end
 
+  describe "parse_and_validate_expression/3 with rows" do
+    @row_refs %{["firm_id"] => :int4, ["division_id"] => :int4, ["name"] => :text}
+
+    test "compares rows from left to right" do
+      for {query, sql} <- [
+            {~S|(firm_id, division_id) = (1, 2)|, ~S|"firm_id" = 1 AND "division_id" = 2|},
+            {~S|(firm_id, division_id) <> (1, 2)|, ~S|"firm_id" <> 1 OR "division_id" <> 2|},
+            {~S|ROW(firm_id, division_id) >= ROW(1, 2)|,
+             ~S|"firm_id" > 1 OR "firm_id" = 1 AND "division_id" >= 2|},
+            {~S|NOT (firm_id, division_id) < (1, 2)|,
+             ~S|NOT ("firm_id" < 1 OR "firm_id" = 1 AND "division_id" < 2)|},
+            {~S|(firm_id, name) IN ((1, 'a'), (2, 'b'))|,
+             ~S|"firm_id" = 1 AND "name" = 'a' OR "firm_id" = 2 AND "name" = 'b'|},
+            {~S|(firm_id, name) IS NULL|, ~S|"firm_id" IS NULL AND "name" IS NULL|}
+          ] do
+        assert {:ok, %Expr{eval: eval, returns: :bool}} =
+                 Parser.parse_and_validate_expression(query, refs: @row_refs)
+
+        assert SqlGenerator.to_sql(eval) == sql
+      end
+    end
+
+    test "resolves parameters against the elements they are compared with" do
+      assert {:ok, %Expr{returns: :bool} = expr} =
+               Parser.parse_and_validate_expression(
+                 ~S|(firm_id, name COLLATE "C") > ($1, $2)|,
+                 refs: @row_refs,
+                 params: %{"1" => "7", "2" => "m"}
+               )
+
+      assert {:ok, true} =
+               Runner.execute_for_record(expr, %{"firm_id" => "7", "name" => "n"})
+
+      assert {:ok, false} =
+               Runner.execute_for_record(expr, %{"firm_id" => "7", "name" => "m"})
+    end
+
+    test "a pair that differs decides the order, whatever the pairs after it hold" do
+      assert {:ok, expr} =
+               Parser.parse_and_validate_expression(
+                 ~S|(firm_id, created_at) < (2, '2026-01-01 00:00:00')|,
+                 refs: Map.put(@row_refs, ["created_at"], :timestamp)
+               )
+
+      # Postgres stores a timestamp at infinity, and the evaluator cannot read it
+      order = &Runner.execute_for_record(expr, %{"firm_id" => &1, "created_at" => "infinity"})
+
+      assert {:ok, true} = order.("1")
+      assert {:ok, false} = order.("3")
+      assert {:ok, nil} = order.(nil)
+      assert {:error, _} = order.("2")
+    end
+
+    test "refuses unpinned text ordering inside a row" do
+      assert {:error, "At location 16: text ordering needs byte order" <> _} =
+               Parser.parse_and_validate_expression(~S|(firm_id, name) > (1, 'a')|,
+                 refs: @row_refs
+               )
+    end
+
+    test "refuses a row where it cannot be compared" do
+      for query <- [
+            ~S|(firm_id, name) = (1, 'a', 2)|,
+            ~S|(firm_id, 'a') = 1|,
+            ~S|firm_id = (1, 2)|,
+            ~S/(firm_id, 'a') || (1, 'a') = 'a'/,
+            ~S|(firm_id, 'a') IS DISTINCT FROM (1, 'a')|,
+            ~S|(firm_id, 'a') = ANY(ARRAY[(1, 'a')])|,
+            ~S|((firm_id, division_id), 1) < ((1, 2), 1)|,
+            ~S|coalesce((firm_id, 'a'), (1, 'b')) = (1, 'a')|,
+            ~S|(firm_id, 'a')::text = 'a'|,
+            ~S|(firm_id, 'a')|,
+            ~S|ROW() = ROW()|
+          ] do
+        assert {:error, "At location " <> message} =
+                 Parser.parse_and_validate_expression(query, refs: @row_refs)
+
+        assert message =~ "a row"
+      end
+    end
+  end
+
   describe "validate_order_by/2" do
     @columns [%{name: "id"}, %{name: "value"}, %{name: "created_at"}]
 
@@ -1148,6 +1387,43 @@ defmodule Electric.Replication.Eval.ParserTest do
     test "rejects multiple statements" do
       assert {:error, "Unexpected `;` in order by"} =
                Parser.validate_order_by("id; DROP TABLE users", @columns)
+    end
+
+    test "rejects clauses after the sort keys" do
+      for order_by <- [
+            "id LIMIT 1",
+            "id OFFSET 1",
+            "id LIMIT ALL",
+            "id FETCH FIRST 1 ROWS ONLY",
+            "id FETCH FIRST ROW WITH TIES",
+            "id LIMIT (SELECT 1)",
+            "id OFFSET (SELECT count(*) FROM pg_tables)",
+            "id FETCH FIRST (SELECT 1) ROWS ONLY",
+            "id ASC OFFSET (SELECT value::bigint FROM items) ROWS",
+            "id FOR UPDATE"
+          ] do
+        assert {order_by, {:error, "malformed query ending with SQL clauses"}} ==
+                 {order_by, Parser.validate_order_by(order_by, @columns)}
+      end
+    end
+
+    test "rejects a deeply nested expression after the sort keys" do
+      chain = Enum.map_join(1..600, "+", fn _ -> "1" end)
+
+      for clause <- ["LIMIT", "OFFSET"] do
+        assert {:error, "malformed query ending with SQL clauses"} =
+                 Parser.validate_order_by("value #{clause} #{chain}", @columns)
+      end
+
+      assert {:error, "malformed query ending with SQL clauses"} =
+               Parser.validate_order_by("value FETCH FIRST (#{chain}) ROWS ONLY", @columns)
+    end
+
+    test "returns only the sort keys" do
+      assert {:ok, "id ASC, value DESC NULLS LAST"} =
+               Parser.validate_order_by("id ASC, value DESC NULLS LAST", @columns)
+
+      assert {:ok, "1"} = Parser.validate_order_by("1", @columns)
     end
 
     test "rejects CAST with subquery (error-based injection)" do
@@ -1287,6 +1563,22 @@ defmodule Electric.Replication.Eval.ParserTest do
                  ~s|id DESC NULLS FIRST, value ASC NULLS LAST|,
                  @columns
                )
+    end
+
+    test "accepts a collation on a column, and nothing else under it" do
+      assert {:ok, ~s|value COLLATE "de_DE" DESC NULLS LAST, id|} =
+               Parser.validate_order_by(~s|value COLLATE "de_DE" DESC NULLS LAST, id|, @columns)
+
+      assert {:error, "At location 18: FuncCall expressions are not allowed" <> _} =
+               Parser.validate_order_by(~s|version() COLLATE "C"|, @columns)
+
+      assert {:error, _} = Parser.validate_order_by(~s|missing COLLATE "C"|, @columns)
+      assert {:error, _} = Parser.validate_order_by(~s|(SELECT 'a') COLLATE "C"|, @columns)
+
+      assert {:error, "At location 24: a collation is named without its schema" <> _} =
+               Parser.validate_order_by(~s|value COLLATE private."C"|, @columns)
+
+      assert {:ok, _} = Parser.validate_order_by(~s|value COLLATE pg_catalog."C"|, @columns)
     end
 
     test "accepts constant for tie-breaking" do

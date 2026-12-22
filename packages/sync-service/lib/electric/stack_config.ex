@@ -42,7 +42,10 @@ defmodule Electric.StackConfig do
       process_spawn_opts: %{},
       consumer_gc_heap_threshold: Electric.Config.default(:consumer_gc_heap_threshold),
       txn_buffer_max_changes: Electric.Config.default(:txn_buffer_max_changes),
-      stalled_serve_timeout: Electric.Config.default(:stalled_serve_timeout)
+      shape_log_max_bytes: Electric.Config.default(:shape_log_max_bytes),
+      shape_log_bound_mode: Electric.Config.default(:shape_log_bound_mode),
+      stalled_serve_timeout: Electric.Config.default(:stalled_serve_timeout),
+      multiplex_deadline_batch_size: Electric.Config.default(:multiplex_deadline_batch_size)
     ]
   end
 
@@ -52,8 +55,11 @@ defmodule Electric.StackConfig do
     Electric.ProcessRegistry.name(stack_ref, __MODULE__)
   end
 
+  # Every request looks the table up several times, so the prefix is built at compile time.
+  @table_prefix "#{inspect(__MODULE__)}:"
+
   def table(stack_id) do
-    :"#{inspect(__MODULE__)}:#{stack_id}"
+    :"#{@table_prefix}#{stack_id}"
   end
 
   ###

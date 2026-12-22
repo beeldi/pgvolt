@@ -444,9 +444,11 @@ defmodule Electric.Shapes.Api.Params do
     end
   end
 
+  @cache_table_prefix "#{inspect(__MODULE__)}.Cache:"
+
   @doc false
   def cache_table(stack_id) when is_binary(stack_id) do
-    :"#{inspect(__MODULE__)}.Cache:#{stack_id}"
+    :"#{@cache_table_prefix}#{stack_id}"
   end
 
   @doc false

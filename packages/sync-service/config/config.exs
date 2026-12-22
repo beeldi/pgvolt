@@ -24,3 +24,5 @@ end
 
 config :electric,
   start_in_library_mode: Mix.env() == :test
+
+config :plug, :statuses, %{499 => "Client Closed Request"}

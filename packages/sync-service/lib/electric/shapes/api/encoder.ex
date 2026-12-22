@@ -54,9 +54,10 @@ defmodule Electric.Shapes.Api.Encoder.JSON do
   end
 
   @impl Electric.Shapes.Api.Encoder
-  # the log is streamed from storage as a stream of json-encoded messages
+  # the log is streamed from storage as a stream of json-encoded messages, or of runs of them
+  # (`t:Electric.ShapeCache.Storage.joined_rows/0`)
   def log(item_stream) do
-    item_stream |> Stream.map(&ensure_json/1) |> to_json_stream()
+    to_json_stream(item_stream, &ensure_json/1)
   end
 
   @impl Electric.Shapes.Api.Encoder
@@ -73,7 +74,7 @@ defmodule Electric.Shapes.Api.Encoder.JSON do
         Jason.encode_to_iodata!(metadata),
         ~s|, "data": |
       ],
-      to_json_stream(item_stream),
+      to_json_stream(item_stream, & &1),
       [~s|}|]
     ])
   end
@@ -81,6 +82,8 @@ defmodule Electric.Shapes.Api.Encoder.JSON do
   defp ensure_json(json) when is_binary(json) do
     json
   end
+
+  defp ensure_json({:joined_rows, rows, _count}), do: rows
 
   defp ensure_json(term) do
     Jason.encode_to_iodata!(term)
@@ -105,14 +108,42 @@ defmodule Electric.Shapes.Api.Encoder.JSON do
   """
   def max_batch_bytes, do: @max_batch_bytes
 
-  defp to_json_stream(items) do
-    Stream.concat([
-      [@json_list_start],
-      Stream.intersperse(items, @json_item_separator),
-      [@json_list_end]
-    ])
-    |> Electric.Shapes.Api.Encoder.chunk_by_count_and_bytes(@max_batch_items, @max_batch_bytes)
+  # One pass over the items rather than a stream per step, as every step costs once per row. A row
+  # is counted with the separator before it. A batch is closed before the item that would take it to
+  # the byte bound, so that only an item that large by itself is written in pieces. It is closed as
+  # soon as its rows reach the count, whether they came joined or not: a reader that follows a
+  # snapshot being written may wait long for the next ones.
+  defp to_json_stream(items, to_json) do
+    Stream.transform(
+      items,
+      fn -> {[], 0, 0, @json_list_start} end,
+      fn item, {batch, count, bytes, separator} ->
+        json = to_json.(item)
+        size = IO.iodata_length(json) + 1
+
+        {closed, batch, count, bytes} =
+          if batch != [] and bytes + size >= @max_batch_bytes,
+            do: {[Enum.reverse(batch)], [], 0, 0},
+            else: {[], batch, count, bytes}
+
+        batch = [[separator | json] | batch]
+        count = count + 2 * row_count(item)
+        bytes = bytes + size
+
+        if count >= @max_batch_items or bytes >= @max_batch_bytes,
+          do: {closed ++ [Enum.reverse(batch)], {[], 0, 0, @json_item_separator}},
+          else: {closed, {batch, count, bytes, @json_item_separator}}
+      end,
+      fn
+        {[], _, _, @json_list_start} -> {[[@json_list_start, @json_list_end]], nil}
+        {batch, _, _, _separator} -> {[Enum.reverse(batch, [@json_list_end])], nil}
+      end,
+      fn _acc -> :ok end
+    )
   end
+
+  defp row_count({:joined_rows, _rows, count}), do: count
+  defp row_count(_row), do: 1
 end
 
 defmodule Electric.Shapes.Api.Encoder.SSE do

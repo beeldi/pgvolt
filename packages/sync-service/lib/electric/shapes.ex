@@ -27,6 +27,7 @@ defmodule Electric.Shapes do
           since: LogOffset.t(),
           up_to: LogOffset.t(),
           read_only?: boolean(),
+          join_rows?: boolean(),
           snapshot_status: Api.Request.snapshot_status()
         ) :: {:ok, Storage.log()} | {:error, term()}
   def get_merged_log_stream(stack_id, shape_handle, opts)
@@ -60,6 +61,8 @@ defmodule Electric.Shapes do
         shape_handle,
         Storage.for_stack(stack_id, read_only?: opts[:read_only?])
       )
+
+    storage = if opts[:join_rows?], do: Storage.join_rows(storage), else: storage
 
     Storage.get_log_stream(offset, max_offset, storage)
   end

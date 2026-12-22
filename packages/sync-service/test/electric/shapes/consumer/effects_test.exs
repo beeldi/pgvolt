@@ -5,6 +5,7 @@ defmodule Electric.Shapes.Consumer.EffectsTest do
   alias Electric.Shapes.Consumer.Effects
   alias Electric.Shapes.Consumer.Effects.StartMoveInQuery
   alias Electric.Shapes.Querying
+  alias Electric.SnapshotError
 
   @shape_handle "move-in-effects-test"
 
@@ -84,21 +85,108 @@ defmodule Electric.Shapes.Consumer.EffectsTest do
     test "tells the consumer when the snapshot query exits, which a rescue cannot catch", ctx do
       # Arrange — a pool checkout timeout leaves the task with nothing to reply to the consumer,
       # and the task is started unlinked and unmonitored, so silence here is a permanent stall.
-      Repatch.patch(SnapshotQuery, :execute_for_shape, [mode: :shared], fn _pool,
-                                                                           _handle,
-                                                                           _shape,
-                                                                           _opts ->
-        exit({:timeout, {DBConnection.Holder, :checkout, []}})
-      end)
+      calls =
+        count_move_in_queries(fn _opts ->
+          exit({:timeout, {DBConnection.Holder, :checkout, []}})
+        end)
 
       Repatch.allow(self(), ctx.supervisor)
 
       # Act
-      :ok = Effects.query_move_in_async(ctx.supervisor, ctx.consumer_state, ctx.request, self())
+      :ok =
+        Effects.query_move_in_async(ctx.supervisor, ctx.consumer_state, ctx.request, self(),
+          attempts: 3,
+          backoff: {1, 1}
+        )
 
       # Assert
-      assert_receive {:query_move_in_error, %RuntimeError{}, _stack}
+      assert_receive {:query_move_in_error, %SnapshotError{type: :shutdown}, _stack}
+      assert :counters.get(calls, 1) == 3
     end
+
+    test "retries a move-in query the pool dropped from its queue", ctx do
+      # Arrange
+      calls =
+        count_move_in_queries(fn opts ->
+          if Process.get(:dropped?) do
+            opts[:snapshot_info_fn].(@shape_handle, {10, 11, []}, 100)
+            {:ok, :done}
+          else
+            Process.put(:dropped?, true)
+            raise DBConnection.ConnectionError, message: "dropped", reason: :queue_timeout
+          end
+        end)
+
+      Repatch.allow(self(), ctx.supervisor)
+
+      # Act
+      :ok =
+        Effects.query_move_in_async(ctx.supervisor, ctx.consumer_state, ctx.request, self(),
+          backoff: {1, 1}
+        )
+
+      # Assert
+      assert_receive {:pg_snapshot_known, {10, 11, []}}
+      refute_receive {:query_move_in_error, _, _}
+      assert :counters.get(calls, 1) == 2
+    end
+
+    test "reports a pool failure once the move-in snapshot is known", ctx do
+      # Arrange
+      calls =
+        count_move_in_queries(fn opts ->
+          opts[:snapshot_info_fn].(@shape_handle, {10, 11, []}, 100)
+          raise DBConnection.ConnectionError, message: "dropped", reason: :queue_timeout
+        end)
+
+      Repatch.allow(self(), ctx.supervisor)
+
+      # Act
+      :ok =
+        Effects.query_move_in_async(ctx.supervisor, ctx.consumer_state, ctx.request, self(),
+          backoff: {1, 1}
+        )
+
+      # Assert
+      assert_receive {:pg_snapshot_known, {10, 11, []}}
+
+      assert_receive {:query_move_in_error, %DBConnection.ConnectionError{reason: :queue_timeout},
+                      _stack}
+
+      assert :counters.get(calls, 1) == 1
+    end
+
+    test "reports a query error without retrying it", ctx do
+      # Arrange
+      calls = count_move_in_queries(fn _opts -> raise "snapshot query blew up" end)
+      Repatch.allow(self(), ctx.supervisor)
+
+      # Act
+      :ok =
+        Effects.query_move_in_async(ctx.supervisor, ctx.consumer_state, ctx.request, self(),
+          backoff: {1, 1}
+        )
+
+      # Assert
+      assert_receive {:query_move_in_error, %RuntimeError{message: "snapshot query blew up"},
+                      _stack}
+
+      assert :counters.get(calls, 1) == 1
+    end
+  end
+
+  defp count_move_in_queries(query) do
+    calls = :counters.new(1, [])
+
+    Repatch.patch(SnapshotQuery, :execute_for_shape, [mode: :shared], fn _pool,
+                                                                         _handle,
+                                                                         _shape,
+                                                                         opts ->
+      :counters.add(calls, 1, 1)
+      query.(opts)
+    end)
+
+    calls
   end
 
   describe "execute/3 materializer_changes collection" do

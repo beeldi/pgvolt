@@ -121,7 +121,8 @@ Where clauses have the following constraints:
 
 1. can't use non-deterministic SQL functions like `count()` or `now()`
 2. new shapes return HTTP 400 for numeric literals with more than 15 significant digits and
-   for implicit conversions of bigint literals outside ±2^53 to numeric or floating point.
+   for bigint constants outside ±2^53 converted to numeric or floating point, written as a
+   literal, as arithmetic on literals or with a cast.
    In the normal double range, a `numeric` row value with up to 15 significant digits compares
    exactly against an accepted numeric literal. Longer row values round to the nearest double
    as upstream does, so they can compare equal to a literal that differs past the 15th digit.
@@ -130,8 +131,12 @@ Where clauses have the following constraints:
    byte order. Electric accepts `C` and `POSIX`, as well as `C.UTF-8` and `C.utf8` with
    the libc or builtin provider. Add `COLLATE "C"` to a column that uses locale ordering.
    Subset filters execute in Postgres and can still use unpinned text ordering.
+4. text equality (`=`, `<>`, `IN` lists, `ANY`, `LIKE`, array containment) and
+   `IN (SELECT ...)` require a deterministic collation on both sides. Add `COLLATE "C"` to a
+   column with a nondeterministic collation, such as a case-insensitive ICU collation.
 
-Existing shapes affected by the numeric or text ordering checks can resume with their current handle.
+Existing shapes affected by the numeric, text ordering or collation checks can resume with their
+current handle.
 
 #### Subqueries
 
@@ -215,11 +220,12 @@ The following operators are supported in where clauses:
 |----------|-----------|-------|
 | **Comparison** | `=`, `<>`, `<`, `>`, `<=`, `>=` | Work on numeric types, text, uuid, bool, date/time types, intervals, enums, and arrays |
 | **Logical** | `AND`, `OR`, `NOT` | |
-| **Arithmetic** | `+`, `-`, `*`, `/`, `^` (power), `\|/` (square root), `@` (absolute value) | For numeric types |
+| **Arithmetic** | `+`, `-`, `*`, `/`, `^` (power), `\|/` (square root), `@` (absolute value) | For numeric types. `^` computes in double precision |
 | **Bitwise** | `&` (and), `\|` (or), `#` (xor), `~` (not) | For integer types only |
 | **String** | `\|\|` (concatenation), `~~` / `LIKE`, `~~*` / `ILIKE`, `!~~` / `NOT LIKE`, `!~~*` / `NOT ILIKE` | |
 | **Array** | `=`, `<>`, `\|\|` (concatenation), `@>` (contains), `<@` (contained by), `&&` (overlaps) | For array types only |
 | **Null tests** | `IS NULL`, `IS NOT NULL` | |
+| **Rows** | `=`, `<>`, `<`, `>`, `<=`, `>=`, `IN`, `NOT IN`, `BETWEEN`, `IS NULL`, `IS NOT NULL` | Between rows of the same length, e.g. `("firmId", id) > ($1, $2)` |
 | **Boolean tests** | `IS TRUE`, `IS NOT TRUE`, `IS FALSE`, `IS NOT FALSE`, `IS UNKNOWN`, `IS NOT UNKNOWN` | |
 | **Distinct** | `IS DISTINCT FROM`, `IS NOT DISTINCT FROM` | |
 | **Membership** | `IN`, `NOT IN` | Including subqueries: `value IN (SELECT ...)` |
@@ -425,6 +431,8 @@ const { metadata, data } = await stream.requestSnapshot({
 ```
 
 The snapshot data is automatically injected into the message stream with proper change tracking. Electric uses PostgreSQL snapshot metadata to filter out changes that were already incorporated, preventing duplicates.
+
+A subset can be sorted by any collation Postgres finds by its name alone, e.g. `orderBy: 'name COLLATE "de-x-icu"'`. Postgres sorts it, so this doesn't change which rows a shape holds.
 
 :::warning Use POST for large queries
 When using subset queries with many parameters (e.g., `WHERE id = ANY($1)` with hundreds of IDs), use POST requests to avoid URL length limits:

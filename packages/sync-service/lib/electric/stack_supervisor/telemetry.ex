@@ -114,6 +114,16 @@ defmodule Electric.StackSupervisor.Telemetry do
       Telemetry.Metrics.sum("electric.plug.serve_shape.reaped.count"),
       # POST shape body reads killed because the client stalled past the read deadline.
       Telemetry.Metrics.sum("electric.plug.body_shape_request.reaped.count"),
+      Telemetry.Metrics.last_value("electric.postgres.replication.journal_backlog.bytes",
+        unit: :byte
+      ),
+      Telemetry.Metrics.last_value("electric.postgres.replication.journal_backlog.rows"),
+      Telemetry.Metrics.last_value("electric.postgres.replication.journal_backlog.oldest_ms",
+        unit: :millisecond
+      ),
+      Telemetry.Metrics.last_value("electric.postgres.replication.journal_backlog.paused_ms",
+        unit: :millisecond
+      ),
       # the replication socket has been paused longer than the retry budget, i.e. an ack nobody is
       # going to send. This is the only detector for a slot held open by such a pause, and the
       # check that watches for it reports rather than acts, so the report has to arrive somewhere.
@@ -142,7 +152,10 @@ defmodule Electric.StackSupervisor.Telemetry do
       Telemetry.Metrics.sum("electric.shape.unevaluable_row_excluded.count",
         event_name: [:electric, :shape, :unevaluable_row_excluded],
         measurement: :count
-      )
+      ),
+      # shapes whose log went over ELECTRIC_SHAPE_LOG_MAX_BYTES; `action` is `remove` in enforce
+      # mode and `report` otherwise
+      Telemetry.Metrics.sum("electric.shape.log_bound_reached.count", tags: [:action])
     ]
   end
 

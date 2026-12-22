@@ -1567,6 +1567,25 @@ defmodule Electric.Connection.ConnectionManagerTest do
     end
   end
 
+  describe "a new slot over a stored timeline" do
+    setup [
+      :store_the_connected_timeline,
+      :create_items_table,
+      :seed_completed_shape,
+      :report_the_serving_at_each_owed_purge,
+      :allow_the_patches_in_the_first_manager,
+      :start_connection_manager
+    ]
+
+    @tag :capture_log
+    test "stops serving the old shapes before it writes the purge", ctx do
+      assert_receive {:owed_purge_written, manager, closed?}
+      assert closed?
+      assert_purge_done(ctx, manager)
+      refute ShapeDb.handle_exists?(ctx.stack_id, ctx.shape_handle)
+    end
+  end
+
   describe "purging replication metadata on new/temporary replication slot" do
     # The motivating path: the timeline is unchanged but the (temporary) replication slot
     # was created fresh, setting purge_all_shapes?. We stub the timeline check to report an

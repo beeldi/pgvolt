@@ -208,9 +208,21 @@ defmodule Electric.StackSupervisor do
                        type: {:or, [:pos_integer, nil]},
                        default: Electric.Config.default(:txn_buffer_max_changes)
                      ],
+                     shape_log_max_bytes: [
+                       type: {:or, [:pos_integer, nil]},
+                       default: Electric.Config.default(:shape_log_max_bytes)
+                     ],
+                     shape_log_bound_mode: [
+                       type: {:in, [:report, :enforce]},
+                       default: Electric.Config.default(:shape_log_bound_mode)
+                     ],
                      stalled_serve_timeout: [
                        type: :non_neg_integer,
                        default: Electric.Config.default(:stalled_serve_timeout)
+                     ],
+                     multiplex_deadline_batch_size: [
+                       type: :non_neg_integer,
+                       default: Electric.Config.default(:multiplex_deadline_batch_size)
                      ],
                      consumer_partitions: [type: {:or, [:pos_integer, nil]}, default: nil]
                    ]
@@ -488,7 +500,11 @@ defmodule Electric.StackSupervisor do
            process_spawn_opts: process_spawn_opts,
            consumer_gc_heap_threshold: consumer_gc_heap_threshold,
            txn_buffer_max_changes: txn_buffer_max_changes,
+           shape_log_max_bytes: Keyword.fetch!(config.tweaks, :shape_log_max_bytes),
+           shape_log_bound_mode: Keyword.fetch!(config.tweaks, :shape_log_bound_mode),
            stalled_serve_timeout: stalled_serve_timeout,
+           multiplex_deadline_batch_size:
+             Keyword.fetch!(config.tweaks, :multiplex_deadline_batch_size),
            feature_flags: Map.get(config, :feature_flags, [])
          ]},
         {Electric.Shapes.Api.ServeWatchdog, stack_id: stack_id},

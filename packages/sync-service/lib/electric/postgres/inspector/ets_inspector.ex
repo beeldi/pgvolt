@@ -271,7 +271,8 @@ defmodule Electric.Postgres.Inspector.EtsInspector do
   @collation_fields [
     :deterministic_collation,
     :collation_byte_order,
-    :default_collation_byte_order
+    :default_collation_byte_order,
+    :generated_from
   ]
   defp same_columns_but_collation?(known_columns, found_columns)
        when is_list(found_columns) and length(known_columns) == length(found_columns) do

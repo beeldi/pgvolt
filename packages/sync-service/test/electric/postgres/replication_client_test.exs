@@ -1743,6 +1743,23 @@ defmodule Electric.Postgres.ReplicationClientTest do
                      @assert_receive_db_timeout
     end
 
+    @tag replication_opts_overrides: [replication_idle_timeout: 1_000]
+    test "without heartbeats, keepalives do not keep a quiet stream up", %{db_conn: conn} = ctx do
+      pid = start_client(ctx)
+      Process.unlink(pid)
+      monitor = Process.monitor(pid)
+
+      for _ <- 1..11 do
+        Postgrex.query!(conn, "SELECT pg_logical_emit_message(false, 'other', '')", [])
+        Process.sleep(100)
+      end
+
+      send(pid, :check_if_idle)
+
+      assert_receive {:DOWN, ^monitor, :process, ^pid, {:shutdown, {:connection_idle, _}}},
+                     @assert_receive_db_timeout
+    end
+
     @tag replication_opts_overrides: [
            replication_idle_timeout: 1_000,
            replication_heartbeat_interval: 100
@@ -1822,25 +1839,24 @@ defmodule Electric.Postgres.ReplicationClientTest do
     end
 
     @tag replication_opts_overrides: [replication_heartbeat_interval: 100]
-    test "messages from other producers reach no handler and leave the stream intact",
+    test "logical decoding messages from other logins never reach the client",
          %{db_conn: conn} = ctx do
-      start_client(ctx)
+      pid = start_client(ctx)
+      emit = "SELECT pg_logical_emit_message($1, 'other', repeat('x', 1048576))"
 
       Postgrex.transaction(conn, fn connection ->
-        Postgrex.query!(connection, "SELECT pg_logical_emit_message(true, 'other', 'inside')", [])
+        Postgrex.query!(connection, emit, [true])
         insert_item(connection, "with a message")
       end)
 
       assert %NewRecord{record: %{"value" => "with a message"}} = receive_tx_change()
 
-      Postgrex.query!(conn, "SELECT pg_logical_emit_message(true, 'other', 'alone')", [])
-      assert {_lsn, []} = receive_transaction()
-
-      Postgrex.query!(conn, "SELECT pg_logical_emit_message(false, 'other', 'outside')", [])
+      Postgrex.query!(conn, emit, [false])
       insert_item(conn, "after a message")
 
       assert %NewRecord{record: %{"value" => "after a message"}} = receive_tx_change()
       refute_receive {:from_replication, _}, 300
+      assert received_socket_bytes(pid) < 1_048_576
     end
 
     @tag replication_opts_overrides: [replication_heartbeat_interval: 100]
@@ -2571,6 +2587,13 @@ defmodule Electric.Postgres.ReplicationClientTest do
         waited = keep_waiting_for_stream(waited, "Expected transaction")
         receive_transaction_entity(builder, waited)
     end
+  end
+
+  defp received_socket_bytes(pid) do
+    {:links, links} = Process.info(pid, :links)
+    [socket] = Enum.filter(links, &is_port/1)
+    {:ok, [recv_oct: bytes]} = :inet.getstat(socket, [:recv_oct])
+    bytes
   end
 
   defp receive_held(waited \\ 0) do

@@ -282,10 +282,11 @@ A shape request opts in with two parameters:
   `columns`: a camelCase name has to be quoted, or it folds to lowercase and stays unprojected.
 
 For each listed column that the shape selects and that has a generated `<column>_<locale>`
-column, the snapshot and the live stream serve the generated column's value under the base
-column's name, with the generated column's type in the response schema. The generated columns
-backing a projected column are left out of the response. A listed column with no generated
-column for the requested locale is served as stored.
+column computed from that column alone, the snapshot and the live stream serve the generated
+column's value under the base column's name, with the generated column's type in the response
+schema. The generated columns backing a projected column are left out of the response. A listed
+column with no such generated column for the requested locale is served as stored, and so is
+one whose `<column>_<locale>` also reads another column.
 
 The locale and the projected columns are part of the shape's identity, so two languages never
 share a handle. A shape that declares no locale keeps the identity it had. Where clauses and
@@ -293,9 +294,9 @@ row keys always read the stored column, never the projection.
 
 A request that sets `queryable_columns` projects only through generated columns listed there:
 one left off the list counts as missing, and its column is served as stored. A proxy that pins
-`columns` alone to limit what a client reads must also pin or drop `locale` and
-`localized_columns`. Forwarded from the client, they let a request serve any stored generated
-column named `<column>_<suffix>` under the name of a selected column.
+`columns` alone to limit what a client reads should also pin or drop `locale` and
+`localized_columns`. Forwarded from the client, they let a request serve any generated column
+named `<column>_<suffix>` and computed from a selected column, under that column's name.
 
 ## Covered LSN wait (experimental)
 
@@ -375,6 +376,19 @@ the live handles and removes nothing on that page.
 `GET /v1/health?require=read_only` returns `200` as soon as the stack can serve existing shapes in
 read-only mode, instead of `202` until it becomes fully active. The JSON `status` text (`waiting`
 or `starting`) is unchanged, and `/v1/health` without the query parameter keeps upstream behaviour.
+
+## Initial snapshot log head (experimental)
+
+This protocol may change. A server-side caller can send `electric-request-log-head: true`
+on an initial `GET /v1/shape?table=employees&offset=-1` or the equivalent stateless POST.
+On the active writer, a successful non-live, non-subset page also returns `electric-log-head`,
+the last known log offset for the returned handle when Electric looked it up. Electric sends
+the page with `Cache-Control: no-store` even if its ordinary ETag still matches.
+
+Continue paging a normal snapshot with `electric-offset`. Resuming from the head skips all
+changes through that offset. Use it only when another source covers those changes, after
+checking the handle and validating the expected snapshot body. If the header is absent,
+use the existing cursor flow. A caller that needs a fresh head should bypass shared caches.
 
 ## Stateless request-body shape requests (experimental)
 

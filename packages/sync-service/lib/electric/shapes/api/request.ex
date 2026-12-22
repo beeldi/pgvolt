@@ -12,6 +12,7 @@ defmodule Electric.Shapes.Api.Request do
     :new_changes_pid,
     :long_poll_deadline,
     :snapshot_status,
+    :client_socket,
     read_only?: false,
     api: %Api{},
     params: %Api.Params{},
@@ -30,6 +31,7 @@ defmodule Electric.Shapes.Api.Request do
           new_changes_pid: nil | pid(),
           long_poll_deadline: nil | integer(),
           snapshot_status: snapshot_status(),
+          client_socket: nil | port(),
           api: Api.t(),
           params: Api.Params.t(),
           response: Api.Response.t()

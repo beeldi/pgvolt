@@ -5,6 +5,7 @@ defmodule Electric.Plug.RouterWaitForLsnTest do
   import Support.DbSetup
   import Support.DbStructureSetup
   import Plug.Test
+  import Support.TestUtils, only: [wait_until: 1]
 
   alias Electric.Plug.Router
 
@@ -191,6 +192,35 @@ defmodule Electric.Plug.RouterWaitForLsnTest do
     end
 
     @tag with_sql: ["INSERT INTO items VALUES (gen_random_uuid(), 'first')"]
+    test "wakes only for a broadcast position that covers it", %{
+      opts: opts,
+      stack_id: stack_id
+    } do
+      {handle, offset} = snapshot(opts)
+      target = 0x10000000000
+      registry = Electric.StackSupervisor.registry_name(stack_id)
+
+      task =
+        live(opts, "table=items&handle=#{handle}&offset=#{offset}&wait_for_lsn=#{target}")
+
+      :erlang.trace(task.pid, true, [:receive])
+      assert wait_until(fn -> :global_lsn_updates in Registry.keys(registry, task.pid) end)
+
+      for lsn <- [target - 2, target - 1, target, target + 1],
+          do: Electric.LsnTracker.broadcast_last_seen_lsn(stack_id, lsn)
+
+      assert %{status: 200} = conn = Task.await(task)
+
+      assert [%{"headers" => %{"control" => "up-to-date", "covered_lsn" => covered_lsn}}] =
+               Jason.decode!(conn.resp_body)
+
+      assert String.to_integer(covered_lsn) == target
+      trace_ref = :erlang.trace_delivered(task.pid)
+      assert_receive {:trace_delivered, _, ^trace_ref}
+      assert lsn_wakeups(task.pid) == [target + 1]
+    end
+
+    @tag with_sql: ["INSERT INTO items VALUES (gen_random_uuid(), 'first')"]
     test "covers no further than the fan-out when the processed position is ahead of it", %{
       opts: opts,
       stack_id: stack_id
@@ -278,6 +308,15 @@ defmodule Electric.Plug.RouterWaitForLsnTest do
 
   defp live(opts, query) do
     Task.async(fn -> conn("GET", "/v1/shape?" <> query <> "&live=true") |> Router.call(opts) end)
+  end
+
+  defp lsn_wakeups(pid, lsns \\ []) do
+    receive do
+      {:trace, ^pid, :receive, {:global_last_seen_lsn, lsn}} -> lsn_wakeups(pid, [lsn | lsns])
+      {:trace, ^pid, :receive, _message} -> lsn_wakeups(pid, lsns)
+    after
+      0 -> Enum.reverse(lsns)
+    end
   end
 
   defp wal_flush_lsn(db_conn) do

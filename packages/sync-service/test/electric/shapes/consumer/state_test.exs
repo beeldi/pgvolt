@@ -67,6 +67,25 @@ defmodule Electric.Shapes.Consumer.StateTest do
       assert :queue.is_empty(state.txn_offset_mapping)
     end
 
+    test "does not align a flush inside a key change's split to the transaction boundary", %{
+      state: state
+    } do
+      earlier = {LogOffset.new(300, 0), LogOffset.new(300, 0)}
+      split = {LogOffset.new(400, 1), LogOffset.new(400, 0)}
+
+      state = %{state | txn_offset_mapping: :queue.from_list([split])}
+      assert {state, :skip} = State.align_offset_to_txn_boundary(state, LogOffset.new(400, 0))
+      assert :queue.to_list(state.txn_offset_mapping) == [split]
+
+      state = %{state | txn_offset_mapping: :queue.from_list([earlier, split])}
+      assert {state, aligned} = State.align_offset_to_txn_boundary(state, LogOffset.new(400, 0))
+      assert aligned == LogOffset.new(300, 0)
+
+      assert {state, aligned} = State.align_offset_to_txn_boundary(state, LogOffset.new(400, 1))
+      assert aligned == LogOffset.new(400, 0)
+      assert :queue.is_empty(state.txn_offset_mapping)
+    end
+
     test "handles empty mapping", %{state: state} do
       state = %{state | txn_offset_mapping: :queue.new()}
       offset = LogOffset.new(100, 5)

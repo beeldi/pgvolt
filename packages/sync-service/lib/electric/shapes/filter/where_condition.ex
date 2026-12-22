@@ -245,6 +245,13 @@ defmodule Electric.Shapes.Filter.WhereCondition do
     inclusion_optimisation(field, type, value)
   end
 
+  defp optimise_where(
+         %Func{name: ~s("&&"), args: [%Ref{} = ref, %Const{value: [first | _] = values} = const]} =
+           overlap
+       )
+       when is_list(first),
+       do: optimise_where(%{overlap | args: [ref, %{const | value: List.flatten(values)}]})
+
   # `a && ARRAY[v]` holds exactly when `v` is in `a`, which is what `a @> ARRAY[v]` says, so a
   # one-element overlap indexes as a one-element containment.
   defp optimise_where(%Func{

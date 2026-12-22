@@ -6,6 +6,7 @@ defmodule Electric.Shapes.Consumer.Effects do
 
   alias Electric.Connection.Manager
   alias Electric.Postgres.SnapshotQuery
+  alias Electric.SnapshotError
   alias Electric.Shapes.Filter.Indexes.SubqueryIndex
   alias Electric.ShapeCache.Storage
   alias Electric.LogItems
@@ -267,8 +268,18 @@ defmodule Electric.Shapes.Consumer.Effects do
     acc
   end
 
-  @spec query_move_in_async(pid() | atom(), map(), StartMoveInQuery.t(), pid()) :: :ok
-  def query_move_in_async(supervisor, consumer_state, %StartMoveInQuery{} = request, consumer_pid) do
+  @move_in_attempts 10
+  @move_in_backoff {500, 10_000}
+  @move_in_snapshot_sent :electric_move_in_snapshot_sent
+
+  @spec query_move_in_async(pid() | atom(), map(), StartMoveInQuery.t(), pid(), keyword()) :: :ok
+  def query_move_in_async(
+        supervisor,
+        consumer_state,
+        %StartMoveInQuery{} = request,
+        consumer_pid,
+        opts \\ []
+      ) do
     %{stack_id: stack_id, shape_handle: shape_handle, shape: shape, storage: storage} =
       consumer_state
 
@@ -310,33 +321,60 @@ defmodule Electric.Shapes.Consumer.Effects do
     # `with_child_span` calls in the task would be silently dropped.
     trace_context = OpenTelemetry.get_current_context()
 
-    Task.Supervisor.start_child(supervisor, fn ->
-      try do
-        OpenTelemetry.set_current_context(trace_context)
+    attempt = fn ->
+      OpenTelemetry.set_current_context(trace_context)
 
-        OpenTelemetry.with_span(
-          "shape_snapshot.move_in_task",
-          Shape.otel_attrs(shape_handle, shape, query_reason: "move_in_query"),
-          stack_id,
-          fn -> execute_move_in_query(stack_id, shape_handle, shape, consumer_pid, query_fn) end
-        )
-      rescue
-        error -> send(consumer_pid, {:query_move_in_error, error, __STACKTRACE__})
-      catch
-        # A snapshot-pool checkout timeout is an exit, which a rescue does not catch, and this task is
-        # started unlinked and unmonitored -- anything the consumer is not told about leaves it waiting
-        # for a move-in result that nothing will ever send.
-        kind, reason ->
-          send(
-            consumer_pid,
-            {:query_move_in_error, RuntimeError.exception(Exception.format_banner(kind, reason)),
-             __STACKTRACE__}
-          )
-      end
+      OpenTelemetry.with_span(
+        "shape_snapshot.move_in_task",
+        Shape.otel_attrs(shape_handle, shape, query_reason: "move_in_query"),
+        stack_id,
+        fn -> execute_move_in_query(stack_id, shape_handle, shape, consumer_pid, query_fn) end
+      )
+    end
+
+    {backoff_start, backoff_max} = Keyword.get(opts, :backoff, @move_in_backoff)
+    backoff = :backoff.init(backoff_start, backoff_max) |> :backoff.type(:jitter)
+    attempts = Keyword.get(opts, :attempts, @move_in_attempts)
+
+    Task.Supervisor.start_child(supervisor, fn ->
+      run_move_in_attempts(attempt, consumer_pid, backoff, attempts)
     end)
 
     :ok
   end
+
+  defp run_move_in_attempts(attempt, consumer_pid, backoff, attempts) do
+    with {:error, error, stacktrace} <- try_move_in(attempt) do
+      if attempts > 1 and retryable_move_in_error?(error) and
+           not Process.get(@move_in_snapshot_sent, false) and Process.alive?(consumer_pid) do
+        {delay, backoff} = :backoff.fail(backoff)
+        Process.sleep(delay)
+        run_move_in_attempts(attempt, consumer_pid, backoff, attempts - 1)
+      else
+        send(consumer_pid, {:query_move_in_error, error, stacktrace})
+      end
+    end
+  end
+
+  defp try_move_in(attempt) do
+    attempt.()
+    :ok
+  rescue
+    error -> {:error, error, __STACKTRACE__}
+  catch
+    # A snapshot-pool checkout timeout is an exit, which a rescue does not catch, and this task is
+    # started unlinked and unmonitored -- anything the consumer is not told about leaves it waiting
+    # for a move-in result that nothing will ever send.
+    :exit, reason ->
+      {:error, SnapshotError.exited(reason), __STACKTRACE__}
+
+    kind, reason ->
+      {:error, RuntimeError.exception(Exception.format_banner(kind, reason)), __STACKTRACE__}
+  end
+
+  defp retryable_move_in_error?(%DBConnection.ConnectionError{reason: :queue_timeout}), do: true
+  defp retryable_move_in_error?(%SnapshotError{} = error), do: SnapshotError.retryable?(error)
+  defp retryable_move_in_error?(_error), do: false
 
   defp write_move_in_snapshot(conn, stack_id, shape_handle, shape, storage, request) do
     where =
@@ -379,6 +417,7 @@ defmodule Electric.Shapes.Consumer.Effects do
       stack_id: stack_id,
       query_reason: "move_in_query",
       snapshot_info_fn: fn _, pg_snapshot, _lsn ->
+        Process.put(@move_in_snapshot_sent, true)
         send(consumer_pid, {:pg_snapshot_known, pg_snapshot})
       end,
       query_fn: query_fn

@@ -161,6 +161,11 @@ defmodule Electric.Replication.Eval.SqlGenerator do
     {conditions, @prec_or}
   end
 
+  defp to_sql_prec(%Func{name: "row_order", args: [equal, first, rest]} = func) do
+    pairs_after = %{func | name: "and", args: [equal, rest]}
+    to_sql_prec(%{func | name: "or", args: [first, pairs_after]})
+  end
+
   # DISTINCT / NOT DISTINCT — args are [left, right, comparison_func]
   defp to_sql_prec(%Func{name: "values_distinct?", args: [left, right | _]}),
     do: binary_op(left, "IS DISTINCT FROM", right, @prec_is)

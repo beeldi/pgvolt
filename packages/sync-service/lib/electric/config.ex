@@ -199,11 +199,17 @@ defmodule Electric.Config do
     live_dashboard_port: nil,
     subquery_buffer_max_transactions: 1000,
     subset_max_rows: nil,
+    subset_stream_hold_ms: 5_000,
     # Changes a shape may hold in memory: those of one transaction before its commit, for a
     # shape writing whole transactions (a subquery shape or one of its inner shapes), and
     # those it buffers while waiting for its snapshot, for any shape. Past it the shape is
     # removed, as on a truncate. nil means no limit.
     txn_buffer_max_changes: 250_000,
+    # Bytes of log a shape may hold. A shape whose log goes over it is reported and, in `:enforce`
+    # mode, removed as on a truncate, so its clients load a fresh snapshot instead of replaying
+    # the whole log. nil means no bound.
+    shape_log_max_bytes: nil,
+    shape_log_bound_mode: :report,
     router_shards: 1,
     replication_pipeline_window: 1,
     shared_conversion: false,
@@ -214,6 +220,9 @@ defmodule Electric.Config do
     worker_prepare: false,
     shared_fragment_blocks: false,
     ack_after_journal: false,
+    journal_backlog_max_bytes: 0,
+    multiplex_deadline_batch_size: 0,
+    clean_restart: false,
     keep_shapes_on_promotion: false,
     ingest_priority_high: false,
     filter_routing_memo: false
@@ -647,6 +656,27 @@ defmodule Electric.Config do
     raise Dotenvy.Error, message: "Must be one of #{inspect(@public_log_levels)}"
   end
 
+  def parse_shape_log_bound_mode!(str) when is_binary(str) do
+    case str |> String.trim() |> String.downcase() do
+      "report" ->
+        :report
+
+      "enforce" ->
+        :enforce
+
+      _ ->
+        raise Dotenvy.Error,
+          message: "ELECTRIC_SHAPE_LOG_BOUND_MODE must be report or enforce, got: #{inspect(str)}"
+    end
+  end
+
+  def parse_shape_log_max_bytes!(value) do
+    case Integer.parse(value) do
+      {bytes, ""} when bytes > 0 -> bytes
+      _ -> raise Dotenvy.Error, message: "ELECTRIC_SHAPE_LOG_MAX_BYTES must be a positive integer"
+    end
+  end
+
   # The response is served with a `max-age` of a second at the least, which it has to outlive, and the
   # TypeScript client goes back to long polling when connections end within a second.
   @min_sse_timeout 2_000
@@ -1029,6 +1059,13 @@ defmodule Electric.Config do
     String.downcase(String.trim(value)) in @insecure_true_values
   end
 
+  def parse_non_negative_limit!(value) do
+    case Integer.parse(value) do
+      {n, ""} when n >= 0 -> n
+      _ -> raise Dotenvy.Error, message: "expected a non-negative integer"
+    end
+  end
+
   # Leave room for the extra row used to detect overflow within PostgreSQL's bigint LIMIT.
   @max_subset_rows 2 ** 63 - 2
   @subset_max_rows_error "must be an integer between 1 and #{@max_subset_rows}"
@@ -1048,6 +1085,27 @@ defmodule Electric.Config do
     do: {:ok, rows}
 
   def validate_subset_max_rows(_), do: {:error, @subset_max_rows_error}
+
+  # The longest wait `receive ... after` accepts, in milliseconds.
+  @max_subset_stream_hold_ms 2 ** 32 - 1
+  @subset_stream_hold_error "must be a time between 1ms and #{@max_subset_stream_hold_ms}ms"
+
+  def parse_subset_stream_hold_time!(value) do
+    with {:ok, hold_ms} <- parse_human_readable_time(value),
+         {:ok, hold_ms} <- validate_subset_stream_hold_ms(hold_ms) do
+      hold_ms
+    else
+      _ ->
+        raise Dotenvy.Error,
+          message: "ELECTRIC_SUBSET_STREAM_HOLD_TIME #{@subset_stream_hold_error}"
+    end
+  end
+
+  def validate_subset_stream_hold_ms(hold_ms)
+      when is_integer(hold_ms) and hold_ms in 1..@max_subset_stream_hold_ms,
+      do: {:ok, hold_ms}
+
+  def validate_subset_stream_hold_ms(_), do: {:error, @subset_stream_hold_error}
 
   @max_shape_request_body_bytes_limit 8 * 1024 * 1024
   @max_shape_request_body_bytes_error "must be an integer between 1 and #{@max_shape_request_body_bytes_limit}"

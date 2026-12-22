@@ -29,6 +29,10 @@ defmodule Electric.Shapes.Api do
     stale_age: [type: :integer],
     send_cache_headers?: [type: :boolean],
     subset_max_rows: [type: {:custom, Electric.Config, :validate_subset_max_rows, []}],
+    subset_stream_hold_ms: [
+      type: {:custom, Electric.Config, :validate_subset_stream_hold_ms, []},
+      default: Electric.Config.default(:subset_stream_hold_ms)
+    ],
     max_shape_request_body_bytes: [
       type: {:custom, Electric.Config, :validate_max_shape_request_body_bytes, []},
       default: Electric.Config.default(:max_shape_request_body_bytes)
@@ -57,6 +61,7 @@ defmodule Electric.Shapes.Api do
     :feature_flags,
     :max_concurrent_requests,
     :subset_max_rows,
+    subset_stream_hold_ms: Electric.Config.default(:subset_stream_hold_ms),
     max_shape_request_body_bytes: Electric.Config.default(:max_shape_request_body_bytes),
     allow_shape_deletion: false,
     keepalive_interval: 21_000,
@@ -670,7 +675,7 @@ defmodule Electric.Shapes.Api do
           Response.finalize_for_request(response, request)
 
         {:cont, request} ->
-          serve_shape_response(request)
+          serve_shape_response(%{request | client_socket: http1_client_socket(conn)})
       end
 
     conn
@@ -761,7 +766,7 @@ defmodule Electric.Shapes.Api do
           Response.finalize_for_request(response, request)
 
         {:cont, request} ->
-          serve_shape_log(request)
+          serve_shape_log(%{request | client_socket: http1_client_socket(conn)})
       end
 
     conn
@@ -769,7 +774,45 @@ defmodule Electric.Shapes.Api do
     |> Response.send(response)
   end
 
-  def if_not_modified(conn, request) do
+  # A snapshot page's etag can stay unchanged while the log advances. Read the
+  # head from this request's handle lookup, before any subsequent writes.
+  def if_not_modified(
+        %Plug.Conn{method: method} = conn,
+        %Request{
+          params: %{offset: @before_all_offset, subset: nil, live: false},
+          last_offset: %LogOffset{} = head,
+          read_only?: false
+        } = request
+      )
+      when method in ["GET", "POST"] do
+    if Plug.Conn.get_req_header(conn, "electric-request-log-head") == ["true"] do
+      {:cont, Request.update_response(request, &%{&1 | log_head: head})}
+    else
+      check_etag(conn, request)
+    end
+  end
+
+  def if_not_modified(conn, request), do: check_etag(conn, request)
+
+  defp http1_client_socket(%Plug.Conn{
+         adapter:
+           {Bandit.Adapter,
+            %Bandit.Adapter{
+              transport: %Bandit.HTTP1.Socket{
+                socket: %ThousandIsland.Socket{
+                  socket: socket,
+                  transport_module: ThousandIsland.Transports.TCP
+                }
+              }
+            }}
+       })
+       when is_port(socket) do
+    if Port.info(socket, :connected) == {:connected, self()}, do: socket
+  end
+
+  defp http1_client_socket(%Plug.Conn{}), do: nil
+
+  defp check_etag(conn, request) do
     etag = Response.etag(request.response, quote: false)
 
     if conn.assigns[:body_shape_request?] != true and is_nil(request.params.subset) and
@@ -857,6 +900,7 @@ defmodule Electric.Shapes.Api do
            up_to: chunk_end_offset,
            live_sse: in_sse?,
            read_only?: request.read_only?,
+           join_rows?: joins_rows?(request),
            snapshot_status: request.snapshot_status
          ) do
       {:ok, log} ->
@@ -1030,12 +1074,12 @@ defmodule Electric.Shapes.Api do
 
   defp hold_until_change(%Request{} = request) do
     request = set_long_poll_deadline(request)
-    %{new_changes_ref: ref, handle: shape_handle} = request
+    %{new_changes_ref: ref, handle: shape_handle, client_socket: client_socket} = request
 
     Logger.debug("Client #{inspect(self())} is waiting for changes to #{shape_handle}")
 
     ref
-    |> wait_for_live_change(remaining_long_poll(request))
+    |> wait_for_live_change(client_socket, remaining_long_poll(request))
     |> handle_live_change_result(request)
   end
 
@@ -1053,11 +1097,12 @@ defmodule Electric.Shapes.Api do
   end
 
   # A request with `wait_for_lsn` also ends without a change once every transaction at or below
-  # that LSN is covered. Each new broadcast position wakes it to check again.
+  # that LSN is covered. Each broadcast position that covers it wakes it to check again.
   defp hold_until_change_or_covered(%Request{} = request) do
     %{api: %{stack_id: stack_id}} = request = set_long_poll_deadline(request)
+    target = {:wait_for_lsn, request.params.wait_for_lsn}
 
-    case Electric.LsnTracker.subscribe_to_global_lsn_updates(stack_id) do
+    case Electric.LsnTracker.subscribe_to_global_lsn_updates(stack_id, target) do
       {:ok, _} ->
         try do
           request |> covered_without_change() |> await_covered(request)
@@ -1079,7 +1124,9 @@ defmodule Electric.Shapes.Api do
   end
 
   defp await_covered(:waiting, request) do
-    case wait_for_live_change(request.new_changes_ref, remaining_long_poll(request), true) do
+    %{new_changes_ref: ref, client_socket: client_socket} = request
+
+    case wait_for_live_change(ref, client_socket, remaining_long_poll(request), true) do
       :covered_lsn_advanced ->
         request |> covered_without_change() |> await_covered(request)
 
@@ -1125,11 +1172,35 @@ defmodule Electric.Shapes.Api do
     end
   end
 
-  defp wait_for_live_change(ref, long_poll_timeout, covered_updates? \\ false) do
+  defp wait_for_live_change(ref, client_socket, long_poll_timeout, covered_updates? \\ false) do
     # Bandit reuses handler processes across requests. Entering this narrow helper before
     # collecting keeps the parked receive from retaining the larger request-handling frame.
     :erlang.garbage_collect()
+    watch_client_close(client_socket)
 
+    result = receive_live_change(ref, client_socket, long_poll_timeout, covered_updates?)
+
+    unwatch_client_close(client_socket, result)
+    result
+  end
+
+  defp watch_client_close(nil), do: :ok
+  defp watch_client_close(socket), do: :inet.setopts(socket, active: :once, exit_on_close: false)
+
+  defp unwatch_client_close(nil, _result), do: :ok
+  defp unwatch_client_close(_socket, :client_disconnect), do: :ok
+
+  defp unwatch_client_close(socket, _result) do
+    _ = :inet.setopts(socket, active: false, exit_on_close: true)
+
+    receive do
+      {:tcp, ^socket, data} -> :gen_tcp.unrecv(socket, data)
+    after
+      0 -> :ok
+    end
+  end
+
+  defp receive_live_change(ref, client_socket, long_poll_timeout, covered_updates?) do
     receive do
       {^ref, :new_changes, latest_log_offset} ->
         {:new_changes, latest_log_offset}
@@ -1153,9 +1224,19 @@ defmodule Electric.Shapes.Api do
       # request, instead of discovering the reset only when the response send fails after
       # the full long-poll timeout.
       #
-      # HTTP/1 has no equivalent early signal; there the reset surfaces as
-      # Bandit.TransportError at send time, handled in Electric.Plug.ServeShapePlug.
+      # On HTTP/1 the handler owns the client's socket, armed by watch_client_close/1 for
+      # the length of the wait: a client closing the connection arrives as :tcp_closed. With
+      # exit_on_close off the 499 can still be written, and the close is put back, as the
+      # shutdown below is, for the handler's loop to close the connection after it.
       {:bandit, {:rst_stream, _error_code}} ->
+        :client_disconnect
+
+      {:tcp_closed, ^client_socket} = closed ->
+        send(self(), closed)
+        :client_disconnect
+
+      {:tcp_error, ^client_socket, _reason} = error ->
+        send(self(), error)
         :client_disconnect
 
       # The server is stopping this connection. Its handler process traps exits, so the
@@ -1635,6 +1716,10 @@ defmodule Electric.Shapes.Api do
   defp encode_log(%Request{api: api}, stream) do
     encode(api, :log, stream)
   end
+
+  # Only the JSON encoder takes rows the storage has already joined: another one needs each row.
+  defp joins_rows?(%Request{params: %{live: true, live_sse: true}}), do: false
+  defp joins_rows?(%Request{api: %Api{encoder: encoder}}), do: encoder == Shapes.Api.Encoder.JSON
 
   # Error messages are encoded normally, even when using SSE
   # because they are returned on the original fetch request

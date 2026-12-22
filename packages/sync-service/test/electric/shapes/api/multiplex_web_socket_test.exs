@@ -555,6 +555,383 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocketTest do
     assert conn.status == 401
   end
 
+  describe "bounded deadline expiry" do
+    test "drains all simultaneous expirations in one callback when batch size is unset", ctx do
+      state = init_socket(ctx)
+      assert state.deadline_batch_size == 0
+
+      ids = Enum.map(1..5, &"request-#{&1}")
+      state = arm_watches(state, Enum.map(ids, &{&1, "shape-1"}))
+      {state, token} = expire_watches(state, ids)
+
+      assert {:push, messages, state} = WebSocket.handle_info({:multiplex_deadline, token}, state)
+
+      assert Enum.map(decode_messages(messages), &{&1["type"], &1["id"]}) ==
+               Enum.map(ids, &{"no_change", &1})
+
+      assert state.watches == %{}
+      assert state.handles == %{}
+      assert state.deadline_timer_at == nil
+      assert state.deadline_timer_token == nil
+      refute_received {:multiplex_deadline, _}
+    end
+
+    test "drains simultaneous expirations in bounded chunks and ignores stale tokens", ctx do
+      add_shape(ctx.source, "shape-2")
+      state = init_socket(ctx, %{multiplex_deadline_batch_size: 2})
+
+      watches = [
+        {"request-1", "shape-1"},
+        {"request-2", "shape-1"},
+        {"request-3", "shape-2"},
+        {"request-4", "shape-2"},
+        {"request-5", "shape-2"}
+      ]
+
+      state = arm_watches(state, watches)
+      expired_at = System.monotonic_time(:millisecond) - 1
+      {state, token_1} = expire_watches(state, Enum.map(watches, &elem(&1, 0)), expired_at)
+
+      assert {:push, messages_1, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_1}, state)
+
+      assert Enum.map(decode_messages(messages_1), &{&1["type"], &1["id"]}) == [
+               {"no_change", "request-1"},
+               {"no_change", "request-2"}
+             ]
+
+      assert Map.keys(state.handles) == ["shape-2"]
+      assert Agent.get(ctx.source, & &1.unsubscriptions) == ["shape-1"]
+      assert state.deadline_timer_at == expired_at
+      assert state.deadline_timer_ref == nil
+      token_2 = state.deadline_timer_token
+      assert is_reference(token_2) and token_2 != token_1
+      assert_received {:multiplex_deadline, ^token_2}
+
+      assert {:ok, ^state} = WebSocket.handle_info({:multiplex_deadline, token_1}, state)
+
+      assert {:push, messages_2, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_2}, state)
+
+      assert Enum.map(decode_messages(messages_2), &{&1["type"], &1["id"]}) == [
+               {"no_change", "request-3"},
+               {"no_change", "request-4"}
+             ]
+
+      assert Map.keys(state.handles) == ["shape-2"]
+      token_3 = state.deadline_timer_token
+      assert is_reference(token_3) and token_3 != token_2
+      assert_received {:multiplex_deadline, ^token_3}
+
+      assert {:push, messages_3, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_3}, state)
+
+      assert Enum.map(decode_messages(messages_3), &{&1["type"], &1["id"]}) == [
+               {"no_change", "request-5"}
+             ]
+
+      assert state.watches == %{}
+      assert state.handles == %{}
+      assert state.deadline_timer_at == nil
+      assert state.deadline_timer_ref == nil
+      assert state.deadline_timer_token == nil
+      assert Agent.get(ctx.source, & &1.unsubscriptions) == ["shape-2", "shape-1"]
+      refute_received {:multiplex_deadline, _}
+    end
+
+    test "delivers interleaved change wakes between deadline chunks without duplicate no_change",
+         ctx do
+      add_shape(ctx.source, "shape-2")
+      state = init_socket(ctx, %{multiplex_deadline_batch_size: 2})
+
+      watches = [
+        {"request-1", "shape-1"},
+        {"request-2", "shape-2"},
+        {"request-3", "shape-1"},
+        {"request-4", "shape-2"}
+      ]
+
+      state = arm_watches(state, watches)
+      {state, token_1} = expire_watches(state, Enum.map(watches, &elem(&1, 0)))
+
+      assert {:push, messages_1, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_1}, state)
+
+      assert Enum.map(decode_messages(messages_1), &{&1["type"], &1["id"]}) == [
+               {"no_change", "request-1"},
+               {"no_change", "request-2"}
+             ]
+
+      token_2 = state.deadline_timer_token
+      assert_received {:multiplex_deadline, ^token_2}
+
+      shape_1_ref = state.handles["shape-1"].ref
+
+      assert {:push, wake_messages, state} =
+               WebSocket.handle_info({shape_1_ref, :new_changes, LogOffset.new(11, 0)}, state)
+
+      assert [%{"type" => "wake", "id" => "request-3", "reason" => "changes"}] =
+               decode_messages(wake_messages)
+
+      assert state.deadline_timer_token == token_2
+      assert Agent.get(ctx.source, & &1.unsubscriptions) == ["shape-1"]
+
+      assert {:push, messages_2, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_2}, state)
+
+      assert [%{"type" => "no_change", "id" => "request-4"}] = decode_messages(messages_2)
+      assert state.watches == %{}
+      assert state.handles == %{}
+      assert Agent.get(ctx.source, & &1.unsubscriptions) == ["shape-2", "shape-1"]
+      refute_received {:multiplex_deadline, _}
+    end
+
+    test "delivers interleaved shape rotations between chunks and ignores stale continuation",
+         ctx do
+      state = init_socket(ctx, %{multiplex_deadline_batch_size: 1})
+      ids = ["request-1", "request-2", "request-3"]
+      state = arm_watches(state, Enum.map(ids, &{&1, "shape-1"}))
+      {state, token_1} = expire_watches(state, ids)
+
+      assert {:push, messages_1, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_1}, state)
+
+      assert [%{"type" => "no_change", "id" => "request-1"}] = decode_messages(messages_1)
+      token_2 = state.deadline_timer_token
+      assert_received {:multiplex_deadline, ^token_2}
+
+      shape_1_ref = state.handles["shape-1"].ref
+
+      assert {:push, rotation_messages, state} =
+               WebSocket.handle_info({shape_1_ref, :shape_rotation}, state)
+
+      assert MapSet.new(decode_messages(rotation_messages)) ==
+               MapSet.new([
+                 %{"type" => "wake", "id" => "request-2", "reason" => "rotation"},
+                 %{"type" => "wake", "id" => "request-3", "reason" => "rotation"}
+               ])
+
+      assert state.watches == %{}
+      assert state.handles == %{}
+      assert state.deadline_timer_token == nil
+
+      assert {:ok, ^state} = WebSocket.handle_info({:multiplex_deadline, token_2}, state)
+      assert Agent.get(ctx.source, & &1.unsubscriptions) == ["shape-1"]
+    end
+
+    test "respects interleaved unwatch between chunks and ignores stale continuation", ctx do
+      state = init_socket(ctx, %{multiplex_deadline_batch_size: 1})
+      ids = ["request-1", "request-2", "request-3"]
+      state = arm_watches(state, Enum.map(ids, &{&1, "shape-1"}))
+      {state, token_1} = expire_watches(state, ids)
+
+      assert {:push, messages_1, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_1}, state)
+
+      assert [%{"type" => "no_change", "id" => "request-1"}] = decode_messages(messages_1)
+      token_2 = state.deadline_timer_token
+      assert_received {:multiplex_deadline, ^token_2}
+
+      assert {:ok, state} =
+               WebSocket.handle_in(
+                 {Jason.encode!(%{type: "unwatch", id: "request-2"}), opcode: :text},
+                 state
+               )
+
+      assert {:push, messages_2, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_2}, state)
+
+      assert [%{"type" => "no_change", "id" => "request-3"}] = decode_messages(messages_2)
+      assert state.watches == %{}
+      assert state.handles == %{}
+      refute_received {:multiplex_deadline, _}
+
+      # Unwatching all remaining watches cancels the continuation via token invalidation
+      state = arm_watches(state, [{"request-4", "shape-1"}, {"request-5", "shape-1"}])
+      {state, token_3} = expire_watches(state, ["request-4", "request-5"])
+
+      assert {:push, messages_3, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_3}, state)
+
+      assert [%{"type" => "no_change", "id" => "request-4"}] = decode_messages(messages_3)
+      token_4 = state.deadline_timer_token
+      assert_received {:multiplex_deadline, ^token_4}
+
+      assert {:ok, state} =
+               WebSocket.handle_in(
+                 {Jason.encode!(%{type: "unwatch", id: "request-5"}), opcode: :text},
+                 state
+               )
+
+      assert state.watches == %{}
+      assert state.deadline_timer_token == nil
+      assert {:ok, ^state} = WebSocket.handle_info({:multiplex_deadline, token_4}, state)
+    end
+
+    test "rotates continuation token when unwatch shifts to a later already-due deadline", ctx do
+      state = init_socket(ctx, %{multiplex_deadline_batch_size: 1})
+
+      state =
+        arm_watches(state, [
+          {"request-1", "shape-1"},
+          {"request-2", "shape-1"},
+          {"request-3", "shape-1"}
+        ])
+
+      now = System.monotonic_time(:millisecond)
+      earlier = now - 20
+      later_due = now - 10
+
+      {state, token_1} =
+        expire_watches_at(state, %{
+          "request-1" => earlier,
+          "request-2" => earlier,
+          "request-3" => later_due
+        })
+
+      assert {:push, messages_1, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_1}, state)
+
+      assert [%{"type" => "no_change", "id" => "request-1"}] = decode_messages(messages_1)
+      token_2 = state.deadline_timer_token
+      assert state.deadline_timer_at == earlier
+      assert_received {:multiplex_deadline, ^token_2}
+
+      # Unwatching the last watch at `earlier` shifts `next_deadline` to `later_due`
+      assert {:ok, state} =
+               WebSocket.handle_in(
+                 {Jason.encode!(%{type: "unwatch", id: "request-2"}), opcode: :text},
+                 state
+               )
+
+      token_3 = state.deadline_timer_token
+      assert token_3 != token_2
+      assert state.deadline_timer_at == later_due
+      assert state.deadline_timer_ref == nil
+      assert_received {:multiplex_deadline, ^token_3}
+
+      # Old continuation token is ignored; new token drains the remaining due watch
+      assert {:ok, ^state} = WebSocket.handle_info({:multiplex_deadline, token_2}, state)
+
+      assert {:push, messages_2, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_3}, state)
+
+      assert [%{"type" => "no_change", "id" => "request-3"}] = decode_messages(messages_2)
+      assert state.watches == %{}
+      assert state.handles == %{}
+      refute_received {:multiplex_deadline, _}
+    end
+
+    test "schedules a future timer after finishing an expired burst", ctx do
+      state = init_socket(ctx, %{multiplex_deadline_batch_size: 2})
+
+      state =
+        arm_watches(state, [
+          {"request-1", "shape-1"},
+          {"request-2", "shape-1"},
+          {"request-3", "shape-1"},
+          {"request-4", "shape-1"}
+        ])
+
+      future_deadline = Map.fetch!(state.watches, "request-4").deadline
+      {state, token_1} = expire_watches(state, ["request-1", "request-2", "request-3"])
+
+      assert {:push, messages_1, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_1}, state)
+
+      assert Enum.map(decode_messages(messages_1), & &1["id"]) == ["request-1", "request-2"]
+      token_2 = state.deadline_timer_token
+      assert state.deadline_timer_ref == nil
+      assert_received {:multiplex_deadline, ^token_2}
+
+      assert {:push, messages_2, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_2}, state)
+
+      assert Enum.map(decode_messages(messages_2), & &1["id"]) == ["request-3"]
+      assert Map.keys(state.watches) == ["request-4"]
+      assert state.deadline_timer_at == future_deadline
+      assert is_reference(state.deadline_timer_ref)
+      assert is_reference(state.deadline_timer_token)
+      refute_received {:multiplex_deadline, _}
+
+      cancel_timer(state.deadline_timer_ref)
+    end
+
+    test "stops mid-burst when active ownership is lost between chunks", ctx do
+      state = init_socket(ctx, %{multiplex_deadline_batch_size: 1})
+      state = arm_watches(state, [{"request-1", "shape-1"}, {"request-2", "shape-1"}])
+      {state, token_1} = expire_watches(state, ["request-1", "request-2"])
+
+      assert {:push, messages_1, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_1}, state)
+
+      assert [%{"type" => "no_change", "id" => "request-1"}] = decode_messages(messages_1)
+      token_2 = state.deadline_timer_token
+      assert_received {:multiplex_deadline, ^token_2}
+
+      Agent.update(ctx.source, &%{&1 | active?: false})
+
+      assert {:stop, {:shutdown, :restart}, {1012, _reason}, [{:text, payload}], _state} =
+               WebSocket.handle_info({:multiplex_deadline, token_2}, state)
+
+      assert %{"type" => "error", "code" => "inactive_instance", "retryable" => true} =
+               Jason.decode!(payload)
+    end
+
+    test "reads multiplex_deadline_batch_size from StackConfig and lets opts override it", ctx do
+      stack_id = "multiplex-deadline-batch-config-#{System.unique_integer([:positive])}"
+      start_supervised!({Electric.ProcessRegistry, stack_id: stack_id})
+
+      start_supervised!(
+        {Electric.StackConfig,
+         stack_id: stack_id, seed_config: [multiplex_deadline_batch_size: 2]}
+      )
+
+      :ok = Electric.LsnTracker.initialize(stack_id)
+      :ok = Electric.LsnTracker.set_last_processed_lsn(stack_id, 123)
+
+      ctx = %{ctx | api: %{ctx.api | stack_id: stack_id}}
+
+      state = init_socket(ctx)
+      assert state.deadline_batch_size == 2
+
+      ids = ["request-1", "request-2", "request-3"]
+      state = arm_watches(state, Enum.map(ids, &{&1, "shape-1"}))
+      {state, token_1} = expire_watches(state, ids)
+
+      assert {:push, messages_1, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_1}, state)
+
+      assert Enum.map(decode_messages(messages_1), & &1["id"]) == ["request-1", "request-2"]
+      token_2 = state.deadline_timer_token
+      assert_received {:multiplex_deadline, ^token_2}
+
+      assert {:push, messages_2, state} =
+               WebSocket.handle_info({:multiplex_deadline, token_2}, state)
+
+      assert Enum.map(decode_messages(messages_2), & &1["id"]) == ["request-3"]
+      assert state.watches == %{}
+      refute_received {:multiplex_deadline, _}
+
+      # Explicit opts override StackConfig (including 0 to disable batching)
+      unbounded_state = init_socket(ctx, %{multiplex_deadline_batch_size: 0})
+      assert unbounded_state.deadline_batch_size == 0
+
+      unbounded_state = arm_watches(unbounded_state, Enum.map(ids, &{&1, "shape-1"}))
+      {unbounded_state, token_all} = expire_watches(unbounded_state, ids)
+
+      assert {:push, all_messages, unbounded_state} =
+               WebSocket.handle_info({:multiplex_deadline, token_all}, unbounded_state)
+
+      assert Enum.map(decode_messages(all_messages), & &1["id"]) == ids
+      assert unbounded_state.watches == %{}
+      refute_received {:multiplex_deadline, _}
+
+      override_state = init_socket(ctx, %{multiplex_deadline_batch_size: 1})
+      assert override_state.deadline_batch_size == 1
+    end
+  end
+
   defp init_socket(ctx, opts \\ %{}) do
     assert {:ok, state} =
              WebSocket.init(
@@ -607,15 +984,70 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocketTest do
      }), opcode: :text}
   end
 
-  defp watch_frame(id, offset, cursor) do
+  defp watch_frame(id, offset, cursor, handle \\ "shape-1") do
     {Jason.encode!(%{
        type: "watch",
        id: id,
-       handle: "shape-1",
+       handle: handle,
        offset: offset,
        cursor: cursor,
        shape: @items_shape
      }), opcode: :text}
+  end
+
+  defp add_shape(source, handle) do
+    Agent.update(source, fn state ->
+      %{
+        state
+        | definitions: Map.put(state.definitions, handle, @items_shape),
+          heads: Map.put(state.heads, handle, LogOffset.new(10, 0))
+      }
+    end)
+  end
+
+  defp arm_watches(state, watches) do
+    Enum.reduce(watches, state, fn {id, handle}, state ->
+      assert {:push, {:text, ready}, state} =
+               WebSocket.handle_in(watch_frame(id, "10_0", "40", handle), state)
+
+      assert %{"type" => "ready", "id" => ^id} = Jason.decode!(ready)
+      state
+    end)
+  end
+
+  defp expire_watches(state, ids, expired_at \\ System.monotonic_time(:millisecond) - 1) do
+    expire_watches_at(state, Map.new(ids, &{&1, expired_at}))
+  end
+
+  defp expire_watches_at(state, deadlines_by_id) do
+    cancel_timer(state.deadline_timer_ref)
+
+    watches =
+      Map.new(state.watches, fn {id, watch} ->
+        case Map.fetch(deadlines_by_id, id) do
+          {:ok, deadline} -> {id, %{watch | deadline: deadline}}
+          :error -> {id, watch}
+        end
+      end)
+
+    deadlines =
+      Enum.reduce(watches, :gb_trees.empty(), fn {id, watch}, tree ->
+        :gb_trees.insert({watch.deadline, id}, true, tree)
+      end)
+
+    {{earliest_deadline, _id}, _value} = :gb_trees.smallest(deadlines)
+    token = make_ref()
+
+    state = %{
+      state
+      | watches: watches,
+        deadlines: deadlines,
+        deadline_timer_at: earliest_deadline,
+        deadline_timer_ref: nil,
+        deadline_timer_token: token
+    }
+
+    {state, token}
   end
 
   defp websocket_conn do

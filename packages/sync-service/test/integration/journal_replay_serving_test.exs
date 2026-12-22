@@ -17,6 +17,7 @@ defmodule Electric.Integration.JournalReplayServingTest do
   alias Electric.Replication.ShapeLogCollector
   alias Electric.Replication.TxnJournal
   alias Electric.ShapeCache
+  alias Electric.ShapeCache.ShapeStatus.ShapeDb
   alias Electric.ShapeCache.Storage
   alias Electric.Shapes.Api
   alias Electric.Shapes.ConsumerRegistry
@@ -36,6 +37,78 @@ defmodule Electric.Integration.JournalReplayServingTest do
   end
 
   setup :with_complete_stack
+
+  defp checkpoint_shape(ctx) do
+    previous = Application.get_env(:electric, :clean_restart)
+    Application.put_env(:electric, :clean_restart, true)
+    on_exit(fn -> Application.put_env(:electric, :clean_restart, previous) end)
+
+    %{stack_id: id, db_conn: db} = ctx
+    assert :ok = StatusMonitor.wait_until_active(id, timeout: 5_000)
+    assert %{status: 200} = snapshot = get_shape(ctx, "-1")
+    [handle] = Plug.Conn.get_resp_header(snapshot, "electric-handle")
+    [offset] = Plug.Conn.get_resp_header(snapshot, "electric-offset")
+    Postgrex.query!(db, "INSERT INTO items VALUES (gen_random_uuid(), 'durable')", [])
+    client = GenServer.whereis(ReplicationClient.name(id))
+
+    assert wait_until(fn ->
+             {_, %{state: {ReplicationClient, state}}} = :sys.get_state(client)
+
+             with %{gen_last_commit: last} when is_integer(last) <- state.journal do
+               state.in_flight_count == 0 and state.last_confirmed_flush_lsn >= last and
+                 slot_past?(db, Lsn.from_integer(last))
+             else
+               _ -> false
+             end
+           end)
+
+    {_, %{base_path: base}} = Storage.for_stack(id)
+    supervisor = Map.get(ctx, :stack_supervisor_id, Electric.StackSupervisor)
+    :ok = stop_supervised(supervisor)
+    assert TxnJournal.checkpoint?(base, TxnJournal.list_generations(base), :reclaimed)
+    {supervisor, offset <> "&handle=" <> handle}
+  end
+
+  test "a matching checkpoint cannot admit reads ahead of the timeline check", ctx do
+    {supervisor, resume_from} = checkpoint_shape(ctx)
+
+    :ok =
+      Electric.Timeline.store_timeline({0, 1},
+        stack_id: ctx.stack_id,
+        persistent_kv: ctx.persistent_kv
+      )
+
+    start_with_lock_held(ctx, supervisor, :before_collector_start, nil)
+    assert_receive {:replay_paused, manager}
+
+    try do
+      assert %{status: 503} = get_shape(ctx, resume_from, stack_ready_timeout: 0)
+    after
+      send(manager, :resume_replay)
+    end
+
+    assert :ok = StatusMonitor.wait_until_active(ctx.stack_id, timeout: 5_000)
+    assert %{status: 409} = get_shape(ctx, resume_from)
+  end
+
+  test "a verified checkpoint serves the durable log before replay finishes", ctx do
+    {supervisor, resume_from} = checkpoint_shape(ctx)
+    start_with_lock_held(ctx, supervisor, :during_replay, nil)
+    assert_receive {:replay_paused, collector}
+
+    try do
+      assert StatusMonitor.status(ctx.stack_id).shape == :read_only
+
+      assert %{status: 200, resp_body: body} = get_shape(ctx, resume_from, stack_ready_timeout: 0)
+
+      assert [%{"value" => %{"value" => "durable"}}, %{"headers" => %{"control" => "up-to-date"}}] =
+               Jason.decode!(body)
+    after
+      send(collector, :resume_replay)
+    end
+
+    assert :ok = StatusMonitor.wait_until_active(ctx.stack_id, timeout: 5_000)
+  end
 
   test "defers requests after lock acquisition and before the collector starts", ctx do
     assert_serving_waits_for_replay(ctx, :before_collector_start)
@@ -133,6 +206,10 @@ defmodule Electric.Integration.JournalReplayServingTest do
     [offset] = Plug.Conn.get_resp_header(snapshot, "electric-offset")
     parent = self()
 
+    # A crash before the catalog commit intentionally retires the handle. These
+    # tests isolate the journal tail of a shape that survives that crash.
+    assert wait_until(fn -> ShapeDb.snapshot_complete?(stack_id, handle) == true end)
+
     # The client journals the commit and sends its slot ack even if delivery
     # to the collector never answers.
     Repatch.patch(ShapeLogCollector, :handle_event_async, [mode: :shared], fn
@@ -179,6 +256,7 @@ defmodule Electric.Integration.JournalReplayServingTest do
     assert %{status: 200} = snapshot = get_shape(ctx, "-1")
     [handle] = Plug.Conn.get_resp_header(snapshot, "electric-handle")
     [initial] = Plug.Conn.get_resp_header(snapshot, "electric-offset")
+    assert wait_until(fn -> ShapeDb.snapshot_complete?(stack_id, handle) == true end)
 
     Postgrex.query!(db_conn, "INSERT INTO items VALUES (gen_random_uuid(), 'buffered')", [])
 

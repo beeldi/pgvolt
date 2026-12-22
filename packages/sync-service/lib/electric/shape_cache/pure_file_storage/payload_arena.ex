@@ -34,6 +34,7 @@ defmodule Electric.ShapeCache.PureFileStorage.PayloadArena do
   alias Electric.Utils
 
   @arena_dir "payload-arena"
+  @referenced_record "referenced.etf"
   @buffer_bytes 512 * 1024
   @default_roll_bytes 64 * 1024 * 1024
   @pread_batch_max_refs 64
@@ -215,11 +216,14 @@ defmodule Electric.ShapeCache.PureFileStorage.PayloadArena do
     }
   end
 
+  defguardp is_payload(item) when is_binary(item) or elem(item, 0) == :joined_rows
+
   @doc """
   Resolve ref elements of a log stream into their payload JSONs, passing inline JSONs through.
 
-  Consumes elements shaped `json :: binary()` or `{:ref, ref :: binary()}` (as emitted by
-  `LogFile` extraction) and emits JSON binaries in order. Consecutive refs pointing into the
+  Consumes elements shaped `json :: binary()`, `{:ref, ref :: binary()}` or
+  `t:Electric.ShapeCache.Storage.joined_rows/0` (as emitted by `LogFile` extraction) and emits
+  JSON binaries, and the joined rows as they are, in order. Consecutive refs pointing into the
   same generation are batched into a single vectored `:file.pread/2` call (up to
   `@pread_batch_max_refs` refs or `@pread_batch_max_bytes` bytes). Generation file handles
   are opened lazily per stream and closed when the stream halts.
@@ -233,10 +237,10 @@ defmodule Electric.ShapeCache.PureFileStorage.PayloadArena do
       stream,
       fn -> {%{}, nil, [], 0, 0} end,
       fn
-        json, {files, nil, [], 0, 0} when is_binary(json) ->
+        json, {files, nil, [], 0, 0} when is_payload(json) ->
           {[json], {files, nil, [], 0, 0}}
 
-        json, acc when is_binary(json) ->
+        json, acc when is_payload(json) ->
           {resolved, {files, nil, [], 0, 0}} = flush_pread_batch(acc, dir, report_data_loss)
           {resolved ++ [json], {files, nil, [], 0, 0}}
 
@@ -413,6 +417,71 @@ defmodule Electric.ShapeCache.PureFileStorage.PayloadArena do
         _ -> bytes
       end
     end)
+  end
+
+  @doc """
+  Record the generations a scan of every shape log found referenced, with their sizes.
+
+  The record only decides whether a boot scans: what a reclaim deletes always comes from a scan of
+  its own. A record that cannot be written is removed, so the next boot counts every generation.
+  """
+  @spec record_referenced(String.t(), MapSet.t(non_neg_integer())) :: :ok | {:error, term()}
+  def record_referenced(base_path, gens) do
+    dir = Path.join(base_path, @arena_dir)
+    path = Path.join(dir, @referenced_record)
+
+    sizes =
+      for gen <- gens,
+          {:ok, %File.Stat{size: size}} <- [File.stat(gen_path(dir, gen))],
+          do: {gen, size}
+
+    with :ok <- File.write(path <> ".tmp", :erlang.term_to_binary(sizes)),
+         :ok <- File.rename(path <> ".tmp", path) do
+      :ok
+    else
+      error ->
+        File.rm(path)
+        error
+    end
+  end
+
+  @doc """
+  Bytes held by the generations on disk that the last recorded scan did not find referenced at
+  their present size: what a scan could give back, or has yet to look at.
+  """
+  @spec unexamined_bytes(String.t()) :: non_neg_integer()
+  def unexamined_bytes(base_path) do
+    dir = Path.join(base_path, @arena_dir)
+    referenced = read_referenced(dir)
+
+    case File.ls(dir) do
+      {:ok, entries} ->
+        Enum.reduce(entries, 0, fn entry, bytes ->
+          case {Integer.parse(entry), File.stat(Path.join(dir, entry))} do
+            {{gen, ".bin"}, {:ok, %File.Stat{size: size}}} ->
+              if Map.get(referenced, gen) == size, do: bytes, else: bytes + size
+
+            _ ->
+              bytes
+          end
+        end)
+
+      {:error, _} ->
+        0
+    end
+  end
+
+  defp read_referenced(dir) do
+    with {:ok, bytes} <- File.read(Path.join(dir, @referenced_record)),
+         sizes when is_list(sizes) <- :erlang.binary_to_term(bytes, [:safe]) do
+      for {gen, size} when is_integer(gen) and is_integer(size) <- sizes,
+          into: %{},
+          do: {gen, size}
+    else
+      _ -> %{}
+    end
+  rescue
+    ArgumentError -> %{}
   end
 
   @doc """

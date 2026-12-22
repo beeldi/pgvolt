@@ -19,8 +19,10 @@ defmodule Electric.ProcessRegistry do
     Registry.start_link(opts)
   end
 
+  @registry_prefix "#{inspect(__MODULE__)}:"
+
   def registry_name(stack_id) when is_stack_id(stack_id),
-    do: :"#{inspect(__MODULE__)}:#{stack_id}"
+    do: :"#{@registry_prefix}#{stack_id}"
 
   def name(opts_or_stack_id, key, sub_key \\ nil)
 

@@ -477,6 +477,21 @@ describe(`compileOrderBy`, () => {
     expect(compileOrderBy(clauses)).toBe(`"createdAt" NULLS LAST`)
   })
 
+  it(`should compile a collation, quoted and left alone by the column mapper`, () => {
+    const clauses: SerializedOrderByClause[] = [
+      {
+        column: `lastName`,
+        collate: `de_DE`,
+        direction: `desc`,
+        nulls: `last`,
+      },
+      { column: `firstName`, collate: `a"b` },
+    ]
+    expect(compileOrderBy(clauses, camelToSnake)).toBe(
+      `"last_name" COLLATE "de_DE" DESC NULLS LAST, "first_name" COLLATE "a""b"`
+    )
+  })
+
   it(`should compile multiple columns`, () => {
     const clauses: SerializedOrderByClause[] = [
       { column: `userId`, direction: `asc` },

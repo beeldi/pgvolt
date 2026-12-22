@@ -96,11 +96,12 @@ defmodule Electric.Shapes.ArrayElementEqualityTest do
     {"sf8", "-0", "sf8 IN (0, 1)", true}
   ]
 
-  # A new shape refuses an int8 literal past 2^53 cast to numeric, since numeric arithmetic runs in
-  # floats. A shape restored from storage keeps such a clause and still compares it exactly.
+  # A new shape refuses an int8 literal past 2^53 cast to numeric or float, since numeric arithmetic
+  # runs in floats. A shape restored from storage keeps such a clause and still evaluates it.
   @refused_when_new [
     "n = ARRAY[9007199254740993, 0.0]",
-    "n <> ARRAY[9007199254740993, 0.0]"
+    "n <> ARRAY[9007199254740993, 0.0]",
+    "f8 = ARRAY[9007199254740993]::float8[]"
   ]
 
   for {column, value, where, expected} <- @cases do
@@ -117,7 +118,7 @@ defmodule Electric.Shapes.ArrayElementEqualityTest do
           assert {:error, {:where, message}} =
                    Shape.new("t1", where: where, inspector: @inspector)
 
-          assert message =~ "int8 literal exceeds the exact float64 integer range"
+          assert message =~ "exceeds the exact float64 integer range"
 
           {:ok, shape} = Shape.parse_existing("t1", where: where, inspector: @inspector)
           shape

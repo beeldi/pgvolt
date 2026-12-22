@@ -123,6 +123,7 @@ export function compileOrderBy(
         ? columnMapper(clause.column)
         : clause.column
       let sql = quoteIdentifier(mappedColumn)
+      if (clause.collate) sql += ` COLLATE ${quoteIdentifier(clause.collate)}`
       if (clause.direction === `desc`) sql += ` DESC`
       if (clause.nulls === `first`) sql += ` NULLS FIRST`
       if (clause.nulls === `last`) sql += ` NULLS LAST`

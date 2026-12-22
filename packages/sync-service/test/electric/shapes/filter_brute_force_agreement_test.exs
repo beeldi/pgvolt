@@ -72,6 +72,11 @@ defmodule Electric.Shapes.FilterBruteForceAgreementTest do
     ~s|"divisionIds" && ARRAY['b9']::text[] OR "categoryId" = 'c1'|,
     ~s|"divisionIds" IS NULL|,
     ~s|"divisionIds" && ARRAY['b1', 'b2']::text[] AND "categoryId" IN ('c1', 'c2')|,
+    # A multidimensional constant overlaps an array that shares any one of its elements.
+    ~s|"divisionIds" && '{{b1,b2}}'::text[]|,
+    ~s|"divisionIds" && '{{b1,b2},{b3,b9}}'::text[]|,
+    ~s|"divisionIds" && '{{b1},{b2}}'::text[]|,
+    ~s|"divisionIds" && ARRAY[ARRAY['b2', 'b4']]::text[] AND "deletedAt" IS NULL|,
     # Containment of the empty array is true for every array, overlap with it is false for every
     # array, and the optimiser's `@>`/`<@` clauses guard only `is_list`, so the empty list reaches
     # the containment index.
@@ -91,7 +96,7 @@ defmodule Electric.Shapes.FilterBruteForceAgreementTest do
     # Replication-stream text, so an array arrives as its Postgres output form and a missing one
     # as nil. `{NULL}` and `{b1,NULL}` are the shapes the sibling operator lost the third truth
     # value on.
-    groups = [nil, "{}", "{b1}", "{b2,b3}", "{b9}", "{NULL}", "{b1,NULL}"]
+    groups = [nil, "{}", "{b1}", "{b2,b3}", "{b9}", "{NULL}", "{b1,NULL}", "{{b1,b4}}"]
 
     for p <- firms, b <- divisions, c <- categories, d <- deleted, g <- groups do
       %{
@@ -148,6 +153,27 @@ defmodule Electric.Shapes.FilterBruteForceAgreementTest do
              Enum.map_join(Enum.take(mismatches, 8), "\n", fn {r, extra, missing} ->
                "  MISMATCH #{inspect(r)}\n    over-routed: #{inspect(extra)}  MISSED: #{inspect(missing)}"
              end)
+  end
+
+  test "a multidimensional overlap bound to a param routes every array sharing an element" do
+    shape =
+      Shape.new!("employees",
+        where: ~s|"divisionIds" && $1::text[]|,
+        params: %{"1" => "{{b1,b2},{b3,b4}}"},
+        inspector: @inspector
+      )
+
+    filter = Filter.add_shape(Filter.new(), "s", shape)
+
+    routed =
+      for ids <- ["{b1}", "{b4,b9}", "{{b9,b3}}", "{b9}", "{}"],
+          Filter.affected_shapes(filter, %NewRecord{
+            relation: {"public", "employees"},
+            record: %{"id" => "e1", "divisionIds" => ids}
+          }) == MapSet.new(["s"]),
+          do: ids
+
+    assert routed == ["{b1}", "{b4,b9}", "{{b9,b3}}"]
   end
 
   test "updates route on both old and new record" do

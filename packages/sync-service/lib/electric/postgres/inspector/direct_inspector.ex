@@ -172,6 +172,21 @@ defmodule Electric.Postgres.Inspector.DirectInspector do
       attnotnull as not_null,
       coll.collisdeterministic AS deterministic_collation,
       attgenerated != '' as is_generated,
+      -- Postgres 14 and 15 record the column depending on its sources, 16 and later its default.
+      CASE WHEN attgenerated != '' THEN ARRAY(
+        SELECT DISTINCT source.attname::text
+          FROM pg_depend dep
+          JOIN pg_attribute source
+            ON source.attrelid = dep.refobjid AND source.attnum = dep.refobjsubid
+          WHERE dep.refclassid = 'pg_class'::regclass AND dep.refobjid = pg_class.oid
+            AND dep.refobjsubid > 0 AND dep.refobjsubid != pg_attribute.attnum
+            AND ((dep.classid = 'pg_class'::regclass AND dep.objid = pg_class.oid
+                  AND dep.objsubid = pg_attribute.attnum)
+              OR (dep.classid = 'pg_attrdef'::regclass AND dep.objid IN (
+                    SELECT def.oid FROM pg_attrdef def
+                    WHERE def.adrelid = pg_class.oid AND def.adnum = pg_attribute.attnum)))
+          ORDER BY 1
+      ) END AS generated_from,
       pg_type.typname as type,
       pg_type.typtype as type_kind, -- e.g. an enum is kind 'e'
       elem_pg_type.typname as array_type, -- type of the element inside the array or nil if it's not an array

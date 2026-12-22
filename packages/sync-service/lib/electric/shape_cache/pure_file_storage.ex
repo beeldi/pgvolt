@@ -79,6 +79,7 @@ defmodule Electric.ShapeCache.PureFileStorage do
     :stack_id,
     :stack_ets,
     read_only?: false,
+    join_rows?: false,
     snapshot_file_timeout: :timer.seconds(5),
     version: @version
   ]
@@ -1969,6 +1970,10 @@ defmodule Electric.ShapeCache.PureFileStorage do
     close_all_files(state)
   end
 
+  # The size of the log file the writer appends to. With the shared payload arena that file holds
+  # refs, so the payloads it points at are not counted.
+  def log_bytes(writer_state(writer_acc: acc)), do: WriteLoop.write_position(acc)
+
   def terminate(writer_state(ets: ets_table, opts: opts) = state) do
     close_all_files(state)
     clean_shape_ets_entry(opts)
@@ -3194,12 +3199,25 @@ defmodule Electric.ShapeCache.PureFileStorage do
   # `{:ref, ref}`; one resolver around the whole lazy chunk-concatenation turns them back
   # into JSON. Activation is per entry (the flag bit), not config, so mixed logs and
   # rollback both read correctly.
-  defp stream_from_disk(%__MODULE__{} = opts, min_offset, max_offset, boundary_info) do
+  defp stream_from_disk(
+         %__MODULE__{} = opts,
+         min_offset,
+         max_offset,
+         {latest, _, _} = boundary_info
+       ) do
     do_stream_from_disk(opts, min_offset, max_offset, boundary_info)
     |> PayloadArena.resolve_refs(
       Storage.opt_for_stack(opts.stack_id, :base_path),
-      &discard_shape_after_data_loss!(opts, &1)
+      &report_arena_loss!(opts, latest, &1)
     )
+  end
+
+  # The reclaim scans only listed logs, so a read of a replaced one retries on the compacted log.
+  defp report_arena_loss!(opts, latest, message) do
+    case read_boundary_info(opts) do
+      {^latest, _, _} -> discard_shape_after_data_loss!(opts, message)
+      _ -> raise Storage.Error, kind: :transient, message: message
+    end
   end
 
   defp do_stream_from_disk(%__MODULE__{}, min_offset, max_offset, _)

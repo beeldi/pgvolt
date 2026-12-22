@@ -57,6 +57,9 @@ defmodule Electric.Shapes.Consumer.State do
     # Monitor of the process that writes the snapshot, until the consumer handles its exit.
     # What that process tells the consumer reaches it before its exit does.
     snapshotter: nil,
+    # Whether that process has reported how its attempt ended. It reports every end it reaches,
+    # so an exit before a report cut the attempt short, and the consumer fails it.
+    snapshotter_reported?: false,
     # Monotonic millisecond timestamp of the last consumer-forced GC (nil if never).
     # Used by hysteresis logic in maybe_garbage_collect/1 to cap forced-GC frequency.
     last_forced_gc_at: nil,
@@ -64,7 +67,12 @@ defmodule Electric.Shapes.Consumer.State do
     # disabled.
     gc_heap_threshold: nil,
     # See `txn_buffer_max_changes` in Electric.Config; nil means no limit.
-    txn_buffer_max_changes: nil
+    txn_buffer_max_changes: nil,
+    # See `shape_log_max_bytes` in Electric.Config; nil means no bound.
+    shape_log_max_bytes: nil,
+    shape_log_bound_mode: :report,
+    # Whether this process has reported its shape's log over the bound, so it reports it once.
+    log_bound_reached?: false
   ]
 
   @type pg_snapshot() :: SnapshotQuery.pg_snapshot()
@@ -130,6 +138,18 @@ defmodule Electric.Shapes.Consumer.State do
           stack_id,
           :txn_buffer_max_changes,
           Electric.Config.default(:txn_buffer_max_changes)
+        ),
+      shape_log_max_bytes:
+        Electric.StackConfig.lookup(
+          stack_id,
+          :shape_log_max_bytes,
+          Electric.Config.default(:shape_log_max_bytes)
+        ),
+      shape_log_bound_mode:
+        Electric.StackConfig.lookup(
+          stack_id,
+          :shape_log_bound_mode,
+          Electric.Config.default(:shape_log_bound_mode)
         ),
       buffering?: true
     }
@@ -264,8 +284,12 @@ defmodule Electric.Shapes.Consumer.State do
   @doc """
   For the given offset, find the appropriate transaction boundary and
   remove all transactions that are less than or equal to the boundary.
+
+  An offset inside a transaction's written range that reaches its boundary, as the delete half of
+  a key change ending the transaction does, aligns to the last fully flushed boundary, or to
+  `:skip` when there is none: the transaction's last line is not durable yet.
   """
-  @spec align_offset_to_txn_boundary(t(), LogOffset.t()) :: {t(), LogOffset.t()}
+  @spec align_offset_to_txn_boundary(t(), LogOffset.t()) :: {t(), LogOffset.t() | :skip}
   def align_offset_to_txn_boundary(
         %__MODULE__{txn_offset_mapping: txn_offset_mapping} = state,
         offset
@@ -274,16 +298,23 @@ defmodule Electric.Shapes.Consumer.State do
     {%{state | txn_offset_mapping: rest}, aligned}
   end
 
-  defp pop_txn_offset_boundary(q, offset) do
+  defp pop_txn_offset_boundary(q, offset, last_done \\ nil) do
     case :queue.out(q) do
       {:empty, q} ->
         {q, offset}
 
       {{:value, {written_offset, boundary}}, rest} ->
         case LogOffset.compare(written_offset, offset) do
-          :lt -> pop_txn_offset_boundary(rest, offset)
-          :eq -> {rest, boundary}
-          :gt -> {q, offset}
+          :lt ->
+            pop_txn_offset_boundary(rest, offset, boundary)
+
+          :eq ->
+            {rest, boundary}
+
+          :gt ->
+            if LogOffset.compare(offset, boundary) == :lt,
+              do: {q, offset},
+              else: {q, last_done || :skip}
         end
     end
   end

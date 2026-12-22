@@ -262,13 +262,13 @@ Once Electric reconnects and replication catches up, Postgres will automatically
     optional="true"
     example="150s">
 
-How often Electric writes a heartbeat into the logical replication stream: a non-transactional logical decoding message, `pg_logical_emit_message(false, 'electric_heartbeat', '')`, sent through the admin connection pool and read back on Electric's own slot. Electric then asks Postgres for logical decoding messages when it starts replication, and any message it reads counts as stream activity, whoever wrote it.
+How often Electric writes a heartbeat into the WAL: a non-transactional logical decoding message, `pg_logical_emit_message(false, 'electric_heartbeat', '')`, sent through the admin connection pool. Electric does not ask Postgres for logical decoding messages, so the message itself is not sent to it, nor is any other login's. Once the walsender has decoded past the heartbeat, Postgres sends Electric a keepalive, and with this option set every keepalive Electric reads counts as stream activity.
 
-Set it together with `ELECTRIC_REPLICATION_IDLE_TIMEOUT` to turn the idle timeout into a stall check. A quiet database then never looks idle, because the heartbeat keeps arriving; a stream that stopped reading its socket still trips the timeout and reconnects on the next request. The interval must be at most half of the idle timeout.
+Set it together with `ELECTRIC_REPLICATION_IDLE_TIMEOUT` to turn the idle timeout into a stall check. A quiet database then never looks idle, because each heartbeat brings a keepalive; a stream that stopped reading its socket still trips the timeout and reconnects on the next request. The interval must be at most half of the idle timeout.
 
 Each heartbeat adds one small WAL record. Other logical replication clients receive it only if they enable logical decoding messages (`messages = 'true'`); verify that any other subscriber consuming logical messages ignores the `electric_heartbeat` prefix.
 
-Unset by default, meaning no heartbeat and no logical decoding messages requested. When set, it must be a time greater than zero.
+Unset by default, meaning no heartbeat, and only transactions count as stream activity. When set, it must be a time greater than zero.
 
 </EnvVarConfig>
 
@@ -307,6 +307,26 @@ before requesting a new shape for that table.
 Experimental cap on the rows a subset snapshot may return. Unset means there is no cap. Set a
 positive integer up to `9223372036854775806`. Requests with a higher `limit` return `400`. Requests
 without a `limit` return `400` if the result would exceed the cap.
+
+</EnvVarConfig>
+
+### ELECTRIC_SUBSET_STREAM_HOLD_TIME
+
+<EnvVarConfig
+    name="ELECTRIC_SUBSET_STREAM_HOLD_TIME"
+    defaultValue="5s"
+    example="30s">
+
+Added by this fork. Default: `5s`. How long a subset snapshot response may keep its database
+connection and transaction open while the client reads it. If the response is still being sent
+after that, Electric reads the remaining rows into memory, commits, returns the connection to the
+snapshot pool, and sends the rest from memory. The client gets the same response either way.
+
+The snapshot pool also serves initial snapshots, so a higher value lets slow clients keep
+connections from other requests for longer. A lower value releases them sooner and holds more rows
+in memory. Raise it if you serve subsets that take longer than this to download and memory is
+tighter than connections. Accepts `ms`, `s` and `min`, up to `4294967295ms`. A number without a unit
+is in milliseconds.
 
 </EnvVarConfig>
 
@@ -797,6 +817,30 @@ Default: `250000`. How many changes of one transaction a shape may hold in memor
 
 </EnvVarConfig>
 
+### ELECTRIC_SHAPE_LOG_MAX_BYTES
+
+<EnvVarConfig
+    name="ELECTRIC_SHAPE_LOG_MAX_BYTES"
+    defaultValue="unset"
+    example="67108864">
+
+Default: unset, no bound. How many bytes of log a shape may hold. A shape's log only grows, so a client that loads the shape from the start replays all of it. A shape whose log goes over the bound is reported, with a warning and the `electric.shape.log_bound_reached` event, and with `ELECTRIC_SHAPE_LOG_BOUND_MODE=enforce` it is removed, as after a truncate: its clients get a `409` and load a fresh snapshot. An inner shape of a subquery is only reported, since removing it removes the outer shapes, whose own logs the bound measures.
+
+The bound counts the log file the shape appends to. A compaction moves the older part of the log out of it, and with `ELECTRIC_SHARED_PAYLOAD_ARENA` on the file holds references, so the payloads they point at are not counted.
+
+</EnvVarConfig>
+
+### ELECTRIC_SHAPE_LOG_BOUND_MODE
+
+<EnvVarConfig
+    name="ELECTRIC_SHAPE_LOG_BOUND_MODE"
+    defaultValue="report"
+    example="enforce">
+
+Default: `report`. What happens to a shape whose log goes over `ELECTRIC_SHAPE_LOG_MAX_BYTES`: `report` only reports it, which shows which shapes a bound would remove before it removes any; `enforce` removes it. A shape kept over the bound is reported again on its first change after it was suspended or the service restarted, so count distinct shape handles, not reports.
+
+</EnvVarConfig>
+
 ## Performance switches
 
 Added by this fork. Each switch is off when unset (`false`, or `1` for numeric concurrency options), and with all of them off the replication pipeline behaves as upstream's does. CI runs the sync service test suite, the oracle tests and part of the integration tests with all of them on as well as off. They are experimental: their on-disk effects may change between releases.
@@ -834,7 +878,7 @@ Shapes opened while the arena is on, or while arena files remain on disk, are st
     defaultValue="1073741824"
     example="0">
 
-Default: `1073741824` (1 GiB). Used only with `ELECTRIC_SHARED_PAYLOAD_ARENA`. A boot reclaims the arena generations left by earlier boots only once they hold this many bytes, and under it removes only the empty ones. The reclaim scans the log directory of every stored shape before the stack goes active, which takes minutes with a large shape count. `0` reclaims at every boot.
+Default: `1073741824` (1 GiB). Used only with `ELECTRIC_SHARED_PAYLOAD_ARENA`. A boot reclaims the arena generations left by earlier boots only once the ones the last scan did not find referenced hold this many bytes, and under it removes only the empty ones. The reclaim scans the log directory of every stored shape before the stack goes active, which takes minutes with a large shape count. `0` reclaims at every boot. While the stack runs, a scan starts once generations every shape has flushed, and that no scan found referenced, hold this many bytes; the ones a scan found referenced are scanned again at most once an hour.
 
 </EnvVarConfig>
 
@@ -894,6 +938,41 @@ Default: `false`. Writes each transaction to a journal, `txn-journal` under the 
 - Turning it off is safe: a journal left by an earlier boot is still replayed.
 - Turning it back on after running with it off can stop the boot with an error that asks for the shapes to be resynced, when a journal from the earlier period is still on disk.
 - Upstream Electric never reads the journal. Turn the switch off and restart once on this fork before moving back to upstream.
+
+</EnvVarConfig>
+
+### ELECTRIC_JOURNAL_BACKLOG_MAX_BYTES
+
+<EnvVarConfig
+    name="ELECTRIC_JOURNAL_BACKLOG_MAX_BYTES"
+    defaultValue="0"
+    example="33554432">
+
+Experimental. With `ELECTRIC_ACK_AFTER_JOURNAL`, pause replication reads when the encoded frames waiting for dispatch reach this many bytes. Resume once the queue falls to half the limit or less and the row limit also permits it. The default `0` keeps only the existing row limit.
+
+A single frame can cross the threshold. In-flight changes, decoder buffers and heap overhead are outside this count. The `electric.postgres.replication.journal_backlog` telemetry event reports `bytes`, `rows`, `oldest_ms` and `paused_ms` on replication keepalives.
+
+</EnvVarConfig>
+
+### ELECTRIC_CLEAN_RESTART
+
+<EnvVarConfig
+    name="ELECTRIC_CLEAN_RESTART"
+    defaultValue="false"
+    example="true">
+
+Experimental. With `ELECTRIC_ACK_AFTER_JOURNAL`, a graceful shutdown can replace a drained journal with a single durable boundary once the consumers have persisted all its commits. The next boot can serve read-only requests before replay finishes only if the existing slot matches that boundary and Electric has verified database and timeline continuity. An outstanding transaction, an incomplete checkpoint or a required purge keeps the normal recovery checks.
+
+</EnvVarConfig>
+
+### ELECTRIC_MULTIPLEX_DEADLINE_BATCH_SIZE
+
+<EnvVarConfig
+    name="ELECTRIC_MULTIPLEX_DEADLINE_BATCH_SIZE"
+    defaultValue="0"
+    example="128">
+
+Experimental. Limits the number of expired watches a multiplex WebSocket processes in one callback. The socket can handle changes and cancellations between batches. The default `0` processes all due watches together. New connections pick up the setting.
 
 </EnvVarConfig>
 
@@ -964,7 +1043,7 @@ Debug tracing by printing spans to stdout, without batching.
     defaultValue="false"
     example="true">
 
-Default: `false`. Set to `true` to replace query strings, predicates, bind parameters and subset values in traces with presence and byte-size attributes. String sizes are measured in bytes. The size of a decoded map, list or other non-string value is its Erlang external term size. Request URLs in traces and Sentry omit the query string. Request process labels and debug logs show the query string size. Request exceptions retain their type in traces and Sentry. The Sentry request context drops the `Referer`, `X-Forwarded-Uri`, `X-Original-Uri`, `X-Original-Url` and `X-Rewrite-Url` headers, in addition to the ones Sentry already scrubs. Any other header is kept. Logs and crash reports outside the request, snapshot and streaming paths are not redacted, for example those of a failed move-in query or of a catalog write that exhausts its retries. With the option unset, the service uses its existing credential redaction.
+Default: `false`. Set to `true` to replace query strings, predicates, bind parameters and subset values in traces with presence and byte-size attributes. String sizes are measured in bytes. The size of a decoded map, list or other non-string value is its Erlang external term size. Request URLs in traces and Sentry omit the query string. Request process labels and debug logs show the query string size. Request exceptions retain their type in traces and Sentry. A printed shape, in a log, crash report or Sentry event, shows its where clause as a byte size. The Sentry request context drops the `Referer`, `X-Forwarded-Uri`, `X-Original-Uri`, `X-Original-Url` and `X-Rewrite-Url` headers, in addition to the ones Sentry already scrubs. Any other header is kept. Logs and crash reports outside the request, snapshot and streaming paths are not redacted, for example those of a failed move-in query or of a catalog write that exhausts its retries. With the option unset, the service uses its existing credential redaction.
 
 </EnvVarConfig>
 
@@ -1036,6 +1115,8 @@ Enable sending telemetry data to a StatsD reporting endpoint.
 Set a [Sentry](https://sentry.io) DSN to enable error tracking via the Sentry Elixir SDK. When configured, Electric will automatically capture errors and report them to your Sentry project.
 
 This requires Electric to be built with telemetry enabled (which is the case for the official Docker images).
+
+Events carry only the `application`, `mfa`, `file`, `line`, `pid`, `request_id`, `stack_id`, `shape_handle`, `pool_role` and `is_connection_process?` logger metadata. Credentials in the request query string, its parameters and the `Referer`, `X-Forwarded-Uri`, `X-Original-Uri`, `X-Original-Url` and `X-Rewrite-Url` headers are replaced with `[REDACTED]`.
 
 </EnvVarConfig>
 

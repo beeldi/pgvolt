@@ -143,6 +143,8 @@ defmodule Electric.Replication.PostgresInterop.Casting do
     datetime
   end
 
+  @like_step_budget 1_000_000
+
   @doc """
   LIKE function from SQL. Case sensitive by default.
 
@@ -176,7 +178,9 @@ defmodule Electric.Replication.PostgresInterop.Casting do
 
       {:wildcard, prefix, middles, suffix} ->
         with {:ok, rest} <- match_segment_prefix(text, prefix, ignore_case?),
-             {:ok, rest} <- match_middle_segments(rest, middles, ignore_case?) do
+             folded = if(ignore_case? and middles != [], do: ascii_downcase_bytes(rest)),
+             steps = byte_size(rest) + @like_step_budget,
+             {:ok, rest} <- match_middle_segments(rest, middles, ignore_case?, folded, steps) do
           match_segment_suffix?(rest, suffix, ignore_case?)
         else
           :nomatch -> false
@@ -351,20 +355,26 @@ defmodule Electric.Replication.PostgresInterop.Casting do
     end
   end
 
-  defp match_middle_segments(rest, [], _ignore_case?), do: {:ok, rest}
+  defp match_middle_segments(rest, [], _ignore_case?, _folded, _steps), do: {:ok, rest}
 
-  defp match_middle_segments(rest, [segment | tail], ignore_case?) do
-    case find_segment_earliest(rest, segment, ignore_case?) do
-      {:ok, next_rest} -> match_middle_segments(next_rest, tail, ignore_case?)
-      :nomatch -> :nomatch
+  defp match_middle_segments(rest, [segment | tail], ignore_case?, folded, steps) do
+    case find_segment_earliest(rest, segment, ignore_case?, folded, steps) do
+      {:ok, next_rest} ->
+        match_middle_segments(next_rest, tail, ignore_case?, folded, steps)
+
+      {:ok, next_rest, steps} ->
+        match_middle_segments(next_rest, tail, ignore_case?, folded, steps)
+
+      :nomatch ->
+        :nomatch
     end
   end
 
-  defp find_segment_earliest(text, {[{:skip, n}], _len}, _ignore_case?) do
+  defp find_segment_earliest(text, {[{:skip, n}], _len}, _ignore_case?, _folded, _steps) do
     drop_codepoints(text, n)
   end
 
-  defp find_segment_earliest(text, {[{:bin, bin}], _len}, false) do
+  defp find_segment_earliest(text, {[{:bin, bin}], _len}, false, _folded, _steps) do
     case :binary.match(text, bin) do
       {pos, len} ->
         after_pos = pos + len
@@ -375,19 +385,25 @@ defmodule Electric.Replication.PostgresInterop.Casting do
     end
   end
 
-  defp find_segment_earliest(text, {[{:bin, bin} | rest_tokens], _len}, false) do
-    find_anchored_binary(text, bin, rest_tokens, 0)
+  defp find_segment_earliest(text, {[{:bin, bin} | rest_tokens], _len}, false, _folded, steps) do
+    find_anchored_binary(text, bin, rest_tokens, 0, steps)
   end
 
-  defp find_segment_earliest(text, {[{:skip, n}, {:bin, bin} | rest_tokens], _len}, false) do
+  defp find_segment_earliest(
+         text,
+         {[{:skip, n}, {:bin, bin} | rest_tokens], _len},
+         false,
+         _folded,
+         steps
+       ) do
     case drop_codepoints(text, n) do
-      {:ok, after_skip} -> find_anchored_binary(after_skip, bin, rest_tokens, 0)
+      {:ok, after_skip} -> find_anchored_binary(after_skip, bin, rest_tokens, 0, steps)
       :nomatch -> :nomatch
     end
   end
 
-  defp find_segment_earliest(text, {[{:ci_bin, lower_bin}], _len}, true) do
-    case :binary.match(ascii_downcase_bytes(text), lower_bin) do
+  defp find_segment_earliest(text, {[{:ci_bin, lower_bin}], _len}, true, folded, _steps) do
+    case :binary.match(folded_suffix(folded, text), lower_bin) do
       {pos, len} ->
         after_pos = pos + len
         {:ok, binary_part(text, after_pos, byte_size(text) - after_pos)}
@@ -397,19 +413,32 @@ defmodule Electric.Replication.PostgresInterop.Casting do
     end
   end
 
-  defp find_segment_earliest(text, {[{:ci_bin, lower_bin} | rest_tokens], _len}, true) do
-    find_anchored_ci_binary(text, ascii_downcase_bytes(text), lower_bin, rest_tokens, 0)
+  defp find_segment_earliest(
+         text,
+         {[{:ci_bin, lower_bin} | rest_tokens], _len},
+         true,
+         folded,
+         steps
+       ) do
+    find_anchored_ci_binary(text, folded_suffix(folded, text), lower_bin, rest_tokens, 0, steps)
   end
 
-  defp find_segment_earliest(text, {[{:skip, n}, {:ci_bin, lower_bin} | rest_tokens], _len}, true) do
+  defp find_segment_earliest(
+         text,
+         {[{:skip, n}, {:ci_bin, lower_bin} | rest_tokens], _len},
+         true,
+         folded,
+         steps
+       ) do
     case drop_codepoints(text, n) do
       {:ok, after_skip} ->
         find_anchored_ci_binary(
           after_skip,
-          ascii_downcase_bytes(after_skip),
+          folded_suffix(folded, after_skip),
           lower_bin,
           rest_tokens,
-          0
+          0,
+          steps
         )
 
       :nomatch ->
@@ -417,11 +446,15 @@ defmodule Electric.Replication.PostgresInterop.Casting do
     end
   end
 
-  defp find_segment_earliest(text, {tokens, _len}, ignore_case?) do
-    scan_codepoints_for_tokens(text, tokens, ignore_case?)
+  defp find_segment_earliest(text, {tokens, _len}, ignore_case?, _folded, steps) do
+    scan_codepoints_for_tokens(text, tokens, ignore_case?, steps)
   end
 
-  defp find_anchored_binary(text, bin, rest_tokens, start) do
+  # Every remainder is a suffix of the text `folded` was made from, and folding keeps byte offsets.
+  defp folded_suffix(folded, text),
+    do: binary_part(folded, byte_size(folded) - byte_size(text), byte_size(text))
+
+  defp find_anchored_binary(text, bin, rest_tokens, start, steps) do
     text_size = byte_size(text)
 
     if start + byte_size(bin) > text_size do
@@ -432,9 +465,9 @@ defmodule Electric.Replication.PostgresInterop.Casting do
           after_pos = pos + len
           tail = binary_part(text, after_pos, text_size - after_pos)
 
-          case match_tokens_prefix(tail, rest_tokens, false) do
-            {:ok, remaining} -> {:ok, remaining}
-            :nomatch -> find_anchored_binary(text, bin, rest_tokens, pos + 1)
+          case walk_tokens(tail, rest_tokens, false, steps) do
+            {:ok, remaining, steps} -> {:ok, remaining, steps}
+            {:nomatch, steps} -> find_anchored_binary(text, bin, rest_tokens, pos + 1, steps)
           end
 
         :nomatch ->
@@ -443,7 +476,7 @@ defmodule Electric.Replication.PostgresInterop.Casting do
     end
   end
 
-  defp find_anchored_ci_binary(text, lowered_text, lower_bin, rest_tokens, start) do
+  defp find_anchored_ci_binary(text, lowered_text, lower_bin, rest_tokens, start, steps) do
     text_size = byte_size(text)
 
     if start + byte_size(lower_bin) > text_size do
@@ -454,12 +487,12 @@ defmodule Electric.Replication.PostgresInterop.Casting do
           after_pos = pos + len
           tail = binary_part(text, after_pos, text_size - after_pos)
 
-          case match_tokens_prefix(tail, rest_tokens, true) do
-            {:ok, remaining} ->
-              {:ok, remaining}
+          case walk_tokens(tail, rest_tokens, true, steps) do
+            {:ok, remaining, steps} ->
+              {:ok, remaining, steps}
 
-            :nomatch ->
-              find_anchored_ci_binary(text, lowered_text, lower_bin, rest_tokens, pos + 1)
+            {:nomatch, steps} ->
+              find_anchored_ci_binary(text, lowered_text, lower_bin, rest_tokens, pos + 1, steps)
           end
 
         :nomatch ->
@@ -468,18 +501,37 @@ defmodule Electric.Replication.PostgresInterop.Casting do
     end
   end
 
-  defp scan_codepoints_for_tokens(text, tokens, ignore_case?) do
-    case match_tokens_prefix(text, tokens, ignore_case?) do
-      {:ok, remaining} ->
-        {:ok, remaining}
+  defp scan_codepoints_for_tokens(text, tokens, ignore_case?, steps) do
+    case walk_tokens(text, tokens, ignore_case?, steps) do
+      {:ok, remaining, steps} ->
+        {:ok, remaining, steps}
 
-      :nomatch ->
+      {:nomatch, steps} ->
         case text do
-          <<_cp::utf8, next::binary>> -> scan_codepoints_for_tokens(next, tokens, ignore_case?)
-          <<>> -> :nomatch
+          <<_cp::utf8, next::binary>> ->
+            scan_codepoints_for_tokens(next, tokens, ignore_case?, steps)
+
+          <<>> ->
+            :nomatch
         end
     end
   end
+
+  defp walk_tokens(_text, _tokens, _ignore_case?, steps) when steps < 0,
+    do: raise(ArgumentError, "the LIKE pattern takes too many steps to match this text")
+
+  defp walk_tokens(text, [], _ignore_case?, steps), do: {:ok, text, steps}
+
+  defp walk_tokens(text, [token | tokens], ignore_case?, steps) do
+    case match_tokens_prefix(text, [token], ignore_case?) do
+      {:ok, rest} -> walk_tokens(rest, tokens, ignore_case?, steps - token_steps(token))
+      :nomatch -> {:nomatch, steps - token_steps(token)}
+    end
+  end
+
+  defp token_steps({:skip, n}), do: n
+  defp token_steps({:ci_cp, _}), do: 1
+  defp token_steps({_, bin}), do: byte_size(bin)
 
   defp match_segment_suffix?(_text, {[], 0}, _ignore_case?), do: true
 
@@ -577,6 +629,24 @@ defmodule Electric.Replication.PostgresInterop.Casting do
   def pg_or(true, nil), do: true
   def pg_or(_, nil), do: nil
   def pg_or(a, b), do: Kernel.or(a, b)
+
+  @doc """
+  Orders two rows given whether their first pair is equal, how that pair orders,
+  and how the pairs after it do.
+
+  ## Examples
+
+      iex> row_order(true, false, true)
+      true
+
+      iex> row_order(false, true, false)
+      true
+
+      iex> row_order(nil, nil, true)
+      nil
+  """
+  @spec row_order(boolean() | nil, boolean() | nil, boolean() | nil) :: boolean() | nil
+  def row_order(equal, first, rest), do: if(equal, do: rest, else: first)
 
   @doc """
   The Postgres AND operator, which has some specific behaviour when

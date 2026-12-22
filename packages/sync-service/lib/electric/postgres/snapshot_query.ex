@@ -68,16 +68,20 @@ defmodule Electric.Postgres.SnapshotQuery do
 
           # Combine BEGIN + isolation level + READ ONLY into a single simple-query round trip
           # instead of Postgrex.transaction's bare BEGIN followed by SET TRANSACTION.
-          query!(ctx, @begin_readonly_txn_query,
-            span_name: "shape_snapshot.start_readonly_txn",
-            query_type: :text
-          )
+          retryable_setup!(fn ->
+            query!(ctx, @begin_readonly_txn_query,
+              span_name: "shape_snapshot.start_readonly_txn",
+              query_type: :text
+            )
+          end)
 
           try do
             # The display settings ride along in the snapshot query instead of one SET each:
             # every shape snapshot pays these round trips before its first row.
             [%{rows: [[pg_snapshot, lsn | _settings]]}] =
-              query!(ctx, @snapshot_info_query, span_name: "shape_snapshot.get_pg_snapshot")
+              retryable_setup!(fn ->
+                query!(ctx, @snapshot_info_query, span_name: "shape_snapshot.get_pg_snapshot")
+              end)
 
             snapshot_info_fn.(shape_handle, pg_snapshot, lsn)
 
@@ -112,15 +116,26 @@ defmodule Electric.Postgres.SnapshotQuery do
       raise SnapshotError.connection_not_available()
   end
 
+  # Retry a stale pooled connection only during setup. Once snapshot_info_fn runs,
+  # a second transaction would publish another snapshot and could duplicate rows.
   defp run_readonly_transaction(pool, fun, retries \\ 1) do
     DBConnection.run(pool, fun, timeout: :infinity)
-  rescue
-    e in DBConnection.ConnectionError ->
-      if e.reason == :closed and retries > 0 do
+  catch
+    :throw, {:snapshot_setup_closed, error, stacktrace} ->
+      if retries > 0 do
         run_readonly_transaction(pool, fun, retries - 1)
       else
-        reraise e, __STACKTRACE__
+        reraise error, stacktrace
       end
+  end
+
+  defp retryable_setup!(fun) do
+    fun.()
+  rescue
+    e in DBConnection.ConnectionError ->
+      if e.reason == :closed,
+        do: throw({:snapshot_setup_closed, e, __STACKTRACE__}),
+        else: reraise(e, __STACKTRACE__)
   end
 
   defp safe_rollback(conn) do
@@ -166,7 +181,10 @@ defmodule Electric.Postgres.SnapshotQuery do
     if probe_limit do
       execute_probed_subset(pool, stack_id, shape_handle, shape, subset, headers, mark, max_rows)
     else
-      execute_streamed_subset(pool, stack_id, shape_handle, shape, subset, headers, mark)
+      hold_ms =
+        Map.get(opts, :subset_stream_hold_ms, Electric.Config.default(:subset_stream_hold_ms))
+
+      execute_streamed_subset(pool, stack_id, shape_handle, shape, subset, headers, mark, hold_ms)
     end
   end
 
@@ -209,14 +227,24 @@ defmodule Electric.Postgres.SnapshotQuery do
     end
   rescue
     e in Querying.QueryError ->
-      {:error, {:where, e.message}}
+      {:error, {e.field, e.message}}
   end
 
   # Pull-based cursor streaming: a linked worker holds the REPEATABLE READ transaction and
-  # Postgrex portal open while yielding one cursor batch at a time on demand. Prefetching the
-  # first batch before returning keeps metadata available and surfaces first-fetch query errors
-  # (such as invalid enum literals) before HTTP 200 headers are committed.
-  defp execute_streamed_subset(pool, stack_id, shape_handle, shape, subset, headers, mark) do
+  # Postgrex portal open while yielding one cursor batch at a time on demand, for at most
+  # `hold_ms`; past it, the worker reads the rest into memory and releases the connection.
+  # Prefetching the first batch before returning keeps metadata available and surfaces first-fetch
+  # query errors (such as invalid enum literals) before HTTP 200 headers are committed.
+  defp execute_streamed_subset(
+         pool,
+         stack_id,
+         shape_handle,
+         shape,
+         subset,
+         headers,
+         mark,
+         hold_ms
+       ) do
     caller = self()
     callers = Process.get(:"$callers") || []
     otel_ctx = OpenTelemetry.get_current_context()
@@ -239,20 +267,25 @@ defmodule Electric.Postgres.SnapshotQuery do
             shape,
             subset,
             headers,
-            mark
+            mark,
+            hold_ms
           )
         rescue
           e in Postgrex.Error ->
             case e.postgres do
-              %{code: :invalid_text_representation, message: message} ->
-                send(caller, {ref, {:query_error, message}})
+              %{code: :invalid_text_representation} ->
+                send(
+                  caller,
+                  {ref,
+                   {:query_error, {:where, "a cast in the subset where failed on a row value"}}}
+                )
 
               _ ->
                 send(caller, {ref, {:raise, e, __STACKTRACE__}})
             end
 
           e in Querying.QueryError ->
-            send(caller, {ref, {:query_error, e.message}})
+            send(caller, {ref, {:query_error, {e.field, e.message}}})
 
           e ->
             send(caller, {ref, {:raise, e, __STACKTRACE__}})
@@ -274,9 +307,9 @@ defmodule Electric.Postgres.SnapshotQuery do
       {^ref, :ready, metadata, first_batch} ->
         {:ok, {metadata, build_subset_stream(worker, monitor_ref, ref, first_batch)}}
 
-      {^ref, {:query_error, message}} ->
+      {^ref, {:query_error, error}} ->
         await_worker_down(worker, monitor_ref, ref)
-        {:error, {:where, message}}
+        {:error, error}
 
       {^ref, {:error, error}} ->
         await_worker_down(worker, monitor_ref, ref)
@@ -306,7 +339,8 @@ defmodule Electric.Postgres.SnapshotQuery do
          shape,
          subset,
          headers,
-         mark
+         mark,
+         hold_ms
        ) do
     result =
       execute_for_shape(pool, shape_handle, shape,
@@ -314,6 +348,7 @@ defmodule Electric.Postgres.SnapshotQuery do
         query_fn: fn conn, pg_snapshot, lsn ->
           metadata = make_subset_metadata(pg_snapshot, lsn, mark)
           start_time = System.monotonic_time(:microsecond)
+          deadline = System.monotonic_time(:millisecond) + hold_ms
 
           pg_stream =
             Querying.query_subset_stream(conn, stack_id, shape_handle, shape, subset, headers)
@@ -343,6 +378,24 @@ defmodule Electric.Postgres.SnapshotQuery do
 
                   {:DOWN, ^caller_mon, :process, ^caller, _} ->
                     {:halt, {:halted, true, bytes, rows}}
+                after
+                  max(deadline - System.monotonic_time(:millisecond), 0) ->
+                    {:cont, {{:buffered, []}, true, bytes, rows}}
+                end
+
+              %Postgrex.Result{rows: batch_rows}, {{:buffered, batches}, true, bytes, rows} ->
+                {batch_bytes, batch_count} = measure_batch(batch_rows)
+                bytes = bytes + batch_bytes
+                rows = rows + batch_count
+
+                receive do
+                  {^ref, :halt} ->
+                    {:halt, {:halted, true, bytes, rows}}
+
+                  {:DOWN, ^caller_mon, :process, ^caller, _} ->
+                    {:halt, {:halted, true, bytes, rows}}
+                after
+                  0 -> {:cont, {{:buffered, [batch_rows | batches]}, true, bytes, rows}}
                 end
             end)
 
@@ -359,15 +412,39 @@ defmodule Electric.Postgres.SnapshotQuery do
               :ok
           end
 
-          :ok
+          case status do
+            {:buffered, batches} -> {:buffered, Enum.reverse(batches)}
+            _ -> :ok
+          end
         end,
         stack_id: stack_id,
         query_reason: "subset_query"
       )
 
     case result do
+      {:ok, {:buffered, batches}} -> serve_buffered_batches(caller, caller_mon, ref, batches)
       {:ok, :ok} -> :ok
       {:error, error} -> send(caller, {ref, {:error, error}})
+    end
+  end
+
+  defp serve_buffered_batches(caller, caller_mon, ref, batches) do
+    receive do
+      {^ref, :next} ->
+        case batches do
+          [batch | rest] ->
+            send(caller, {ref, :batch, batch})
+            serve_buffered_batches(caller, caller_mon, ref, rest)
+
+          [] ->
+            send(caller, {ref, :done})
+        end
+
+      {^ref, :halt} ->
+        :ok
+
+      {:DOWN, ^caller_mon, :process, ^caller, _} ->
+        :ok
     end
   end
 
@@ -388,8 +465,8 @@ defmodule Electric.Postgres.SnapshotQuery do
             {^ref, :done} ->
               {:halt, :done}
 
-            {^ref, {:query_error, message}} ->
-              raise Querying.QueryError, message: message
+            {^ref, {:query_error, {field, message}}} ->
+              raise Querying.QueryError, message: message, field: field
 
             {^ref, {:error, error}} ->
               raise RuntimeError, message: "Subset query failed: #{inspect(error)}"

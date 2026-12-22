@@ -66,6 +66,7 @@ defmodule Electric.Replication.ShapeLogCollector.AffectedColumns do
   # NOT NULL alone does not start a shape over.
   @compared_fields [
     :pk_position,
+    :generated_from,
     :deterministic_collation,
     :collation_byte_order
   ]
@@ -74,8 +75,8 @@ defmodule Electric.Replication.ShapeLogCollector.AffectedColumns do
   The names of the columns that differ between two readings of a table by the inspector, or that
   only one of them has.
 
-  They differ by type, place in the primary key or collation. A relation message carries the
-  type only.
+  They differ by type, place in the primary key, collation or the columns they are generated from.
+  A relation message carries the type only.
   """
   @spec changed_columns([Inspector.column_info()], [Inspector.column_info()]) :: [String.t()]
   def changed_columns(known_columns, columns) do

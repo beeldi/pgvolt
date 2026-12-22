@@ -39,6 +39,7 @@ defmodule Electric.Shapes.Api.Response do
   defstruct [
     :handle,
     :offset,
+    :log_head,
     :shape_definition,
     :known_error,
     :retry_after,
@@ -60,6 +61,7 @@ defmodule Electric.Shapes.Api.Response do
           api: Api.t(),
           handle: nil | shape_handle(),
           offset: nil | Electric.Replication.LogOffset.t(),
+          log_head: nil | Electric.Replication.LogOffset.t(),
           shape_definition: nil | Shape.t(),
           chunked: boolean(),
           params: Api.Params.t(),
@@ -287,10 +289,20 @@ defmodule Electric.Shapes.Api.Response do
     |> put_up_to_date_header(response)
     |> put_has_data_header(response)
     |> put_offset_header(response)
+    |> put_log_head(response)
     |> put_known_error_header(response)
     |> put_retry_after_header(response)
     |> put_sse_headers(response)
   end
+
+  defp put_log_head(conn, %__MODULE__{status: 200, log_head: head}) when not is_nil(head) do
+    conn
+    |> Plug.Conn.put_resp_header("electric-log-head", to_string(head))
+    |> Plug.Conn.delete_resp_header("etag")
+    |> Electric.Plug.BodyShapeRequest.put_no_store_headers()
+  end
+
+  defp put_log_head(conn, _), do: conn
 
   defp put_subset_cache_headers(
          %Plug.Conn{assigns: %{body_shape_request?: true}} = conn,

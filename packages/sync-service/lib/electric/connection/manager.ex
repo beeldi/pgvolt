@@ -531,10 +531,10 @@ defmodule Electric.Connection.Manager do
     # wrote, unchanged, and must keep it too. A slot that owes a purge never gets here, as its
     # check owes the purge of a missing record.
     state = if initializing?, do: %{state | purge_all_shapes?: false}, else: state
+    purge_required? = timeline_changed? or (state.purge_all_shapes? and not initializing?)
 
     {purged, state} =
-      if stored == :ok and
-           (timeline_changed? or (state.purge_all_shapes? and not initializing?)) do
+      if stored == :ok and purge_required? do
         # Reset the Shape Subsystem:
 
         # Stop the shapes supervisor if it's running before resetting storage
@@ -609,6 +609,15 @@ defmodule Electric.Connection.Manager do
     case purged do
       :ok ->
         :ok = reopen_closed_shapes(state)
+
+        # A slot on a different source can have the same numeric position.
+        # Release only this connection's checkpoint after proving continuity.
+        if not purge_required? and timeline_check in [:ok, :timeline_continued] and
+             Electric.Config.get_env(:clean_restart) do
+          :ok =
+            StatusMonitor.confirm_journal_checkpoint(state.stack_id, state.replication_client_pid)
+        end
+
         handle_continue({:start_shapes_supervisor, timeline_changed?}, state)
 
       error ->
@@ -968,9 +977,14 @@ defmodule Electric.Connection.Manager do
     # The slot record already carries the decision across a stack restart. Where the timeline
     # is readable, record the purge there too. Otherwise the check decides from its own read:
     # even a record that reads as missing here can be present by the check. A first-ever boot
-    # keeps the catalog when the check finds no previous timeline.
+    # keeps the catalog when the check finds no previous timeline. Serving closes before either
+    # record, as it does before every write of an owed purge.
     slot_owes_purge? = Electric.Timeline.load_timeline(state.timeline_opts) != nil
-    if slot_owes_purge?, do: :ok = StatusMonitor.owe_new_slot_purge(state.stack_id, true)
+
+    if slot_owes_purge? do
+      :ok = close_shapes_for_purge(state)
+      :ok = StatusMonitor.owe_new_slot_purge(state.stack_id, true)
+    end
 
     if slot_recreated_after_prior_timeline?(state) do
       Electric.Timeline.store_irrecoverable_timeline(
@@ -1129,7 +1143,12 @@ defmodule Electric.Connection.Manager do
     # writes are drained while the lock is held, as far as the drain's window allows. On a stop,
     # the shape subsystem has stopped by now; a shape cleanup task still running can queue a
     # removal after the drain.
-    if holds_replication_lock?(state), do: drain_shape_catalog(state.stack_id)
+    if holds_replication_lock?(state) and drain_shape_catalog(state.stack_id) == :ok and
+         reason in [:normal, :shutdown] and not state.drop_slot_requested and
+         Electric.Config.get_env(:clean_restart) do
+      # Sent before the exit signal from the same process, under the same shutdown deadline.
+      send(replication_client_pid, {:checkpoint_and_stop, self()})
+    end
 
     # drop publication before replication client so that we ensure anyone
     # acquiring the lock next will recreate the replication slot
@@ -1195,16 +1214,20 @@ defmodule Electric.Connection.Manager do
           "Releasing the replication lock with shape catalog writes still queued: " <>
             inspect(reason)
         )
+
+        :error
     end
   catch
     :exit, {:noproc, _} ->
-      :ok
+      :error
 
     kind, reason ->
       Logger.warning(
         "Releasing the replication lock without committing the queued shape catalog writes: " <>
           Exception.format_banner(kind, reason)
       )
+
+      :error
   end
 
   defp shutdown_child(pid, reason, timeout \\ 5000)

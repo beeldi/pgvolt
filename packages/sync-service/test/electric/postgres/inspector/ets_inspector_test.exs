@@ -448,6 +448,24 @@ defmodule Electric.Postgres.Inspector.EtsInspectorTest do
       assert {:ok, [%{name: "foo", type_kind: :domain, type: "foo_domain"}]} =
                EtsInspector.load_column_info(oid, opts)
     end
+
+    @tag with_sql: [
+           ~S{CREATE TABLE employees (id INT PRIMARY KEY, title JSONB, salary INT, "title_EN" TEXT GENERATED ALWAYS AS (title ->> 'EN') STORED, title_pay TEXT GENERATED ALWAYS AS (salary::text || title::text) STORED, title_fixed TEXT GENERATED ALWAYS AS ('x') STORED, title_twice TEXT GENERATED ALWAYS AS ((title ->> 'EN') || (title ->> 'FR')) STORED)}
+         ]
+    test "names the columns a generated column is computed from", %{opts: opts} do
+      assert {:ok, {oid, _}} = EtsInspector.load_relation_oid({"public", "employees"}, opts)
+
+      assert {:ok,
+              [
+                %{name: "id", generated_from: nil},
+                %{name: "title", generated_from: nil},
+                %{name: "salary", generated_from: nil},
+                %{name: "title_EN", generated_from: ["title"]},
+                %{name: "title_pay", generated_from: ["salary", "title"]},
+                %{name: "title_fixed", generated_from: []},
+                %{name: "title_twice", generated_from: ["title"]}
+              ]} = EtsInspector.load_column_info(oid, opts)
+    end
   end
 
   describe "load_supported_features/1" do
@@ -605,7 +623,12 @@ defmodule Electric.Postgres.Inspector.EtsInspectorTest do
       opts =
         restart_with_cached_columns(
           ctx,
-          [:deterministic_collation, :collation_byte_order, :default_collation_byte_order]
+          [
+            :deterministic_collation,
+            :collation_byte_order,
+            :default_collation_byte_order,
+            :generated_from
+          ]
         )
 
       assert {:ok, []} = EtsInspector.list_relations_with_stale_cache(opts)
@@ -642,6 +665,7 @@ defmodule Electric.Postgres.Inspector.EtsInspectorTest do
           :default_collation_byte_order,
           :deterministic_collation,
           :formatted_type,
+          :generated_from,
           :is_generated,
           :name,
           :not_null,

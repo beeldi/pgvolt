@@ -75,6 +75,9 @@ defmodule Electric.Replication.ShapeLogCollector do
   @stall_check_interval 10_000
   @stall_check_interval_floor 1_000
 
+  # Arena generations an online pass found referenced are scanned again at most this often.
+  @arena_rescan_interval_ms :timer.hours(1)
+
   @max_router_shards 255
 
   # A journal replay that loses Postgres retries at this pace, and says it is still waiting
@@ -386,7 +389,15 @@ defmodule Electric.Replication.ShapeLogCollector do
     if journal_replay_gens == [] do
       LsnTracker.clear_journal_replay_pending(stack_id)
     else
-      Electric.StatusMonitor.hold_shape_serving_for_journal_replay(stack_id)
+      # Connection setup checked the slot under the lock. Recheck the files here:
+      # the writer may already have opened another generation. Keep the replay and
+      # seen-WAL guards even when the only frame holds no shape data.
+      unless ack_after_journal? and Electric.Config.get_env(:clean_restart) and
+               Electric.StatusMonitor.journal_replay(stack_id) == :settled and
+               TxnJournal.checkpoint?(txn_journal_base, journal_replay_gens, :reclaimed) do
+        Electric.StatusMonitor.hold_shape_serving_for_journal_replay(stack_id)
+      end
+
       LsnTracker.mark_journal_replay_pending(stack_id)
       LsnTracker.reset_last_broadcast_lsn(stack_id)
     end
@@ -476,6 +487,8 @@ defmodule Electric.Replication.ShapeLogCollector do
         arena_base_path: arena_base_path,
         arena_reclaim_min_bytes: arena_reclaim_min_bytes,
         closed_arena_gens: [],
+        arena_pinned_gens: MapSet.new(),
+        arena_scanned_at: nil,
         arena_reclaim_task: nil,
         ack_after_journal?: ack_after_journal?,
         txn_journal_base: txn_journal_base,
@@ -638,16 +651,22 @@ defmodule Electric.Replication.ShapeLogCollector do
   #
   # The scan lists the log directory of every stored shape, and that is a disk read per shape on a
   # cold volume: minutes of a restart with a large shape count, often with little to reclaim.
-  # No writer is open yet, so every generation on disk was left by an earlier boot and their
-  # size is the most the scan could give back. Below `min_bytes` the boot keeps them and prunes the
-  # empty ones.
+  # No writer is open yet, so every generation on disk was left by an earlier boot, and the ones
+  # the last scan did not find referenced as they are now hold the most a scan could give back.
+  # Below `min_bytes` the boot keeps them and prunes the empty ones.
   defp reclaim_arena_generations(base_path, min_bytes) do
-    case PayloadArena.stored_bytes(base_path) do
+    bytes =
+      if min_bytes == 0,
+        do: PayloadArena.stored_bytes(base_path),
+        else: PayloadArena.unexamined_bytes(base_path)
+
+    case bytes do
       bytes when bytes == 0 or bytes < min_bytes ->
         if bytes > 0 do
           Logger.notice(
-            "Arena generation reclaim left for a later boot: #{bytes} bytes held by earlier " <>
-              "generations, under the #{min_bytes} bytes that warrant a scan of every shape log"
+            "Arena generation reclaim left for a later boot: #{bytes} bytes in generations no " <>
+              "scan found referenced, under the #{min_bytes} bytes that warrant a scan of every " <>
+              "shape log"
           )
         end
 
@@ -656,6 +675,7 @@ defmodule Electric.Replication.ShapeLogCollector do
       _bytes ->
         keep = Electric.ShapeCache.PureFileStorage.referenced_arena_generations(base_path)
         PayloadArena.reclaim_generations!(base_path, keep)
+        PayloadArena.record_referenced(base_path, keep)
     end
   rescue
     error ->
@@ -1304,7 +1324,7 @@ defmodule Electric.Replication.ShapeLogCollector do
   end
 
   def handle_info(
-        {:arena_reclaim_done, task_ref, reclaimed},
+        {:arena_reclaim_done, task_ref, scanned, reclaimed},
         %{arena_reclaim_task: {task_ref, monitor_ref}} = state
       ) do
     Process.demonitor(monitor_ref, [:flush])
@@ -1312,7 +1332,13 @@ defmodule Electric.Replication.ShapeLogCollector do
     closed =
       Enum.reject(state.closed_arena_gens, fn {gen, _lsn} -> MapSet.member?(reclaimed, gen) end)
 
-    {:noreply, %{state | closed_arena_gens: closed, arena_reclaim_task: nil}}
+    {:noreply,
+     %{
+       state
+       | closed_arena_gens: closed,
+         arena_pinned_gens: MapSet.difference(scanned, reclaimed),
+         arena_reclaim_task: nil
+     }}
   end
 
   def handle_info(
@@ -2862,9 +2888,7 @@ defmodule Electric.Replication.ShapeLogCollector do
     if eligible == [] do
       state
     else
-      bytes = PayloadArena.stored_bytes(state.arena_base_path, eligible)
-
-      if bytes >= state.arena_reclaim_min_bytes do
+      if arena_scan_due?(state, eligible) do
         base_path = state.arena_base_path
         eligible_set = MapSet.new(eligible)
 
@@ -2890,8 +2914,9 @@ defmodule Electric.Replication.ShapeLogCollector do
                 only: eligible_set
               )
 
+              PayloadArena.record_referenced(base_path, keep)
               reclaimed = MapSet.difference(eligible_set, MapSet.union(keep, active_gens))
-              send(collector, {:arena_reclaim_done, task_ref, reclaimed})
+              send(collector, {:arena_reclaim_done, task_ref, eligible_set, reclaimed})
             rescue
               error ->
                 Logger.warning("Online arena generation reclaim skipped: #{inspect(error)}")
@@ -2899,10 +2924,28 @@ defmodule Electric.Replication.ShapeLogCollector do
           end)
 
         monitor_ref = Process.monitor(pid, tag: :arena_reclaim_down)
-        %{state | arena_reclaim_task: {task_ref, monitor_ref}}
+        %{state | arena_reclaim_task: {task_ref, monitor_ref}, arena_scanned_at: now_ms()}
       else
         state
       end
+    end
+  end
+
+  # Generations a pass found referenced count toward a pass again only once a rescan is due.
+  defp arena_scan_due?(state, eligible) do
+    {pinned, fresh} = Enum.split_with(eligible, &MapSet.member?(state.arena_pinned_gens, &1))
+    fresh_bytes = PayloadArena.stored_bytes(state.arena_base_path, fresh)
+
+    cond do
+      fresh != [] and fresh_bytes >= state.arena_reclaim_min_bytes ->
+        true
+
+      pinned != [] and now_ms() - state.arena_scanned_at >= @arena_rescan_interval_ms ->
+        fresh_bytes + PayloadArena.stored_bytes(state.arena_base_path, pinned) >=
+          state.arena_reclaim_min_bytes
+
+      true ->
+        false
     end
   end
 

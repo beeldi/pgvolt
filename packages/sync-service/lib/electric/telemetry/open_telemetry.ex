@@ -386,10 +386,15 @@ defmodule Electric.Telemetry.OpenTelemetry do
   """
   def stop_and_save_intervals(opts) do
     timer = opts[:timer] || extract_interval_timer()
+
+    if recording_span?(), do: save_intervals(timer, opts[:total_attribute]), else: false
+  end
+
+  defp save_intervals(timer, total_attribute_name) do
     durations = IntervalTimer.durations(timer)
 
     total_attribute =
-      case opts[:total_attribute] do
+      case total_attribute_name do
         nil -> []
         attr_name -> [{attr_name, IntervalTimer.total_time(durations)}]
       end

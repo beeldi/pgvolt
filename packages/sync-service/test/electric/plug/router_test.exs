@@ -30,6 +30,23 @@ defmodule Electric.Plug.RouterTest do
     test "returns 200" do
       assert %{status: 200, resp_body: ""} = Router.call(conn("GET", "/"), [])
     end
+
+    test "takes the client address from a forwarding header" do
+      conn = Plug.Conn.put_req_header(conn("GET", "/"), "x-forwarded-for", "203.0.113.7")
+
+      assert %{status: 200, remote_ip: {203, 0, 113, 7}} = Router.call(conn, [])
+    end
+
+    test "keeps the peer address when the forwarding headers are too large to read" do
+      padded = [{"x-forwarded-for", String.duplicate(" ", 2_000) <> "203.0.113.7"}]
+      repeated = List.duplicate({"x-forwarded-for", "203.0.113.7"}, 9)
+
+      for req_headers <- [padded, repeated] do
+        conn = %{conn("GET", "/") | req_headers: req_headers}
+
+        assert %{status: 200, remote_ip: {127, 0, 0, 1}} = Router.call(conn, [])
+      end
+    end
   end
 
   describe "/nonexistent" do
@@ -808,6 +825,63 @@ defmodule Electric.Plug.RouterTest do
               ]} = Task.await(task)
     end
 
+    @tag with_sql: [
+           "CREATE DOMAIN flag AS boolean",
+           "CREATE DOMAIN code AS char(4)",
+           "CREATE TABLE hosts (ip inet, flagged flag, site code, note text, PRIMARY KEY (ip, flagged, site))",
+           "INSERT INTO hosts VALUES ('10.0.0.1', true, 'ab', 'v4'), ('::1', false, 'cd', 'v6')"
+         ]
+    test "GET keys inet and domain primary keys the same way in the snapshot and in later changes",
+         %{opts: opts, db_conn: db_conn} do
+      req = make_shape_req("hosts", [])
+
+      assert {req, 200,
+              [
+                %{
+                  "key" => v4_key,
+                  "value" => %{"ip" => "10.0.0.1", "flagged" => "t", "site" => "ab  "}
+                },
+                %{
+                  "key" => v6_key,
+                  "value" => %{"ip" => "::1", "flagged" => "f", "site" => "cd  "}
+                },
+                %{"headers" => %{"control" => "snapshot-end"}}
+              ]} = shape_req(req, opts)
+
+      task = live_shape_req(req, opts)
+
+      Postgrex.transaction(db_conn, fn conn ->
+        Postgrex.query!(conn, "DELETE FROM hosts WHERE note = 'v4'", [])
+        Postgrex.query!(conn, "UPDATE hosts SET note = 'v6b' WHERE note = 'v6'", [])
+      end)
+
+      assert {_req, 200,
+              [
+                %{"key" => ^v4_key, "headers" => %{"operation" => "delete"}},
+                %{"key" => ^v6_key, "headers" => %{"operation" => "update"}},
+                @up_to_date
+              ]} = Task.await(task)
+    end
+
+    @tag with_sql: [
+           "CREATE DOMAIN flag AS boolean",
+           "CREATE TABLE pkless_hosts (ip inet, flagged flag)",
+           "INSERT INTO pkless_hosts VALUES ('10.0.0.1', true)"
+         ]
+    test "GET keys a table without a primary key the same way in the snapshot and in later changes",
+         %{opts: opts, db_conn: db_conn} do
+      req = make_shape_req("pkless_hosts", [])
+
+      assert {req, 200, [%{"key" => key}, %{"headers" => %{"control" => "snapshot-end"}}]} =
+               shape_req(req, opts)
+
+      task = live_shape_req(req, opts)
+      Postgrex.query!(db_conn, "DELETE FROM pkless_hosts", [])
+
+      assert {_req, 200, [%{"key" => ^key, "headers" => %{"operation" => "delete"}}, @up_to_date]} =
+               Task.await(task)
+    end
+
     @generated_pk_table "generated_pk_table"
     @tag with_sql: [
            "CREATE TABLE #{@generated_pk_table} (val JSONB NOT NULL, id uuid PRIMARY KEY GENERATED ALWAYS AS ((val->>'id')::uuid) STORED)"
@@ -1303,6 +1377,33 @@ defmodule Electric.Plug.RouterTest do
     end
 
     @tag with_sql: @queryable_localized_sql
+    test "GET projects a localized column only from a backing column generated from it",
+         %{opts: opts} do
+      request = fn locale ->
+        conn("GET", "/v1/shape", %{
+          table: "employees",
+          offset: "-1",
+          columns: "id,title",
+          locale: locale,
+          localized_columns: "title"
+        })
+        |> Router.call(opts)
+      end
+
+      conn = request.("pay")
+      assert %{status: 200} = conn
+      assert [%{"value" => %{"id" => "e1", "title" => stored}}, _] = Jason.decode!(conn.resp_body)
+      assert %{"EN" => "Engineer"} = Jason.decode!(stored)
+      assert %{"title" => %{"type" => "jsonb"}} = get_resp_schema(conn)
+
+      conn = request.("EN")
+      assert %{status: 200} = conn
+
+      assert [%{"value" => %{"id" => "e1", "title" => "Engineer"}}, _] =
+               Jason.decode!(conn.resp_body)
+    end
+
+    @tag with_sql: @queryable_localized_sql
     test "GET projects a localized column whose backing column is queryable", %{opts: opts} do
       conn =
         conn("GET", "/v1/shape", %{
@@ -1347,6 +1448,32 @@ defmodule Electric.Plug.RouterTest do
              ] = Jason.decode!(conn.resp_body)
     end
 
+    @tag with_sql: [
+           "CREATE TABLE employees (firm_id INT, id INT, PRIMARY KEY (firm_id, id))",
+           "INSERT INTO employees VALUES (1, 1), (1, 2), (1, 3), (2, 1)"
+         ]
+    test "GET a where clause that compares rows selects the same in the snapshot and the log",
+         %{opts: opts, db_conn: db_conn} do
+      req = make_shape_req("employees", where: "(firm_id, id) > (1, 2)")
+      keys = &for(%{"value" => %{"firm_id" => firm, "id" => id}} <- &1, do: {firm, id})
+
+      assert {req, 200, snapshot} = shape_req(req, opts)
+      assert Enum.sort(keys.(snapshot)) == [{"1", "3"}, {"2", "1"}]
+
+      task = live_shape_req(req, opts)
+      Postgrex.query!(db_conn, "INSERT INTO employees VALUES (1, 0), (0, 9), (2, 0), (1, 4)", [])
+
+      assert {_req, 200, log} = Task.await(task)
+      assert Enum.sort(keys.(log)) == [{"1", "4"}, {"2", "0"}]
+    end
+
+    test "GET rejects a row with nothing to compare it with", %{opts: opts} do
+      assert {_, 400, %{"errors" => %{"where" => [message]}}} =
+               make_shape_req("items", where: "(value, 'a') = 'a'") |> shape_req(opts)
+
+      assert message =~ "a row can only be compared with a row"
+    end
+
     test "GET rejects a where clause with a numeric literal above the precision limit", %{
       opts: opts
     } do
@@ -1361,6 +1488,37 @@ defmodule Electric.Plug.RouterTest do
       assert %{status: 400} = conn
       assert %{"errors" => %{"where" => [message]}} = Jason.decode!(conn.resp_body)
       assert message =~ "numeric literal exceeds the 15 significant digits"
+    end
+
+    @tag with_sql: [
+           ~s|CREATE TABLE employees (id INT PRIMARY KEY, "firmId" INT NOT NULL, amount NUMERIC, ref INT8)|,
+           "INSERT INTO employees VALUES (1, 1, 123456789012345000, 123456789012345000)"
+         ]
+    test "GET refuses an int8 constant past the exact float64 range in every form", %{opts: opts} do
+      for where <- [
+            ~s|"firmId" = 1 AND amount <> 123456789012345000 + 0|,
+            ~s|"firmId" = 1 AND amount < 123456789012345000 * 1|,
+            ~s|amount = '123456789012345000'::int8::float8|,
+            ~s|amount = CAST(123456789012345000 AS float8)|,
+            ~s|amount = ANY(ARRAY[123456789012345000])|
+          ] do
+        assert {_, 400, %{"errors" => %{"where" => [message]}}} =
+                 shape_req(make_shape_req("employees", where: where), opts)
+
+        assert message =~ "exceeds the exact float64 integer range"
+      end
+
+      assert {_, 400, %{"errors" => %{"where" => [_]}}} =
+               shape_req(make_shape_req("employees", where: "amount < 2 ^ 4194000"), opts)
+
+      for where <- [
+            "ref = 123456789012345000 + 0",
+            "amount <> 9007199254740991 + 1",
+            "amount < 2 ^ 60"
+          ] do
+        assert {_, 200, response} = shape_req(make_shape_req("employees", where: where), opts)
+        assert for(%{"value" => %{"id" => id}} <- response, do: id) == ["1"]
+      end
     end
 
     test "GET rejects a where clause whose error text looks like an error placeholder", %{
@@ -2374,32 +2532,36 @@ defmodule Electric.Plug.RouterTest do
       end
     end
 
-    # The type stays text, so the relation message does not show the change.
+    # The type stays text, so the relation message does not show the change. Postgres now finds rows
+    # the shape does not, and the clause is one the service refuses for such a column.
     for {kind, tables} <- [
-          {"plain", ["CREATE TABLE employees (id INT PRIMARY KEY, name TEXT COLLATE \"C\")"]},
+          {"plain", ["CREATE TABLE employees (id INT PRIMARY KEY, name TEXT)"]},
           {"twice partitioned",
            [
-             "CREATE TABLE employees (id INT PRIMARY KEY, name TEXT COLLATE \"C\") PARTITION BY RANGE (id)",
+             "CREATE TABLE employees (id INT PRIMARY KEY, name TEXT) PARTITION BY RANGE (id)",
              "CREATE TABLE employees_all PARTITION OF employees DEFAULT PARTITION BY RANGE (id)",
              "CREATE TABLE employees_all_all PARTITION OF employees_all DEFAULT"
            ]}
         ] do
-      @tag with_sql: tables
-      test "GET starts a shape on a #{kind} table over when a column its filter reads changes collation",
+      @tag with_sql: [
+             "CREATE COLLATION caseless (provider = icu, locale = 'und-u-ks-level2', deterministic = false)"
+             | tables
+           ]
+      test "GET refuses a shape it served on a #{kind} table once its filter compares under a nondeterministic collation",
            %{opts: opts, db_conn: db_conn} do
         request = make_shape_req("employees", columns: "id", where: "name = 'north'")
         assert {req, 200, _} = shape_req(request, opts)
 
         Postgrex.query!(
           db_conn,
-          ~s|ALTER TABLE employees ALTER name TYPE TEXT COLLATE "en-x-icu"|,
+          "ALTER TABLE employees ALTER name TYPE TEXT COLLATE caseless",
           []
         )
 
-        Postgrex.query!(db_conn, "INSERT INTO employees VALUES (1, 'north')", [])
+        Postgrex.query!(db_conn, "INSERT INTO employees VALUES (1, 'North')", [])
 
-        assert Support.TestUtils.wait_until(fn -> match?({_, 409, _}, shape_req(req, opts)) end)
-        assert {_, 200, [%{"value" => %{"id" => "1"}} | _]} = shape_req(request, opts)
+        assert Support.TestUtils.wait_until(fn -> match?({_, 400, _}, shape_req(req, opts)) end)
+        assert {_, 400, _} = shape_req(request, opts)
       end
     end
 
@@ -2776,6 +2938,36 @@ defmodule Electric.Plug.RouterTest do
                  handle: shape_handle
                })
                |> Router.call(opts)
+    end
+
+    test "an initial request can ask for the log head without changing its page or shape", %{
+      opts: opts
+    } do
+      path = "/v1/shape?table=items&offset=-1"
+      plain = conn("GET", path) |> Router.call(opts)
+      assert Plug.Conn.get_resp_header(plain, "electric-log-head") == []
+
+      with_head =
+        conn("GET", path)
+        |> Plug.Conn.put_req_header("electric-request-log-head", "true")
+        |> Plug.Conn.put_req_header("if-none-match", get_resp_header(plain, "etag"))
+        |> Router.call(opts)
+
+      assert with_head.status == 200
+      assert with_head.resp_body == plain.resp_body
+      assert get_resp_shape_handle(with_head) == get_resp_shape_handle(plain)
+      assert get_resp_last_offset(with_head) == get_resp_last_offset(plain)
+      assert get_resp_header(with_head, "electric-log-head") == "0_inf"
+      assert get_resp_header(with_head, "cache-control") == "no-store"
+      assert get_resp_header(with_head, "surrogate-control") == "no-store"
+      assert Plug.Conn.get_resp_header(with_head, "etag") == []
+
+      now =
+        conn("GET", "/v1/shape?table=items&offset=now")
+        |> Plug.Conn.put_req_header("electric-request-log-head", "true")
+        |> Router.call(opts)
+
+      assert Plug.Conn.get_resp_header(now, "electric-log-head") == []
     end
 
     test "now offset returns an up-to-date response regardless of existing data", %{
@@ -3275,6 +3467,37 @@ defmodule Electric.Plug.RouterTest do
                  shape_req(make_shape_req("child", where: where), opts)
 
         assert message =~ "type modifiers are not supported in a cast"
+      end
+    end
+
+    @tag with_sql: [
+           "CREATE COLLATION case_insensitive (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+           "CREATE TABLE divisions (id INT PRIMARY KEY, name TEXT COLLATE case_insensitive)",
+           "CREATE TABLE employees (id INT PRIMARY KEY, division TEXT COLLATE case_insensitive, code TEXT)",
+           "INSERT INTO divisions VALUES (1, 'north')",
+           "INSERT INTO employees VALUES (1, 'North', 'North'), (2, 'south', 'south')"
+         ]
+    test "GET refuses a comparison under a nondeterministic collation and accepts byte order",
+         %{opts: opts} do
+      for where <- [
+            "division NOT IN (SELECT name FROM divisions)",
+            "division IN (SELECT name FROM divisions)",
+            "code IN (SELECT name FROM divisions)",
+            "division = 'north'",
+            "division IN ('north', 'east')"
+          ] do
+        assert {_, 400, %{"errors" => %{"where" => [message]}}} =
+                 shape_req(make_shape_req("employees", where: where), opts)
+
+        assert message =~ "needs a deterministic collation"
+      end
+
+      for where <- [
+            ~s|division COLLATE "C" NOT IN (SELECT name FROM divisions)|,
+            ~s|code COLLATE "C" IN (SELECT name FROM divisions)|,
+            ~s|division COLLATE "C" = 'north'|
+          ] do
+        assert {_, 200, _} = shape_req(make_shape_req("employees", where: where), opts)
       end
     end
 
@@ -4747,6 +4970,37 @@ defmodule Electric.Plug.RouterTest do
     end
 
     @tag with_sql: [
+           "CREATE TABLE employees (id INT PRIMARY KEY, name TEXT NOT NULL)",
+           "INSERT INTO employees VALUES (1, 'Zoe'), (2, 'Émile'), (3, 'Eve')"
+         ]
+    test "subsets can be sorted by a collation, and one Postgres refuses is a 400", ctx do
+      req = make_shape_req("employees", log: "changes_only")
+      sorted = &shape_req(req, ctx.opts, subset: %{order_by: &1, limit: 10})
+      names = fn rows -> Enum.map(rows, & &1["value"]["name"]) end
+
+      assert {_, 200, %{"data" => rows}} = sorted.(~s|name COLLATE "C"|)
+      assert names.(rows) == ["Eve", "Zoe", "Émile"]
+
+      assert {_, 200, %{"data" => rows}} = sorted.(~s|name COLLATE "en-x-icu"|)
+      assert names.(rows) == ["Émile", "Eve", "Zoe"]
+
+      for {order_by, reason} <- [
+            {~s|name COLLATE "unknown"|, ~s|collation "unknown"|},
+            {~s|id COLLATE "C"|, "collations are not supported by type integer"}
+          ] do
+        assert {_, 400, %{"errors" => %{"subset" => %{"order_by" => message}}}} =
+                 sorted.(order_by)
+
+        assert message =~ reason
+      end
+
+      assert {_, 400, %{"errors" => %{"subset" => %{"where" => message}}}} =
+               shape_req(req, ctx.opts, subset: %{where: ~s|id COLLATE "C" = 1|})
+
+      assert inspect(message) =~ "collations are not supported by type int4"
+    end
+
+    @tag with_sql: [
            "INSERT INTO items VALUES (gen_random_uuid(), 'test value 1')",
            "INSERT INTO items VALUES (gen_random_uuid(), 'test value 2')"
          ]
@@ -4853,6 +5107,40 @@ defmodule Electric.Plug.RouterTest do
       assert message =~ "invalid_value"
     end
 
+    @tag with_sql: [
+           "CREATE TABLE employees (id INT PRIMARY KEY, \"firmId\" INT NOT NULL, badge TEXT NOT NULL)",
+           "INSERT INTO employees VALUES (1, 1, '42'), (2, 1, 'badge-of-two')"
+         ]
+    test "a subset where whose cast fails on a row value answers without the value", ctx do
+      req = make_shape_req("employees", log: "changes_only", where: ~s|"firmId" = 1|)
+      message = "a cast in the subset where failed on a row value"
+
+      assert {_, 400, %{"errors" => %{"subset" => %{"where" => ^message}}} = body} =
+               shape_req(req, ctx.opts, subset: %{where: "badge::int > 0"})
+
+      refute Jason.encode!(body) =~ "badge-of-two"
+
+      conn =
+        conn(
+          "POST",
+          "/v1/shape?" <>
+            URI.encode_query(%{
+              "table" => "employees",
+              "offset" => "-1",
+              "log" => "changes_only",
+              "where" => ~s|"firmId" = 1|
+            }),
+          Jason.encode!(%{"where" => "badge::int > 0", "order_by" => "id", "limit" => 5})
+        )
+        |> Plug.Conn.put_req_header("content-type", "application/json")
+        |> Router.call(ctx.opts)
+
+      assert {400, %{"errors" => %{"subset" => %{"where" => ^message}}}} =
+               {conn.status, Jason.decode!(conn.resp_body)}
+
+      refute conn.resp_body =~ "badge-of-two"
+    end
+
     test "subsets return 400 for oversized where clauses", ctx do
       req = make_shape_req("items", log: "changes_only")
       large_where = "value = '" <> String.duplicate("a", 70_000) <> "'"
@@ -4861,6 +5149,24 @@ defmodule Electric.Plug.RouterTest do
                shape_req(req, ctx.opts, subset: %{where: large_where})
 
       assert message =~ "bigger than maximum size"
+    end
+
+    test "a where whose repeated operands expand too far gets a 400", ctx do
+      where =
+        Enum.reduce(1..15, "value IS DISTINCT FROM 'a'", fn _, clause ->
+          "(#{clause}) IS DISTINCT FROM true"
+        end)
+
+      assert {_, 400, %{"errors" => %{"where" => [shape_message]}}} =
+               shape_req(make_shape_req("items", where: where), ctx.opts)
+
+      req = make_shape_req("items", log: "changes_only")
+
+      assert {_, 400, %{"errors" => %{"subset" => %{"where" => [subset_message]}}}} =
+               shape_req(req, ctx.opts, subset: %{where: where})
+
+      assert shape_message =~ "expands to more than 150000 terms"
+      assert subset_message =~ "expands to more than 150000 terms"
     end
 
     @tag with_sql: [
@@ -4883,6 +5189,27 @@ defmodule Electric.Plug.RouterTest do
                shape_req(req, ctx.opts,
                  subset: %{where: "value = $1::text", params: %{"1" => "test value 1"}}
                )
+    end
+
+    test "a where or order_by that nests too deep to parse gets a 400", ctx do
+      deep = "1" <> String.duplicate(" + 1", 3_000) <> " = 1"
+
+      assert {_, 400, %{"errors" => %{"where" => [shape_message]}}} =
+               shape_req(make_shape_req("items", where: deep), ctx.opts)
+
+      req = make_shape_req("items", log: "changes_only")
+
+      assert {_, 400, %{"errors" => %{"subset" => %{"where" => [where_message]}}}} =
+               shape_req(req, ctx.opts, subset: %{where: deep})
+
+      assert {_, 400, %{"errors" => %{"subset" => %{"order_by" => [order_by_message]}}}} =
+               shape_req(req, ctx.opts,
+                 subset: %{order_by: "value" <> String.duplicate(" || value", 3_000), limit: 1}
+               )
+
+      assert shape_message =~ "nests deeper than 100 levels"
+      assert where_message =~ "nests deeper than 100 levels"
+      assert order_by_message =~ "nests deeper than 100 levels"
     end
 
     # --- SQL injection prevention in ORDER BY (integration tests) ---
@@ -4966,6 +5293,47 @@ defmodule Electric.Plug.RouterTest do
                )
 
       assert message =~ "not allowed in ORDER BY"
+    end
+
+    @tag with_sql: [
+           "INSERT INTO items VALUES (gen_random_uuid(), 'a')",
+           "INSERT INTO items VALUES (gen_random_uuid(), 'b')"
+         ]
+    test "rejects LIMIT, OFFSET and FETCH clauses in order_by", ctx do
+      req = make_shape_req("items", log: "changes_only")
+
+      for order_by <- [
+            "value OFFSET (SELECT 1)",
+            "value LIMIT (SELECT count(*) FROM items)",
+            "value FETCH FIRST (SELECT 1) ROWS ONLY"
+          ] do
+        assert {_, 400, %{"errors" => %{"subset" => %{"order_by" => [message]}}}} =
+                 shape_req(req, ctx.opts, subset: %{order_by: order_by})
+
+        assert message =~ "malformed query ending with SQL clauses"
+      end
+    end
+
+    @tag with_sql: [
+           "INSERT INTO items VALUES (gen_random_uuid(), 'a')"
+         ]
+    test "a POST order_by with a deeply nested LIMIT gets a 400", ctx do
+      chain = Enum.map_join(1..600, "+", fn _ -> "1" end)
+
+      for body <- [
+            %{"order_by" => "value LIMIT #{chain}"},
+            %{"subset" => %{"order_by" => "value OFFSET #{chain}"}}
+          ] do
+        conn =
+          conn("POST", "/v1/shape?table=items&offset=-1&log=changes_only", Jason.encode!(body))
+          |> Plug.Conn.put_req_header("content-type", "application/json")
+          |> Router.call(ctx.opts)
+
+        assert {400, %{"errors" => %{"subset" => %{"order_by" => [message]}}}} =
+                 {conn.status, Jason.decode!(conn.resp_body)}
+
+        assert message =~ "the order by clause nests deeper than 100 levels"
+      end
     end
 
     test "GET requests aren't cached", ctx do

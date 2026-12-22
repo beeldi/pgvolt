@@ -198,13 +198,19 @@ defmodule Electric.Shapes.Querying do
         # even though we can't validate them fully.
         raise __MODULE__.QueryError, message: message
 
+      # A subset may sort by any collation, and only Postgres knows which exist and which types
+      # take one. The names are those of the functions that refuse it, the same in every locale.
+      %{routine: routine, message: message}
+      when routine in ["get_collation_oid", "transformCollateClause"] ->
+        raise __MODULE__.QueryError, message: message, field: :order_by
+
       _ ->
         reraise e, stacktrace
     end
   end
 
   defmodule QueryError do
-    defexception [:message]
+    defexception [:message, field: :where]
   end
 
   @doc """
