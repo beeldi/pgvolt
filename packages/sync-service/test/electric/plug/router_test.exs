@@ -2412,6 +2412,48 @@ defmodule Electric.Plug.RouterTest do
 
     @tag with_sql: [
            "CREATE TABLE droppability_test (id INT PRIMARY KEY, value TEXT NOT NULL)",
+           "INSERT INTO droppability_test (id, value) VALUES (1, 'old')"
+         ]
+    test "recreating the table while its shape has no consumer serves the new table", %{
+      opts: opts,
+      db_conn: db_conn,
+      stack_id: stack_id,
+      publication_name: publication_name
+    } do
+      request = fn params ->
+        conn("GET", "/v1/shape", Map.merge(%{table: "droppability_test"}, params))
+        |> Router.call(opts)
+      end
+
+      assert %{status: 200} = conn = request.(%{offset: "-1"})
+      shape_handle = get_resp_shape_handle(conn)
+
+      # as a consumer nothing has asked for in a while does
+      Electric.Shapes.ConsumerRegistry.enable_suspend(stack_id, 1, 1, 2)
+
+      assert Support.TestUtils.wait_until(fn ->
+               is_nil(Electric.Shapes.Consumer.whereis(stack_id, shape_handle))
+             end)
+
+      for sql <- [
+            "DROP TABLE droppability_test",
+            "CREATE TABLE droppability_test (id INT PRIMARY KEY, value TEXT NOT NULL)",
+            "ALTER PUBLICATION #{publication_name} ADD TABLE droppability_test",
+            "INSERT INTO droppability_test (id, value) VALUES (1, 'new')"
+          ],
+          do: Postgrex.query!(db_conn, sql, [])
+
+      assert Support.TestUtils.wait_until(fn ->
+               request.(%{offset: "0_0", handle: shape_handle}).status == 409
+             end)
+
+      assert %{status: 200} = conn = request.(%{offset: "-1"})
+      assert get_resp_shape_handle(conn) != shape_handle
+      assert [%{"value" => %{"value" => "new"}} | _] = Jason.decode!(conn.resp_body)
+    end
+
+    @tag with_sql: [
+           "CREATE TABLE droppability_test (id INT PRIMARY KEY, value TEXT NOT NULL)",
            "INSERT INTO droppability_test (id, value) VALUES (1, 'test')"
          ]
     test "recreating the table with a different column set doesn't trigger a failure", %{

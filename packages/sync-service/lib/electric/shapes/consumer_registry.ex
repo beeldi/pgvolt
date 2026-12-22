@@ -1,4 +1,5 @@
 defmodule Electric.Shapes.ConsumerRegistry do
+  alias Electric.Replication.Changes.Relation
   alias Electric.ShapeCache
   alias Electric.Telemetry.OpenTelemetry
 
@@ -133,16 +134,54 @@ defmodule Electric.Shapes.ConsumerRegistry do
        when events_by_handle == %{}, do: {%{}, %{}, %{}}
 
   defp resolve_and_broadcast(events_by_handle, %{table: table} = registry_state) do
-    {to_broadcast, undeliverable} =
-      Enum.reduce(events_by_handle, {[], %{}}, fn {handle, event}, {acc, undeliverable} ->
-        case consumer_pid(handle, table) || start_consumer!(handle, registry_state) do
-          nil -> {acc, Map.put(undeliverable, handle, {:publish, :no_shape})}
-          pid -> {[{handle, event, pid} | acc], undeliverable}
+    {to_broadcast, to_remove, undeliverable} =
+      Enum.reduce(events_by_handle, {[], [], %{}}, fn {handle, event},
+                                                      {acc, to_remove, undeliverable} ->
+        case consumer_pid(handle, table) ||
+               start_consumer_for_event(handle, event, registry_state) do
+          nil -> {acc, to_remove, Map.put(undeliverable, handle, {:publish, :no_shape})}
+          :remove_shape -> {acc, [handle | to_remove], undeliverable}
+          pid -> {[{handle, event, pid} | acc], to_remove, undeliverable}
         end
       end)
 
     {suspended, crashed_or_missing, delivered} = broadcast(to_broadcast)
-    {suspended, Map.merge(undeliverable, crashed_or_missing), delivered}
+
+    undeliverable =
+      undeliverable
+      |> Map.merge(crashed_or_missing)
+      |> Map.merge(remove_idle_shapes(to_remove, registry_state))
+
+    {suspended, undeliverable, delivered}
+  end
+
+  # A relation change ends every shape it reaches, so a shape without a consumer is removed as it
+  # is. The caller holds replication for the whole stack: starting a consumer per idle shape, one
+  # after the other and only for it to stop, would hold it for as long as they all take to start.
+  defp start_consumer_for_event(_handle, {:handle_event, %Relation{}, _ctx}, _registry_state),
+    do: :remove_shape
+
+  defp start_consumer_for_event(handle, _event, registry_state),
+    do: start_consumer!(handle, registry_state)
+
+  defp remove_idle_shapes([], _registry_state), do: %{}
+
+  # Removed before this returns: the caller records the new schema next, and a restart compares
+  # the table with that record, so a shape still listed by then would outlive its schema.
+  defp remove_idle_shapes(handles, %{stack_id: stack_id}) do
+    Logger.notice(
+      "Schema of a table changed - removing #{length(handles)} of its shapes that have no running consumer"
+    )
+
+    wait =
+      Electric.StackConfig.lookup(
+        stack_id,
+        :gather_stall_timeout,
+        Electric.Config.default(:gather_stall_timeout)
+      )
+
+    :ok = ShapeCache.ShapeCleaner.remove_shapes_waiting(stack_id, handles, wait)
+    Map.new(handles, &{&1, {:publish, :shape_removed}})
   end
 
   @spec remove_consumer(shape_handle(), t()) :: :ok
