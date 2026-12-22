@@ -133,7 +133,8 @@ defmodule Electric.Connection.Manager do
       lock_breaker_guard: nil,
       # PIDs of the database connection pools
       pool_pids: %{admin: nil, snapshot: nil},
-      validated_connection_opts: %{replication: nil, pool: nil},
+      # From the options as configured to those of a connection that worked
+      validated_connection_opts: %{},
       drop_slot_requested: false,
       drop_publication_on_stop?: false,
       connection_status_check_interval: nil,
@@ -349,14 +350,15 @@ defmodule Electric.Connection.Manager do
     %{state | connection_opts: connection_opts, replication_opts: replication_opts}
   end
 
-  defp validate_connection(conn_opts, type, state) do
-    if opts = state.validated_connection_opts[type] do
+  # Replication and the pools often have the same options, which are then tried only once.
+  defp validate_connection(conn_opts, state) do
+    if opts = state.validated_connection_opts[conn_opts] do
       {:ok, opts, state}
     else
       try do
         with {:ok, validated_opts} <- ConnectionResolver.validate(state.stack_id, conn_opts) do
           {:ok, validated_opts,
-           Map.update!(state, :validated_connection_opts, &Map.put(&1, type, validated_opts))}
+           Map.update!(state, :validated_connection_opts, &Map.put(&1, conn_opts, validated_opts))}
         end
       catch
         :exit, {:killed, _} -> {:error, :killed}
@@ -373,7 +375,7 @@ defmodule Electric.Connection.Manager do
           replication_client_pid: nil
         } = state
       ) do
-    case validate_connection(replication_connection_opts(state), :replication, state) do
+    case validate_connection(replication_connection_opts(state), state) do
       {:ok, replication_connection_opts, state} ->
         opts = [
           replication_opts:
@@ -430,7 +432,7 @@ defmodule Electric.Connection.Manager do
       ) do
     Logger.debug("Starting admin connection pool for stack #{state.stack_id}")
 
-    case start_single_pool(state, :admin, &replication_connection_opts/1, :replication) do
+    case start_single_pool(state, :admin, &replication_connection_opts/1) do
       {:ok, state} ->
         {:noreply, %{state | current_step: {:start_admin_pool, :connecting}}}
 
@@ -456,7 +458,7 @@ defmodule Electric.Connection.Manager do
       ) do
     Logger.debug("Starting snapshot connection pool for stack #{state.stack_id}")
 
-    case start_single_pool(state, :snapshot, &pooled_connection_opts/1, :pool) do
+    case start_single_pool(state, :snapshot, &pooled_connection_opts/1) do
       {:ok, state} ->
         {:noreply, %{state | current_step: {:start_snapshot_pool, :connecting}}}
 
@@ -723,6 +725,8 @@ defmodule Electric.Connection.Manager do
         :unblock_slot_creation,
         %State{current_step: {:start_replication_client, :configuring_connection}} = state
       ) do
+    log_blocking_transaction(state)
+
     case execute_force_standby_snapshot_query(state) do
       :ok -> {:noreply, state}
       {:unavailable, reason} -> {:noreply, notify_slot_unblock_unavailable(state, reason)}
@@ -1646,6 +1650,73 @@ defmodule Electric.Connection.Manager do
 
   defp pooled_connection_opts(state), do: state.connection_opts
 
+  # Creating the slot waits for one transaction at a time, through the lock that a transaction holds
+  # on its own id. The holder of a prepared transaction has no process. `pg_locks` shows both locks to
+  # every role, whereas `pg_stat_activity` keeps the state and the age of another role's session to
+  # itself.
+  @blocking_transaction_query """
+  SELECT waiting.transactionid, held.pid, a.state,
+         extract(epoch FROM now() - coalesce(a.xact_start, p.prepared))::bigint
+    FROM pg_locks waiting
+    JOIN pg_locks held
+      ON held.locktype = 'transactionid' AND held.transactionid = waiting.transactionid
+     AND held.granted AND held.mode = 'ExclusiveLock'
+    LEFT JOIN pg_stat_activity a ON a.pid = held.pid
+    LEFT JOIN pg_prepared_xacts p ON p.transaction = held.transactionid
+   WHERE waiting.pid = $1 AND waiting.locktype = 'transactionid' AND NOT waiting.granted
+  """
+
+  # Only the log uses the answer, so the manager does not wait for it. The query gives up before the
+  # next status check starts another one.
+  defp log_blocking_transaction(%State{replication_pg_backend_pid: pg_backend_pid} = state)
+       when is_integer(pg_backend_pid) and admin_pool_available(state) do
+    pool = admin_pool(state.stack_id)
+    metadata = Logger.metadata()
+
+    {:ok, _pid} =
+      Task.start(fn ->
+        Logger.metadata(metadata)
+        query_and_log_blocking_transaction(pool, pg_backend_pid)
+      end)
+
+    :ok
+  end
+
+  defp log_blocking_transaction(_state), do: :ok
+
+  defp query_and_log_blocking_transaction(pool, pg_backend_pid) do
+    case Postgrex.query(pool, @blocking_transaction_query, [pg_backend_pid], timeout: 5_000) do
+      {:ok, %{rows: [[transaction_id, pid, session_state, age] | _]}} ->
+        details =
+          [
+            if(pid, do: "pid #{pid}", else: "prepared"),
+            session_state,
+            age && "open for #{age} s"
+          ]
+          |> Enum.reject(&is_nil/1)
+          |> Enum.join(", ")
+
+        Logger.warning(
+          "The replication slot waits for transaction #{transaction_id} to end (#{details})"
+        )
+
+      {:ok, _not_waiting} ->
+        :ok
+
+      {:error, error} ->
+        Logger.warning(
+          "Failed to look up the transaction the replication slot waits for: #{inspect(error)}"
+        )
+    end
+  catch
+    # As below: the pool may be gone, busy, or crash
+    kind, error ->
+      Logger.warning(
+        "Failed to look up the transaction the replication slot waits for: " <>
+          Exception.format(kind, error, __STACKTRACE__)
+      )
+  end
+
   # Forces Postgres to emit an XLOG_RUNNING_XACTS record so that a logical slot
   # creation that is waiting for a consistent snapshot can proceed as soon as the
   # blocking transaction(s) have ended.
@@ -1761,8 +1832,8 @@ defmodule Electric.Connection.Manager do
     """
   end
 
-  defp start_single_pool(state, role, conn_opts_fn, conn_type) do
-    case validate_connection(conn_opts_fn.(state), conn_type, state) do
+  defp start_single_pool(state, role, conn_opts_fn) do
+    case validate_connection(conn_opts_fn.(state), state) do
       {:ok, conn_opts, state} ->
         pool_sizes = pool_sizes(Keyword.get(state.pool_opts, :pool_size, 2))
         pool_size = Map.fetch!(pool_sizes, role)

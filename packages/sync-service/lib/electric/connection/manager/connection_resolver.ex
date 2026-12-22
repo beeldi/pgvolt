@@ -88,10 +88,10 @@ defmodule Electric.Connection.Manager.ConnectionResolver do
     } = state
 
     connection_opts =
-      Keyword.merge(Electric.Utils.deobfuscate_password(conn_opts),
-        auto_reconnect: false,
-        sync_connect: true
-      )
+      conn_opts
+      |> Electric.Utils.deobfuscate_password()
+      |> Electric.Utils.put_application_name("electric-probe")
+      |> Keyword.merge(auto_reconnect: false, sync_connect: true)
 
     args = [Connection, state.stack_id, connection_opts | connection_args]
 
@@ -112,8 +112,30 @@ defmodule Electric.Connection.Manager.ConnectionResolver do
     {:error, error}
   end
 
+  # As in libpq, a host that starts with a slash is the directory of a Unix socket, for which
+  # neither TLS nor the TCP options mean anything.
   defp populate_connection_opts(conn_opts, tcp_opts) do
-    conn_opts |> populate_ssl_opts() |> populate_tcp_opts(tcp_opts)
+    case conn_opts[:hostname] do
+      "/" <> _ = directory ->
+        Keyword.merge(conn_opts, socket_dir: directory, ssl: false, socket_options: [])
+
+      _ ->
+        populate_network_opts(conn_opts, tcp_opts)
+    end
+  end
+
+  defp populate_network_opts(conn_opts, tcp_opts) do
+    conn_opts |> populate_ssl_opts() |> populate_ip_family() |> populate_tcp_opts(tcp_opts)
+  end
+
+  # An address as the host has only one family it can be dialled in, whatever `ipv6` asks for.
+  defp populate_ip_family(conn_opts) do
+    with hostname when is_binary(hostname) <- conn_opts[:hostname],
+         {:ok, address} <- :inet.parse_strict_address(String.to_charlist(hostname)) do
+      Keyword.put(conn_opts, :ipv6, tuple_size(address) == 8)
+    else
+      _ -> conn_opts
+    end
   end
 
   defp populate_ssl_opts(connection_opts) do

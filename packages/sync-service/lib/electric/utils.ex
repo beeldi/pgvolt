@@ -497,11 +497,11 @@ defmodule Electric.Utils do
   """
   @spec obfuscate_password(Keyword.t()) :: Keyword.t()
   def obfuscate_password(connection_opts) when is_list(connection_opts) do
-    Keyword.update!(connection_opts, :password, &wrap_in_fun/1)
+    update_password(connection_opts, Keyword, &wrap_in_fun/1)
   end
 
   def obfuscate_password(connection_opts) when is_map(connection_opts) do
-    Map.update!(connection_opts, :password, &wrap_in_fun/1)
+    update_password(connection_opts, Map, &wrap_in_fun/1)
   end
 
   @doc """
@@ -513,7 +513,39 @@ defmodule Electric.Utils do
   """
   @spec deobfuscate_password(Keyword.t()) :: Keyword.t()
   def deobfuscate_password(connection_opts) do
-    Keyword.update!(connection_opts, :password, fn passw -> passw.() end)
+    update_password(connection_opts, Keyword, fn
+      passw when is_function(passw, 0) -> passw.()
+      passw -> passw
+    end)
+  end
+
+  # Postgres may ask for no password, as it does over a Unix socket with peer authentication.
+  # Postgrex completes the options of a pool that has none with `PGPASSWORD`, as a plain value.
+  defp update_password(connection_opts, module, fun) do
+    if module.has_key?(connection_opts, :password),
+      do: module.update!(connection_opts, :password, fun),
+      else: connection_opts
+  end
+
+  @doc """
+  Give a connection the name that Postgres shows for it, in `pg_stat_activity` and in a log line
+  whose `log_line_prefix` holds `%a`. A name the options already carry is kept.
+
+      iex> put_application_name([hostname: "localhost"], "electric-admin")
+      [parameters: [application_name: "electric-admin"], hostname: "localhost"]
+
+      iex> put_application_name([parameters: [application_name: "mine"]], "electric-admin")
+      [parameters: [application_name: "mine"]]
+  """
+  @spec put_application_name(Keyword.t(), String.t()) :: Keyword.t()
+  def put_application_name(connection_opts, name) do
+    parameters = Keyword.get(connection_opts, :parameters, [])
+
+    Keyword.put(
+      connection_opts,
+      :parameters,
+      Keyword.put_new(parameters, :application_name, name)
+    )
   end
 
   @doc """

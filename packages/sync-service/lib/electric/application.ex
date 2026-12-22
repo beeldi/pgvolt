@@ -215,6 +215,7 @@ defmodule Electric.Application do
     |> Electric.StackSupervisor.build_shared_opts()
     |> Keyword.merge(
       long_poll_timeout: get_env(opts, :long_poll_timeout),
+      sse_timeout: get_env(opts, :sse_timeout),
       max_age: get_env(opts, :cache_max_age),
       stale_age: get_env(opts, :cache_stale_age),
       allow_shape_deletion: get_env(opts, :allow_shape_deletion?),
@@ -338,15 +339,18 @@ defmodule Electric.Application do
     end
   end
 
-  defp prometheus_endpoint(nil), do: []
+  @doc false
+  def prometheus_endpoint(nil), do: []
 
-  defp prometheus_endpoint(port) do
+  # `listen_address` is the address of the HTTP API: a scraper still reaches the metrics when the API
+  # is bound to a loopback address behind a proxy.
+  def prometheus_endpoint(port) do
     [
       {
         Bandit,
         plug: {Electric.Plug.UtilityRouter, []},
         port: port,
-        thousand_island_options: thousand_island_options(num_acceptors: 1)
+        thousand_island_options: thousand_island_options(num_acceptors: 1, listen_address: nil)
       }
     ]
   end
@@ -475,14 +479,7 @@ defmodule Electric.Application do
         read_timeout -> [read_timeout: read_timeout]
       end
 
-    ipv6_opts =
-      if get_env(opts, :listen_on_ipv6?) do
-        [:inet6]
-      else
-        []
-      end
-
-    transport_opts = [transport_options: ipv6_opts ++ send_opts]
+    transport_opts = [transport_options: listen_opts(opts) ++ send_opts]
 
     # ThousandIsland handler processes are GenServers. We can pass spawn_opt via
     # genserver_options to control garbage collection behavior.
@@ -497,9 +494,17 @@ defmodule Electric.Application do
 
   defp cowboy_options(opts) do
     Enum.concat([
-      if(get_env(opts, :listen_on_ipv6?), do: [:inet6], else: []),
+      listen_opts(opts),
       [port: get_env(opts, :service_port)]
     ])
+  end
+
+  defp listen_opts(opts) do
+    case get_env(opts, :listen_address) do
+      nil -> if get_env(opts, :listen_on_ipv6?), do: [:inet6], else: []
+      address when tuple_size(address) == 8 -> [:inet6, ip: address]
+      address -> [ip: address]
+    end
   end
 
   defp telemetry_opts(opts) do

@@ -265,6 +265,11 @@ defmodule Electric.Postgres.ReplicationClient do
   def start_link(opts) do
     config = Map.new(opts)
 
+    connection_opts =
+      config.replication_opts[:connection_opts]
+      |> Electric.Utils.deobfuscate_password()
+      |> Electric.Utils.put_application_name("electric-replication")
+
     # Disable the reconnection logic in Postgex.ReplicationConnection to force it to exit with
     # the connection error. Without this, we may observe undesirable restarts in tests between
     # one test process exiting and the next one starting.
@@ -274,7 +279,7 @@ defmodule Electric.Postgres.ReplicationClient do
         timeout: Access.get(opts, :timeout, @default_connect_timeout),
         auto_reconnect: false,
         sync_connect: false
-      ] ++ Electric.Utils.deobfuscate_password(config.replication_opts[:connection_opts])
+      ] ++ connection_opts
 
     Electric.Postgres.ReplicationConnection.start_link(
       __MODULE__,
