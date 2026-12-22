@@ -9,7 +9,7 @@ import {
   SnapshotMetadata,
   SubsetParams,
 } from './types'
-import { MessageParser, Parser, TransformFunction } from './parser'
+import { MessageParser, NamedParser, Parser, TransformFunction } from './parser'
 import {
   ColumnMapper,
   encodeWhereClause,
@@ -314,6 +314,9 @@ export interface ShapeStreamOptions<T = never> {
   /**
    * The full URL to where the Shape is served. This can either be the Electric server
    * directly or a proxy. E.g. for a local Electric instance, you might set `http://localhost:3000/v1/shape`
+   *
+   * In a browser it can be relative, like `/api/shape`. It is resolved once, when the
+   * stream is created, against the base that `fetch` would use.
    */
   url: string
 
@@ -427,6 +430,12 @@ export interface ShapeStreamOptions<T = never> {
    * Must be a positive finite number. Set to `false` to disable the watchdog.
    */
   liveRequestTimeoutMs?: number | false
+
+  /**
+   * Functions that parse the values of a type, by the name Postgres itself gives that
+   * type: `int4` and `timestamptz`, not `integer` and `timestamp with time zone`. An
+   * enum goes by its own name. The elements of an array are parsed by their own type.
+   */
   parser?: Parser<T>
 
   /**
@@ -796,9 +805,14 @@ export class ShapeStream<T extends Row<unknown> = Row>
     multiplier: number
   }
 
-  constructor(options: ShapeStreamOptions<GetExtensions<T>>) {
+  constructor(
+    options: ShapeStreamOptions<GetExtensions<T>> & {
+      parser?: NamedParser<GetExtensions<T>>
+    }
+  ) {
     this.options = { subscribe: true, ...options }
     validateOptions(this.options)
+    this.options.url = resolveRelativeUrl(this.options.url)
     this.#syncState = createInitialState({
       offset: this.options.offset ?? `-1`,
       handle: this.options.handle,
@@ -3005,6 +3019,17 @@ function resolveUrlMaybe(url: string, base?: string): URL | undefined {
   } catch {
     return undefined
   }
+}
+
+/**
+ * Resolves a relative URL as `fetch` does, against the base of the document or the
+ * address of the worker. Any other URL, a blank one, and a relative one where there
+ * is no such base, is returned as it is.
+ */
+function resolveRelativeUrl(url: string): string {
+  if (resolveUrlMaybe(url) || !url.trim()) return url
+  const base = globalThis.document?.baseURI ?? globalThis.location?.href
+  return resolveUrlMaybe(url, base)?.toString() ?? url
 }
 
 /**

@@ -31,6 +31,91 @@ describe(`ShapeStream`, () => {
 
   afterEach(() => aborter.abort())
 
+  describe(`relative URL`, () => {
+    afterEach(() => window.history.replaceState(null, ``, `/`))
+
+    const requestedUrls = (url: string) => {
+      const urls: URL[] = []
+      const stream = new ShapeStream({
+        url,
+        params: { table: `test` },
+        signal: aborter.signal,
+        backoffOptions: { initialDelay: 1, maxDelay: 1, multiplier: 1 },
+        fetchClient: async (input) => {
+          urls.push(new URL(input.toString()))
+          await resolveInMacrotask(undefined)
+          return new Response(null, { status: 503 })
+        },
+      })
+      stream.subscribe(() => {})
+      return { stream, urls }
+    }
+
+    it.each([
+      [`/api/shape?tenant=a`, `/api/shape`],
+      [`shape?tenant=a`, `/app/shape`],
+    ])(`resolves %s against the page`, async (url, pathname) => {
+      window.history.replaceState(null, ``, `/app/home?tab=1`)
+
+      const { urls } = requestedUrls(url)
+      await vi.waitFor(() => expect(urls).not.toHaveLength(0))
+
+      expect(urls[0].origin).toBe(window.location.origin)
+      expect(urls[0].pathname).toBe(pathname)
+      expect(urls[0].searchParams.get(`tenant`)).toBe(`a`)
+      expect(urls[0].searchParams.get(`tab`)).toBeNull()
+      expect(urls[0].searchParams.get(`table`)).toBe(`test`)
+    })
+
+    it(`resolves against the base that the document sets, as fetch does`, async () => {
+      const base = document.createElement(`base`)
+      base.href = `/tenants/a/`
+      document.head.append(base)
+      try {
+        const { urls } = requestedUrls(`shape`)
+        await vi.waitFor(() => expect(urls).not.toHaveLength(0))
+
+        expect(urls[0].pathname).toBe(`/tenants/a/shape`)
+      } finally {
+        base.remove()
+      }
+    })
+
+    it(`keeps the address of the page that created the stream`, async () => {
+      window.history.replaceState(null, ``, `/app/home`)
+      const { stream } = requestedUrls(`shape`)
+
+      window.history.pushState(null, ``, `/settings/profile`)
+
+      expect(new URL(stream.options.url).pathname).toBe(`/app/shape`)
+    })
+
+    it(`leaves an absolute URL as it was given`, () => {
+      const { stream } = requestedUrls(`https://EXAMPLE.com/a/../shape`)
+
+      expect(stream.options.url).toBe(`https://EXAMPLE.com/a/../shape`)
+    })
+
+    it.each([
+      [`/api/shape`, undefined],
+      [`/api/shape`, null],
+      [` `, window.location],
+    ])(
+      `reports %j as invalid with the location %s and no document`,
+      async (url, location) => {
+        vi.stubGlobal(`document`, undefined)
+        vi.stubGlobal(`location`, location)
+        try {
+          const { stream, urls } = requestedUrls(url)
+          await vi.waitFor(() => expect(stream.error).toBeInstanceOf(TypeError))
+          expect(urls).toEqual([])
+        } finally {
+          vi.unstubAllGlobals()
+        }
+      }
+    )
+  })
+
   it(`does not create an unhandled rejection when a subscriber handles an error`, async () => {
     const unhandledRejections: unknown[] = []
     const onUnhandledRejection = (reason: unknown) => {

@@ -24,6 +24,62 @@ export type Parser<Extensions = never> = {
   [key: string]: ParseFunction<Extensions>
 }
 
+/** The common built-in types, by the name Postgres itself gives them. */
+type PgTypeName =
+  | `bit`
+  | `bool`
+  | `box`
+  | `bpchar`
+  | `bytea`
+  | `cidr`
+  | `circle`
+  | `date`
+  | `daterange`
+  | `float4`
+  | `float8`
+  | `inet`
+  | `int2`
+  | `int4`
+  | `int4range`
+  | `int8`
+  | `int8range`
+  | `interval`
+  | `json`
+  | `jsonb`
+  | `line`
+  | `lseg`
+  | `macaddr`
+  | `macaddr8`
+  | `money`
+  | `name`
+  | `numeric`
+  | `numrange`
+  | `oid`
+  | `path`
+  | `point`
+  | `polygon`
+  | `text`
+  | `time`
+  | `timestamp`
+  | `timestamptz`
+  | `timetz`
+  | `tsquery`
+  | `tsrange`
+  | `tstzrange`
+  | `tsvector`
+  | `uuid`
+  | `varbit`
+  | `varchar`
+  | `xml`
+
+/**
+ * A {@link Parser} whose keys an editor can complete. For a parameter only: read back,
+ * a named key would be possibly undefined, which it is not in a {@link Parser}.
+ */
+export type NamedParser<Extensions = never> = Parser<Extensions> & {
+  [type in PgTypeName]?: ParseFunction<Extensions>
+}
+
 export type TransformFunction<Extensions = never> = (
   message: Row<Extensions>
 ) => Row<Extensions>
