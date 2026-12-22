@@ -560,8 +560,9 @@ defmodule Electric.Shapes.Api do
 
   # Ensure the request process is subscribed to shape events. This is needed
   # for the out-of-bounds handler which calls handle_live_request() regardless
-  # of the `live` param. Without a subscription, the process would never receive
-  # :new_changes from the consumer and would be stuck until the timeout.
+  # of the `live` param, and for a live request whose offset was behind the log
+  # but which read nothing from it. Without a subscription, the process would never
+  # receive :new_changes from the consumer and would be stuck until the timeout.
   defp ensure_subscribed(%Request{new_changes_ref: ref} = request) when not is_nil(ref) do
     request
   end
@@ -838,7 +839,7 @@ defmodule Electric.Shapes.Api do
 
     request
     |> handle_live_request()
-    |> Response.ensure_cleanup()
+    |> Response.ensure_cleanup(request)
   end
 
   defp do_serve_shape_log(%Request{} = request) do
@@ -861,7 +862,11 @@ defmodule Electric.Shapes.Api do
       {:ok, log} ->
         case peek_live_log(log, live?) do
           :empty ->
-            handle_live_request(request)
+            request = ensure_subscribed(request)
+
+            request
+            |> handle_live_request()
+            |> Response.ensure_cleanup(request)
 
           {:ok, log} ->
             up_to_date_lsn =
@@ -1024,30 +1029,38 @@ defmodule Electric.Shapes.Api do
   end
 
   defp hold_until_change(%Request{} = request) do
-    %{
-      new_changes_ref: ref,
-      handle: shape_handle,
-      api: %{long_poll_timeout: long_poll_timeout}
-    } = request
+    request = set_long_poll_deadline(request)
+    %{new_changes_ref: ref, handle: shape_handle} = request
 
     Logger.debug("Client #{inspect(self())} is waiting for changes to #{shape_handle}")
 
     ref
-    |> wait_for_live_change(long_poll_timeout)
+    |> wait_for_live_change(remaining_long_poll(request))
     |> handle_live_change_result(request)
+  end
+
+  # A request has one deadline: a wake that turns out to bring the client nothing, such as one for
+  # the offset it already holds, parks it again for what is left of the timeout, not for a new one.
+  defp set_long_poll_deadline(%Request{long_poll_deadline: nil} = request) do
+    deadline = System.monotonic_time(:millisecond) + request.api.long_poll_timeout
+    %{request | long_poll_deadline: deadline}
+  end
+
+  defp set_long_poll_deadline(%Request{} = request), do: request
+
+  defp remaining_long_poll(%Request{long_poll_deadline: deadline}) do
+    max(deadline - System.monotonic_time(:millisecond), 0)
   end
 
   # A request with `wait_for_lsn` also ends without a change once every transaction at or below
   # that LSN is covered. Each new broadcast position wakes it to check again.
   defp hold_until_change_or_covered(%Request{} = request) do
-    %{api: %{stack_id: stack_id, long_poll_timeout: long_poll_timeout}} = request
+    %{api: %{stack_id: stack_id}} = request = set_long_poll_deadline(request)
 
     case Electric.LsnTracker.subscribe_to_global_lsn_updates(stack_id) do
       {:ok, _} ->
-        deadline = System.monotonic_time(:millisecond) + long_poll_timeout
-
         try do
-          request |> covered_without_change() |> await_covered(request, deadline)
+          request |> covered_without_change() |> await_covered(request)
         after
           Electric.LsnTracker.unsubscribe_from_global_lsn_updates(stack_id)
           flush_global_lsn_updates()
@@ -1058,19 +1071,17 @@ defmodule Electric.Shapes.Api do
     end
   end
 
-  defp await_covered({:covered, covered_lsn}, request, _deadline) do
+  defp await_covered({:covered, covered_lsn}, request) do
     request
     |> update_attrs(%{ot_is_covered_response: true})
     |> Map.put(:covered_lsn, covered_lsn)
     |> no_change_response()
   end
 
-  defp await_covered(:waiting, request, deadline) do
-    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
-
-    case wait_for_live_change(request.new_changes_ref, remaining, true) do
+  defp await_covered(:waiting, request) do
+    case wait_for_live_change(request.new_changes_ref, remaining_long_poll(request), true) do
       :covered_lsn_advanced ->
-        request |> covered_without_change() |> await_covered(request, deadline)
+        request |> covered_without_change() |> await_covered(request)
 
       result ->
         handle_live_change_result(result, request)

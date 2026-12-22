@@ -111,7 +111,7 @@ defmodule Electric.Shapes.Api.Response do
     # if the request has been registered then we need to clean it up
     # by appending the cleanup/1 operation after the response stream
     if is_pid(request.new_changes_pid) do
-      ensure_cleanup(response)
+      ensure_cleanup(response, request)
     else
       final(response)
     end
@@ -124,9 +124,9 @@ defmodule Electric.Shapes.Api.Response do
   @doc false
   def finalize_for_request(%__MODULE__{finalized?: true} = response, _request), do: response
 
-  def finalize_for_request(%__MODULE__{} = response, %Api.Request{new_changes_pid: pid})
+  def finalize_for_request(%__MODULE__{} = response, %Api.Request{new_changes_pid: pid} = request)
       when is_pid(pid) do
-    ensure_cleanup(response)
+    ensure_cleanup(response, request)
   end
 
   def finalize_for_request(%__MODULE__{} = response, %Api.Request{}) do
@@ -142,14 +142,17 @@ defmodule Electric.Shapes.Api.Response do
   @doc """
   Response for a live request whose client cancelled mid-long-poll.
   """
-  def client_disconnect(%Api.Request{response: response}) do
-    ensure_cleanup(%{
-      response
-      | status: @client_disconnect_status,
-        chunked: false,
-        up_to_date: false,
-        body: []
-    })
+  def client_disconnect(%Api.Request{response: response} = request) do
+    ensure_cleanup(
+      %{
+        response
+        | status: @client_disconnect_status,
+          chunked: false,
+          up_to_date: false,
+          body: []
+      },
+      request
+    )
   end
 
   def invalid_request(api_or_request, args) do
@@ -172,7 +175,7 @@ defmodule Electric.Shapes.Api.Response do
   end
 
   # A client-disconnect response has no reader: the empty body is still
-  # drained so the cleanup operations appended by ensure_cleanup/1 run, and
+  # drained so the cleanup operations appended by ensure_cleanup/2 run, and
   # send_resp still fires to satisfy the Plug contract — having consumed the
   # rst_stream notification, Bandit silently discards frames addressed to the
   # reset stream (and on HTTP/1 the send raises Bandit.TransportError, which
@@ -218,15 +221,19 @@ defmodule Electric.Shapes.Api.Response do
   # return the body to the conn otherwise we'd be reducing the active reader
   # count either before or during the period when the client is reading the
   # response.
-  def ensure_cleanup(%__MODULE__{finalized?: true} = response) do
+  #
+  # The subscription to drop is the request's: a rotation response names the
+  # handle that replaced the one the request listened to.
+  def ensure_cleanup(%__MODULE__{finalized?: true} = response, _request) do
     response
   end
 
-  def ensure_cleanup(%__MODULE__{} = response) do
-    %{response | finalized?: true, body: append_cleanup_operation(response)}
+  def ensure_cleanup(%__MODULE__{} = response, %Api.Request{} = request) do
+    %{response | finalized?: true, body: append_cleanup_operation(response, request)}
   end
 
-  defp append_cleanup_operation(%{body: body} = response) do
+  defp append_cleanup_operation(%{body: body} = response, request) do
+    %{handle: shape_handle, api: %{stack_id: stack_id}} = request
     request_pid = self()
 
     Stream.transform(
@@ -244,28 +251,19 @@ defmodule Electric.Shapes.Api.Response do
         response
       end,
       fn elem, response -> {[elem], response} end,
-      &clean_up/1
+      fn _response -> clean_up_change_listener(stack_id, shape_handle) end
     )
   end
 
-  defp clean_up(response) do
-    response
-    |> clean_up_change_listener()
-  end
-
-  defp clean_up_change_listener(%__MODULE__{handle: shape_handle} = response)
-       when not is_nil(shape_handle) do
-    %{api: %{stack_id: stack_id}} = response
+  defp clean_up_change_listener(stack_id, shape_handle) when not is_nil(shape_handle) do
     # Ensure registry is still runnning and unregister handle
     registry = Electric.StackSupervisor.registry_name(stack_id)
 
     if GenServer.whereis(registry) != nil,
       do: Registry.unregister(registry, shape_handle)
-
-    response
   end
 
-  defp clean_up_change_listener(%__MODULE__{} = response), do: response
+  defp clean_up_change_listener(_stack_id, nil), do: :ok
 
   defp put_resp_headers(conn, %__MODULE__{response_type: :subset} = response) do
     conn

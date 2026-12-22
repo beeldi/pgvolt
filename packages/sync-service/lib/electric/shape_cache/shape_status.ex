@@ -311,28 +311,38 @@ defmodule Electric.ShapeCache.ShapeStatus do
       indexed? = Filter.indexed_shape?(shape)
       {{oid, relation}, with_generated_cols?} = RelationTracker.publication_filter(shape)
 
-      # Add the lookup last as it is the one that enables clients to find the shape
-      with {:ok, shape_digest} <- ShapeDb.add_shape(stack_id, shape, shape_handle) do
-        if :ets.insert_new(
-             shape_meta_table(stack_id),
-             # Generation 0 is safe here: add_shape only runs in active mode,
-             # and refresh/1 (which sweeps by generation) only runs before active.
-             # They are sequentially ordered by the Connection.Manager state machine.
-             {shape_handle, shape_digest, false, nil, 0}
-           ) do
-          # the name first: a row the routing state holds can always find it
-          root_table = root_table_ref(stack_id, oid, relation)
+      shape_digest = Shape.comparable_digest(shape)
 
-          :ets.insert(
-            shape_indexability_table(stack_id),
-            {shape_handle, indexed?, root_table, with_generated_cols?}
-          )
+      # This row goes in before the catalog lists the shape: a concurrent request that finds the
+      # handle there checks it against this table, and is told to refetch when it is missing.
+      if :ets.insert_new(
+           shape_meta_table(stack_id),
+           # Generation 0 is safe here: add_shape only runs in active mode,
+           # and refresh/1 (which sweeps by generation) only runs before active.
+           # They are sequentially ordered by the Connection.Manager state machine.
+           {shape_handle, shape_digest, false, nil, 0}
+         ) do
+        # The routing state only takes a shape the catalog accepted: a relation tracker that
+        # restores from it meanwhile would keep the table of a refused one published.
+        case ShapeDb.add_shape(stack_id, shape, shape_handle) do
+          {:ok, _shape_digest} ->
+            # the name first: a row the routing state holds can always find it
+            root_table = root_table_ref(stack_id, oid, relation)
 
-          increment_shape_counts(stack_id, indexed?)
-          {:ok, shape_handle}
-        else
-          {:error, "duplicate shape #{inspect(shape_handle)}: #{inspect(shape)}"}
+            :ets.insert(
+              shape_indexability_table(stack_id),
+              {shape_handle, indexed?, root_table, with_generated_cols?}
+            )
+
+            increment_shape_counts(stack_id, indexed?)
+            {:ok, shape_handle}
+
+          {:error, _reason} = error ->
+            :ets.delete(shape_meta_table(stack_id), shape_handle)
+            error
         end
+      else
+        {:error, "duplicate shape #{inspect(shape_handle)}: #{inspect(shape)}"}
       end
     end)
   end

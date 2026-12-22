@@ -1371,6 +1371,154 @@ defmodule Electric.Shapes.ApiTest do
     end
 
     @tag long_poll_timeout: 100
+    test "wakes on a change after an offset behind the log read nothing", ctx do
+      last_offset = LogOffset.increment(@test_offset)
+      next_offset = LogOffset.increment(last_offset)
+
+      patch_shape_cache(
+        has_shape?: fn @test_shape_handle, _opts -> true end,
+        await_snapshot_start: fn @test_shape_handle, _ -> :started end
+      )
+
+      expect_shape_cache(
+        resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+          {@test_shape_handle, last_offset}
+        end,
+        resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+          # The change comes once the request has read the empty log and is about to park.
+          Registry.dispatch(ctx.registry, @test_shape_handle, fn [{pid, ref}] ->
+            send(pid, {ref, :new_changes, next_offset})
+          end)
+
+          {@test_shape_handle, last_offset}
+        end
+      )
+
+      patch_storage(
+        for_shape: fn @test_shape_handle, _opts -> @test_opts end,
+        get_chunk_end_log_offset: fn _, @test_opts -> nil end,
+        get_log_stream: fn
+          @test_offset, ^last_offset, @test_opts ->
+            []
+
+          @test_offset, ^next_offset, @test_opts ->
+            [Jason.encode!(%{key: "log1", value: "foo", headers: %{}, offset: next_offset})]
+        end
+      )
+
+      assert {:ok, request} =
+               Api.validate(ctx.api, %{
+                 table: "public.users",
+                 offset: "#{@test_offset}",
+                 handle: @test_shape_handle,
+                 live: true
+               })
+
+      response = Api.serve_shape_response(request)
+
+      assert response.status == 200
+
+      assert [%{"key" => "log1"}, %{headers: %{control: "up-to-date"}}] =
+               response_body(response)
+
+      assert [] = Registry.lookup(ctx.registry, @test_shape_handle)
+    end
+
+    # A connection's process serves the next request too, so what it listened to must not outlive
+    # the response. `behind` is a request that subscribes only once it has read an empty log.
+    for {position, last_offset} <- [
+          {"at the end of", @test_offset},
+          {"behind", LogOffset.increment(@test_offset)}
+        ],
+        {outcome, resolved_handle, status} <- [
+          {"times out", @test_shape_handle, 200},
+          {"is told the shape was replaced", "replacement-handle", 409}
+        ] do
+      @tag long_poll_timeout: 100
+      test "a request #{position} the log that #{outcome} leaves no subscription", ctx do
+        last_offset = unquote(Macro.escape(last_offset))
+
+        patch_shape_cache(
+          has_shape?: fn @test_shape_handle, _opts -> true end,
+          await_snapshot_start: fn @test_shape_handle, _ -> :started end
+        )
+
+        expect_shape_cache(
+          resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+            {@test_shape_handle, last_offset}
+          end,
+          resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+            assert [_] = Registry.lookup(ctx.registry, @test_shape_handle)
+            {unquote(resolved_handle), last_offset}
+          end
+        )
+
+        patch_storage(
+          for_shape: fn @test_shape_handle, _opts -> @test_opts end,
+          get_chunk_end_log_offset: fn _, @test_opts -> nil end,
+          get_log_stream: fn @test_offset, ^last_offset, @test_opts -> [] end
+        )
+
+        assert {:ok, request} =
+                 Api.validate(ctx.api, %{
+                   table: "public.users",
+                   offset: "#{@test_offset}",
+                   handle: @test_shape_handle,
+                   live: true
+                 })
+
+        response = Api.serve_shape_response(request)
+        assert response.status == unquote(status)
+        assert [_ | _] = response_body(response)
+
+        assert [] = Registry.lookup(ctx.registry, @test_shape_handle)
+      end
+    end
+
+    @tag long_poll_timeout: 500
+    test "wakes that bring nothing new do not extend the long poll", ctx do
+      patch_shape_cache(
+        resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+          {@test_shape_handle, @test_offset}
+        end,
+        has_shape?: fn @test_shape_handle, _opts -> true end,
+        await_snapshot_start: fn @test_shape_handle, _ -> :started end
+      )
+
+      patch_storage(
+        for_shape: fn @test_shape_handle, _opts -> @test_opts end,
+        get_chunk_end_log_offset: fn _, @test_opts -> nil end,
+        get_log_stream: fn @test_offset, @test_offset, @test_opts ->
+          # Each read is followed, before the timeout, by a wake for the offset the client holds.
+          [ref] = Registry.values(ctx.registry, @test_shape_handle, self())
+          Process.send_after(self(), {ref, :new_changes, @test_offset}, 10)
+          []
+        end
+      )
+
+      task =
+        Task.async(fn ->
+          assert {:ok, request} =
+                   Api.validate(ctx.api, %{
+                     table: "public.users",
+                     offset: "#{@test_offset}",
+                     handle: @test_shape_handle,
+                     live: true
+                   })
+
+          response = Api.serve_shape_response(request)
+          {response, response_body(response)}
+        end)
+
+      assert {:ok, {response, body}} =
+               Task.yield(task, @receive_timeout) || Task.shutdown(task, :brutal_kill)
+
+      assert response.status == 200
+      assert response.no_changes
+      assert [%{headers: %{control: "up-to-date"}}] = body
+    end
+
+    @tag long_poll_timeout: 100
     test "picks up shape rotation missed between loading shape and listening for changes", ctx do
       expect_shape_cache(
         resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->

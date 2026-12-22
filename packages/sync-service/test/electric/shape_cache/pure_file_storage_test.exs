@@ -1589,6 +1589,17 @@ defmodule Electric.ShapeCache.PureFileStorageTest do
       :ok
     end
 
+    # A shape's consumer opens its store, traps exits, and stops on one it does not expect. The boot
+    # id comes from a command on some platforms, whose port is linked to the process that runs it.
+    test "opening a store leaves no message to the process that opens it", %{opts: opts} do
+      :persistent_term.erase({PureFileStorage, :boot_id})
+      Process.flag(:trap_exit, true)
+
+      PureFileStorage.init_writer!(opts, @shape)
+
+      refute_receive {:EXIT, _pid_or_port, _reason}
+    end
+
     test "incomplete transaction write before crash is discarded", %{opts: opts} do
       # Transaction got partially flushed, but not "closed" i.e. persisted boundary wasn't updated
       File.open!(

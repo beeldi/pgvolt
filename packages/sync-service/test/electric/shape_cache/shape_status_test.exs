@@ -443,6 +443,49 @@ defmodule Electric.ShapeCache.ShapeStatusTest do
     end
   end
 
+  describe "add_shape/2" do
+    test "the tables know a handle by the time a lookup by shape returns it", ctx do
+      {:ok, state, []} = new_state(ctx)
+      test_pid = self()
+
+      Repatch.patch(ShapeStatus.ShapeDb, :add_shape, fn stack_id, shape, handle ->
+        result = Repatch.real(ShapeStatus.ShapeDb.add_shape(stack_id, shape, handle))
+
+        assert {:ok, ^handle} = ShapeStatus.fetch_handle_by_shape(stack_id, shape)
+        assert ShapeStatus.has_shape_handle?(stack_id, handle)
+        assert :ok = ShapeStatus.validate_shape_handle(stack_id, handle, shape)
+
+        send(test_pid, {:published, handle})
+        result
+      end)
+
+      assert {:ok, handle} = ShapeStatus.add_shape(state, shape!())
+      assert_received {:published, ^handle}
+    end
+
+    test "leaves nothing behind when the catalog refuses the shape", ctx do
+      {:ok, state, []} = new_state(ctx)
+      test_pid = self()
+
+      publication_filters = fn ->
+        ShapeStatus.reduce_publication_filters(state, [], &[&1 | &2])
+      end
+
+      Repatch.patch(ShapeStatus.ShapeDb, :add_shape, fn _stack_id, _shape, handle ->
+        # A relation tracker that restores now would count what it reads here for good.
+        assert [] = publication_filters.()
+        send(test_pid, {:refused, handle})
+        {:error, :buffer_full}
+      end)
+
+      assert {:error, :buffer_full} = ShapeStatus.add_shape(state, shape!())
+      assert_received {:refused, handle}
+      refute ShapeStatus.has_shape_handle?(state, handle)
+      assert [] = publication_filters.()
+      assert %{total: 0, indexed: 0, unindexed: 0} = ShapeStatus.shape_counts(state)
+    end
+  end
+
   describe "high concurrency" do
     @num_shapes_to_seed 10_000
     setup ctx do
