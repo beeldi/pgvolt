@@ -585,7 +585,7 @@ Common causes:
 When the schema of a table used by a shape changes — for example, adding, removing, or renaming a column — Electric automatically invalidates all shapes on that table. This is because the shape log was built against the old schema and may be missing data for new columns or contain references to removed ones.
 
 Electric detects schema changes in two ways:
-- **Relation messages** — when Postgres streams a relation message indicating the table structure has changed, Electric immediately invalidates affected shapes.
+- **Relation messages** — when Postgres streams a relation message indicating the table structure has changed, Electric immediately invalidates affected shapes: the ones that send or filter on a changed column, on the table itself or on the partitioned table it belongs to.
 - **Periodic reconciliation** — a background process checks every 60 seconds whether cached table metadata still matches the actual database schema, catching changes that may not trigger a relation message (such as adding a default value to an existing column).
 
 ### Shape eviction (max shapes limit)

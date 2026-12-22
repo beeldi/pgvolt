@@ -17,7 +17,7 @@ defmodule Electric.Shapes.Partitions do
   @type t :: %__MODULE__{
           inspector: Inspector.inspector(),
           active: non_neg_integer(),
-          partitions: %{partition_table() => root_table()},
+          partitions: %{partition_table() => [root_table()]},
           partition_ownership: %{Electric.relation() => MapSet.t(shape_id())}
         }
   @type options :: [{:inspector, Inspector.inspector()}]
@@ -67,7 +67,8 @@ defmodule Electric.Shapes.Partitions do
           state
           |> Map.update!(:partitions, fn partitions ->
             Enum.reduce(children, partitions, fn child, partitions ->
-              Map.put(partitions, child, [root_table])
+              # a partition of a partition is below more than one table that shapes can be on
+              Map.update(partitions, child, [root_table], &Enum.uniq([root_table | &1]))
             end)
           end)
           |> Map.update!(:partition_ownership, fn ownership ->
@@ -139,33 +140,48 @@ defmodule Electric.Shapes.Partitions do
   def handle_relation(%__MODULE__{} = state, %Relation{} = relation) do
     table = table(relation)
 
-    case Inspector.load_relation_info(relation.id, state.inspector) do
-      {:ok, %{parent: {_, _} = parent}} ->
-        # TODO: we should probabaly have a way to clean the inspector cache
-        # just based on the relation, there's a chance that this results in
-        # a query to pg just to then drop the info
-        with {:ok, {parent_id, _}} <-
-               Inspector.load_relation_oid(parent, state.inspector) do
-          Inspector.clean(parent_id, state.inspector)
-        end
-
-        {:ok, state |> Map.update!(:partitions, &Map.put(&1, table, [parent])) |> update_active()}
-
-      {:ok, _} ->
-        # not a partition (any more): a detached partition, or a plain table recreated under a
-        # dropped partition's name, must stop sending its changes to the old root
+    case load_roots(state, relation.id) do
+      {:ok, []} ->
+        # not a partition (any more): a detached partition, a plain table recreated under a
+        # dropped partition's name, or a table dropped (or dropped and recreated under a new oid)
+        # between the relation message being written to the WAL and us introspecting it. It must
+        # stop sending its changes to the old root
         {:ok, forget_partition(state, table)}
 
-      :table_not_found ->
-        # the table was dropped (or dropped and recreated under a new oid)
-        # between the relation message being written to the WAL and us
-        # introspecting it, so there are no partitions left to track
-        {:ok, forget_partition(state, table)}
+      {:ok, roots} ->
+        {:ok, state |> Map.update!(:partitions, &Map.put(&1, table, roots)) |> update_active()}
 
       {:error, reason} ->
         {:error, reason}
     end
   end
+
+  # The tables a table is a partition of, from its parent up to the root
+  defp load_roots(state, relation_id) do
+    with {:ok, %{parent: {_, _} = parent}} <-
+           Inspector.load_relation_info(relation_id, state.inspector),
+         {:ok, {parent_id, _}} <- Inspector.load_relation_oid(parent, state.inspector),
+         {:ok, roots} <- load_roots(state, parent_id) do
+      {:ok, [parent | roots]}
+    else
+      {:ok, _not_a_partition} -> {:ok, []}
+      :table_not_found -> {:ok, []}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  The tables that changes to `relation` are expanded to: the ones it is a partition of.
+  """
+  @spec roots(t(), partition_table()) :: [root_table()]
+  def roots(%__MODULE__{partitions: partitions}, relation), do: Map.get(partitions, relation, [])
+
+  @doc """
+  Whether any shape reads `relation`, directly or as a partition of its root table.
+  """
+  @spec read_by_shapes?(t(), Electric.relation()) :: boolean()
+  def read_by_shapes?(%__MODULE__{partition_ownership: ownership}, relation),
+    do: is_map_key(ownership, relation)
 
   # Changes are mapped to their root by table name, so a stale entry would send the changes of the
   # next table with that name to the old root. Only the mapping goes: `partition_ownership` keeps

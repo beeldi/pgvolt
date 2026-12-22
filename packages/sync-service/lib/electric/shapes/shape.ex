@@ -1429,8 +1429,20 @@ defmodule Electric.Shapes.Shape do
     Enum.any?(
       columns ++ Map.get(shape, :localized_backing_columns, []),
       &(&1 in affected_columns)
-    )
+    ) or where_reads_any?(shape.where, affected_columns)
   end
+
+  @doc """
+  Whether a where clause reads one of `columns`.
+
+  The clause was parsed for the types its columns had, so a change to one of them leaves it
+  comparing values of the old type, whether or not the shape sends that column.
+  """
+  @spec where_reads_any?(Expr.t() | nil, [Changes.db_identifier()]) :: boolean()
+  def where_reads_any?(%Expr{used_refs: used_refs}, [_ | _] = columns),
+    do: Enum.any?(columns, &is_map_key(used_refs, [&1]))
+
+  def where_reads_any?(_where, _columns), do: false
 
   @doc false
   @spec to_json_safe(t()) :: map()

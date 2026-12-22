@@ -51,6 +51,7 @@ defmodule Electric do
         db_pool_size: #{default.(:db_pool_size)},
         replication_stream_id: #{default.(:replication_stream_id)},
         replication_slot_temporary?: #{default.(:replication_slot_temporary?)},
+        replication_slot_failover?: #{default.(:replication_slot_failover?)},
         max_txn_size: #{default.(:max_txn_size)},
         # HTTP API
         service_port: #{default.(:service_port)},

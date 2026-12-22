@@ -451,6 +451,9 @@ defmodule Electric.Replication.ShapeLogCollector do
         # Consecutive honored deferral answers per shape since its last real
         # flush progress; past the round limit the answers stop being honored.
         deferral_rounds: %{},
+        # Per table oid, the columns its shapes were built with, kept from the clean of the cache
+        # until they are compared with the current ones (see refresh_table/2).
+        uncompared_columns: %{},
         # Shapes whose writer exited on a fragment of the open transaction without a verdict on
         # the shape (see finalize_publish/6); the commit pins their flush entries.
         undelivered_pins: MapSet.new(),
@@ -2519,28 +2522,153 @@ defmodule Electric.Replication.ShapeLogCollector do
     # whose cache clean then depended on a downstream consumer's clean_table -- and that never
     # runs when the changed table has no active consumer, leaving the stale entry until the
     # periodic SchemaReconciler.
-    Inspector.clean(updated_rel.id, state.inspector)
+    state = refresh_table(state, {rel.id, {rel.schema, rel.table}})
 
-    case Partitions.handle_relation(state.partitions, updated_rel) do
-      {:ok, partitions} ->
-        state = %{state | partitions: partitions}
+    # Every read of the catalog is made before anything is published: one that fails has the event
+    # redelivered, and what was published by then would be published again.
+    with {:ok, state} <- refresh_partition_roots(state, rel, []),
+         {:ok, changed_columns, changed_roots, state} <- compare_columns(state, rel.id) do
+      {relation_status, updated_rel} =
+        case changed_columns do
+          [] ->
+            {relation_status, updated_rel}
 
-        with {:ok, state} <- publish_relation(state, updated_rel, relation_status) do
-          :ok =
-            PersistentReplicationState.set_tracked_relations(
-              tracker_state,
-              state.persistent_replication_data_opts
-            )
-
-          {:ok, %{state | tracked_relations: tracker_state}}
+          changed ->
+            affected_columns = Enum.uniq(updated_rel.affected_columns ++ changed)
+            {:changed, %{updated_rel | affected_columns: affected_columns}}
         end
 
-      {:error, reason} ->
+      {:ok, state} = publish_relation(state, updated_rel, relation_status)
+
+      state =
+        Enum.reduce(changed_roots, state, fn root_rel, state ->
+          {:ok, state} = publish_relation(state, root_rel, :changed)
+          state
+        end)
+
+      :ok =
+        PersistentReplicationState.set_tracked_relations(
+          tracker_state,
+          state.persistent_replication_data_opts
+        )
+
+      {:ok, %{state | tracked_relations: tracker_state}}
+    else
+      {:error, reason, state} ->
         Logger.warning(
           "Failed to introspect relation #{Electric.Utils.inspect_relation({updated_rel.schema, updated_rel.table})}: #{inspect(reason)}. Replication is paused until introspection succeeds"
         )
 
         {normalize_inspector_error(reason), state}
+    end
+  end
+
+  # The cache holds the columns the shapes on a table were built with, and cleaning it drops them,
+  # so they are kept until they have been compared with the current ones. The tracker cannot stand
+  # in for them: it knows nothing of a table until its first relation message, which already
+  # describes the table as altered.
+  defp refresh_table(state, {relation_id, relation}) do
+    uncompared =
+      Map.get_lazy(state.uncompared_columns, relation_id, fn ->
+        {relation, cached_columns(state, relation_id, relation)}
+      end)
+
+    Inspector.clean(relation_id, state.inspector)
+
+    put_in(state.uncompared_columns[relation_id], uncompared)
+  end
+
+  # The stream describes the partitions a write went to and never the tables above them, so a
+  # change to those shows only against what is cached for them. What is cached of a root also says
+  # what is above it, so the roots are looked up again once they have been refreshed.
+  defp refresh_partition_roots(state, rel, refreshed) do
+    with {:ok, partitions} <- Partitions.handle_relation(state.partitions, rel),
+         {:ok, roots} <- load_oids(state, Partitions.roots(partitions, {rel.schema, rel.table})) do
+      case roots -- refreshed do
+        [] ->
+          {:ok, %{state | partitions: partitions}}
+
+        stale ->
+          stale
+          |> Enum.reduce(state, &refresh_table(&2, &1))
+          |> refresh_partition_roots(rel, stale ++ refreshed)
+      end
+    else
+      {:error, reason} -> {:error, reason, state}
+    end
+  end
+
+  defp load_oids(state, relations) do
+    Enum.reduce_while(relations, {:ok, []}, fn relation, {:ok, oid_relations} ->
+      case Inspector.load_relation_oid(relation, state.inspector) do
+        {:ok, oid_relation} -> {:cont, {:ok, [oid_relation | oid_relations]}}
+        :table_not_found -> {:cont, {:ok, oid_relations}}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  # Comparing a root with what was cached for it, and not a partition with its previous message,
+  # ends the shapes on the root once and not once per partition. Every table refreshed is compared,
+  # also one that turned out not to be above the partition any more: nothing else would notice what
+  # changed in it, since the cache no longer has its previous columns.
+  defp compare_columns(state, relation_id) do
+    {{_relation, known_columns}, uncompared_roots} =
+      Map.pop!(state.uncompared_columns, relation_id)
+
+    with {:ok, changed_columns, _columns} <- changed_columns(state, relation_id, known_columns),
+         {:ok, changed_roots} <- changed_roots(state, uncompared_roots) do
+      {:ok, changed_columns, changed_roots, %{state | uncompared_columns: %{}}}
+    else
+      {:error, reason} -> {:error, reason, state}
+    end
+  end
+
+  defp changed_roots(state, uncompared_roots) do
+    Enum.reduce_while(uncompared_roots, {:ok, []}, fn {root_id, {{schema, table}, known_columns}},
+                                                      {:ok, changed_roots} ->
+      case changed_columns(state, root_id, known_columns) do
+        {:ok, [], _columns} ->
+          {:cont, {:ok, changed_roots}}
+
+        {:ok, changed, columns} ->
+          root_rel = %Relation{
+            id: root_id,
+            schema: schema,
+            table: table,
+            columns: AffectedColumns.describe_columns(columns),
+            affected_columns: changed
+          }
+
+          {:cont, {:ok, [root_rel | changed_roots]}}
+
+        {:error, _reason} = error ->
+          {:halt, error}
+      end
+    end)
+  end
+
+  defp changed_columns(_state, _relation_id, []), do: {:ok, [], []}
+
+  defp changed_columns(state, relation_id, known_columns) do
+    case Inspector.load_column_info(relation_id, state.inspector) do
+      {:ok, columns} ->
+        {:ok, AffectedColumns.changed_columns(known_columns, columns), columns}
+
+      :table_not_found ->
+        {:ok, [], []}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp cached_columns(state, relation_id, relation) do
+    with true <- Partitions.read_by_shapes?(state.partitions, relation),
+         {:ok, columns} <- Inspector.load_column_info(relation_id, state.inspector) do
+      columns
+    else
+      _no_shape_or_unreadable -> []
     end
   end
 

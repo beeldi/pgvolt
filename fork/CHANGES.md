@@ -19,12 +19,12 @@ additions and performance switches are opt-in and off by default.
 | Category                            |                               Count | Summary                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ----------------------------------- | ----------------------------------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Security & hardening**            |                25+ fixes & defaults | Authentication and config validation, TLS `verify-ca`/`verify-full`, strict request-parameter and cache-key isolation, credential redaction, SHA-256 handle digests, query/response/memory bounds, compaction isolation, and least-privilege container/network defaults (see [Before you switch](#before-you-switch), [Access and exposure](#access-and-exposure), and [SECURITY.md](../SECURITY.md)).                                                                                                    |
-| **Fixes & improvements**            |                                 154 | Itemized under [Fixes and improvements](#fixes-and-improvements): `24` where-clause and subquery parity, `26` storage and compaction durability, `31` replication and restart recovery, `14` shape catalog, `12` change routing, `8` HTTP API, `5` logging/telemetry, `2` release image, `24` TypeScript client, `8` Elixir client.                                                                                                                                                                       |
+| **Fixes & improvements**            |                                 158 | Itemized under [Fixes and improvements](#fixes-and-improvements): `24` where-clause and subquery parity, `26` storage and compaction durability, `32` replication and restart recovery, `14` shape catalog, `15` change routing, `8` HTTP API, `5` logging/telemetry, `2` release image, `24` TypeScript client, `8` Elixir client.                                                                                                                                                                       |
 | **Default behaviour differences**   |                                  47 | Always-on changes documented under [Default behaviour that differs from upstream](#default-behaviour-that-differs-from-upstream), plus `17` migration notes (`12` upstream-to-fork, `5` fork-to-upstream) under [Before you switch](#before-you-switch).                                                                                                                                                                                                                                                  |
 | **Performance & scale**             |             Always-on + 10 switches | Always-on speedups preventing WAL stalls, boot OOMs, and deploy hangs (`23.3 ms` to `6.0 µs` multi-tenant filter routing, `4.2 s` to `17 ms` wide fan-out, `489.3 MB` to `2.9 MB` boot fold RAM, `4x` smaller compressed catalog, `>10x` cold-cache open, `>3x` parallel restore, `14 min` to `1.1 s` graceful shutdown), plus `10` opt-in high-scale and failover switches (`6-8x` faster write-storm WAL catch-up, zero-resync replica promotion; see [Performance and scale](#performance-and-scale)). |
-| **New configuration options**       |                                  30 | New `ELECTRIC_*` options added in `runtime.exs` and documented in [fork/docs/sync/api/config.md](docs/sync/api/config.md) (`10` opt-in switches, `1` arena-reclaim threshold, and `19` operational, resilience, and security options), alongside newly documented `ELECTRIC_LIVE_DASHBOARD_PORT` and changed default `RELEASE_DISTRIBUTION=none`.                                                                                                                                                         |
+| **New configuration options**       |                                  31 | New `ELECTRIC_*` options added in `runtime.exs` and documented in [fork/docs/sync/api/config.md](docs/sync/api/config.md) (`10` opt-in switches, `1` arena-reclaim threshold, and `20` operational, resilience, and security options), alongside newly documented `ELECTRIC_LIVE_DASHBOARD_PORT` and changed default `RELEASE_DISTRIBUTION=none`.                                                                                                                                                         |
 | **Experimental HTTP API additions** |                                   8 | Opt-in endpoints and parameters documented in [packages/sync-service/README.md](../packages/sync-service/README.md): subset snapshot row cap, full transaction provenance, live-request multiplexing, locale-projected columns, covered LSN wait, shape generation reclaim, read-only health probes (`/v1/health?require=read_only`), and stateless request-body shape requests (`POST /v1/shape` behind `post_shape_requests`).                                                                          |
-| **Verification added**              | 162 test files, formal verification | `152` test files (plus `1` fixture module) in `sync-service`, `6` in `typescript-client`, `2` in `elixir-client`, `1` in `electric-telemetry`, `1` Lux suite in `integration-tests`, plus TLC-checked TLA+ formal verification (`ReplicationFlush.tla`, `SubqueryMoves.tla`) under [fork/tla](tla/README.md).                                                                                                                                                                                             |
+| **Verification added**              | 172 test files, formal verification | `160` test files (plus `1` fixture module) in `sync-service`, `8` in `typescript-client`, `2` in `elixir-client`, `1` in `electric-telemetry`, `1` Lux suite in `integration-tests`, plus TLC-checked TLA+ formal verification (`ReplicationFlush.tla`, `SubqueryMoves.tla`) under [fork/tla](tla/README.md).                                                                                                                                                                                             |
 
 ## Performance and scale
 
@@ -95,6 +95,8 @@ All `10` switches default to off and are exercised off and on in CI:
   `ELECTRIC_INGEST_PRIORITY_HIGH` (prevent live HTTP serving from starving WAL ingest), and
   `ELECTRIC_KEEP_SHAPES_ON_PROMOTION` (preserve cached shapes and full-provenance source
   generations across Postgres replica promotions and failovers).
+  `ELECTRIC_REPLICATION_SLOT_FAILOVER` makes the replication slot one that PostgreSQL 17 and
+  later copies to its standbys, so it is still there after the promotion.
 
 ## Before you switch
 
@@ -425,6 +427,15 @@ dropped from one that includes it.
   relations per shard once instead of letting each shard re-hash every handle, and deduplicates
   multi-shard payload preparation and arena writes across shards when `ELECTRIC_WORKER_PREPARE` is
   on.
+- A change to a column that only a shape's `where` clause reads starts the shape over, as a change
+  to a column it sends does. Upstream goes on comparing values of the old type, and rows that do not
+  fit it never arrive.
+- A changed column starts the shapes over whether or not the stream had described the table before,
+  and on a partitioned table too. Upstream compares a table with its previous relation message only:
+  a change made before the first one goes unnoticed, and a partitioned table never gets one. A new
+  collation or place in the primary key counts as a change too, though no relation message shows it.
+- A shape on a table whose partitions are partitioned in turn receives the changes written to them.
+  Upstream maps a partition to its direct parent only, so such a shape keeps its initial rows.
 
 ### Storage
 
@@ -554,6 +565,9 @@ dropped from one that includes it.
   the purge in the timeline. Opening an existing slot leaves no new purge intent. Instances
   waiting for the lock can serve stored shapes read-only during a provisional slot creation.
   A timeline record that cannot be read also triggers a purge.
+- A stack asked to drop its replication slot on stop waits for the replication backend to end
+  first, on PostgreSQL 14 and later. Postgres refuses to drop a slot that is still in use, so the
+  slot could stay behind and hold back WAL removal.
 - Random temporary slots use a publication with the same random suffix when Electric chooses
   and manages the publication. Electric drops that publication on clean shutdown.
 - Standbys load completed shapes for early reads and wait for the replication lock before

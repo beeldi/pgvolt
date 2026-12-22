@@ -2340,6 +2340,133 @@ defmodule Electric.Plug.RouterTest do
       assert get_resp_schema(conn)["id"]["not_null"]
     end
 
+    # Nothing is written before the change, so the first thing the stream says of the table already
+    # has the new type.
+    for {reads, params} <- [
+          {"sends", [columns: "id,rank"]},
+          {"only filters on", [columns: "id,name", where: "rank > 5"]}
+        ],
+        {kind, tables} <- [
+          {"plain", ["CREATE TABLE employees (id INT PRIMARY KEY, name TEXT, rank INT)"]},
+          {"partitioned",
+           [
+             "CREATE TABLE employees (id INT PRIMARY KEY, name TEXT, rank INT) PARTITION BY RANGE (id)",
+             "CREATE TABLE employees_all PARTITION OF employees DEFAULT"
+           ]},
+          {"twice partitioned",
+           [
+             "CREATE TABLE employees (id INT PRIMARY KEY, name TEXT, rank INT) PARTITION BY RANGE (id)",
+             "CREATE TABLE employees_all PARTITION OF employees DEFAULT PARTITION BY RANGE (id)",
+             "CREATE TABLE employees_all_all PARTITION OF employees_all DEFAULT"
+           ]}
+        ] do
+      @tag with_sql: tables
+      test "GET starts a shape on a #{kind} table over when a column it #{reads} changes type",
+           %{opts: opts, db_conn: db_conn} do
+        request = make_shape_req("employees", unquote(params))
+        assert {req, 200, _} = shape_req(request, opts)
+
+        Postgrex.query!(db_conn, "ALTER TABLE employees ALTER rank TYPE BIGINT", [])
+        Postgrex.query!(db_conn, "INSERT INTO employees VALUES (1, 'a', 30000000000)", [])
+
+        assert Support.TestUtils.wait_until(fn -> match?({_, 409, _}, shape_req(req, opts)) end)
+        assert {_, 200, [%{"value" => %{"id" => "1"}} | _]} = shape_req(request, opts)
+      end
+    end
+
+    # The type stays text, so the relation message does not show the change.
+    for {kind, tables} <- [
+          {"plain", ["CREATE TABLE employees (id INT PRIMARY KEY, name TEXT COLLATE \"C\")"]},
+          {"twice partitioned",
+           [
+             "CREATE TABLE employees (id INT PRIMARY KEY, name TEXT COLLATE \"C\") PARTITION BY RANGE (id)",
+             "CREATE TABLE employees_all PARTITION OF employees DEFAULT PARTITION BY RANGE (id)",
+             "CREATE TABLE employees_all_all PARTITION OF employees_all DEFAULT"
+           ]}
+        ] do
+      @tag with_sql: tables
+      test "GET starts a shape on a #{kind} table over when a column its filter reads changes collation",
+           %{opts: opts, db_conn: db_conn} do
+        request = make_shape_req("employees", columns: "id", where: "name = 'north'")
+        assert {req, 200, _} = shape_req(request, opts)
+
+        Postgrex.query!(
+          db_conn,
+          ~s|ALTER TABLE employees ALTER name TYPE TEXT COLLATE "en-x-icu"|,
+          []
+        )
+
+        Postgrex.query!(db_conn, "INSERT INTO employees VALUES (1, 'north')", [])
+
+        assert Support.TestUtils.wait_until(fn -> match?({_, 409, _}, shape_req(req, opts)) end)
+        assert {_, 200, [%{"value" => %{"id" => "1"}} | _]} = shape_req(request, opts)
+      end
+    end
+
+    @tag with_sql: [
+           "CREATE TABLE employees (id INT, division_id INT, PRIMARY KEY (id, division_id)) PARTITION BY RANGE (id)",
+           "CREATE TABLE employees_1 PARTITION OF employees FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (division_id)",
+           "CREATE TABLE employees_1_1 PARTITION OF employees_1 FOR VALUES FROM (0) TO (10)"
+         ]
+    test "GET sends the changes of a partition of a partition to a shape on the root",
+         %{opts: opts, db_conn: db_conn} do
+      assert {req, 200, _} = shape_req(make_shape_req("employees"), opts)
+
+      for {statement, id, operation} <- [
+            {"INSERT INTO employees VALUES (1, 1), (2, 1)", "2", "insert"},
+            {"DELETE FROM employees WHERE id = 1", "1", "delete"}
+          ] do
+        Postgrex.query!(db_conn, statement, [])
+
+        assert Support.TestUtils.wait_until(fn ->
+                 assert {_, 200, rows} = shape_req(req, opts)
+
+                 Enum.any?(
+                   rows,
+                   &match?(
+                     %{"headers" => %{"operation" => ^operation}, "value" => %{"id" => ^id}},
+                     &1
+                   )
+                 )
+               end)
+      end
+    end
+
+    @tag with_sql: [
+           "CREATE TABLE employees (id INT PRIMARY KEY, rank INT, double INT GENERATED ALWAYS AS (rank * 2) STORED) PARTITION BY RANGE (id)",
+           "CREATE TABLE employees_1 PARTITION OF employees FOR VALUES FROM (0) TO (10)",
+           "CREATE TABLE employees_2 PARTITION OF employees FOR VALUES FROM (10) TO (20)"
+         ]
+    test "GET starts a shape on a partitioned table over once, whichever partition is written first",
+         %{opts: opts, db_conn: db_conn} do
+      request = make_shape_req("employees", columns: "id,rank")
+      assert {req, 200, _} = shape_req(request, opts)
+
+      insert = fn id ->
+        Postgrex.query!(db_conn, "INSERT INTO employees (id, rank) VALUES ($1, 1)", [id])
+      end
+
+      receives = fn req, id ->
+        Support.TestUtils.wait_until(fn ->
+          assert {_, 200, rows} = shape_req(req, opts)
+          Enum.any?(rows, &match?(%{"value" => %{"id" => ^id}}, &1))
+        end)
+      end
+
+      # Every partition has been described with the old type
+      insert.(1)
+      insert.(11)
+      assert receives.(req, "11")
+
+      Postgrex.query!(db_conn, "ALTER TABLE employees DROP double, ALTER rank TYPE BIGINT", [])
+      insert.(2)
+      assert Support.TestUtils.wait_until(fn -> match?({_, 409, _}, shape_req(req, opts)) end)
+
+      assert {req, 200, _} = shape_req(request, opts)
+      insert.(12)
+      assert receives.(req, "12")
+    end
+
     @tag with_sql: [
            "CREATE TABLE droppability_test (id INT PRIMARY KEY, value TEXT NOT NULL)",
            "INSERT INTO droppability_test (id, value) VALUES (1, 'test')"

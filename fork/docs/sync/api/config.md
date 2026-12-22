@@ -217,6 +217,21 @@ Has no effect unless `CLEANUP_REPLICATION_SLOTS_ON_SHUTDOWN` is also set to `tru
 
 </EnvVarConfig>
 
+### ELECTRIC_REPLICATION_SLOT_FAILOVER
+
+<EnvVarConfig
+    name="ELECTRIC_REPLICATION_SLOT_FAILOVER"
+    defaultValue="false"
+    example="true">
+
+Default: `false`. Makes the replication slot a [failover slot](https://www.postgresql.org/docs/current/logicaldecoding-explanation.html#LOGICALDECODING-REPLICATION-SLOTS-SYNCHRONIZATION), which PostgreSQL copies to its standbys. After a promotion, Electric then goes on from its slot on the new primary. Without one the slot is lost with the old primary, and Electric creates a new slot and purges every shape. A slot that already exists becomes a failover slot at the next connection and keeps its position.
+
+The standby has to copy the slots: it needs `sync_replication_slots = on`, `hot_standby_feedback = on`, a `primary_slot_name`, and a `dbname` in its `primary_conninfo`. Name that `primary_slot_name` in the primary's `synchronized_standby_slots` for PostgreSQL to send Electric only the changes the standby already has; changes then wait while the standby is away. To keep the shapes as well, set [`ELECTRIC_KEEP_SHAPES_ON_PROMOTION`](#electric_keep_shapes_on_promotion).
+
+PostgreSQL has failover slots from version 17 on, and a [temporary slot](#cleanup_replication_slots_on_shutdown) cannot be one. In both cases Electric logs a warning and creates its slot as it does without this option.
+
+</EnvVarConfig>
+
 ### ELECTRIC_REPLICATION_IDLE_TIMEOUT
 
 <EnvVarConfig

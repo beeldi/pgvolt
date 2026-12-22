@@ -53,6 +53,7 @@ defmodule Electric.Config do
     replication_stream_id: "default",
     replication_slot_temporary?: false,
     replication_slot_temporary_random_name?: false,
+    replication_slot_failover?: false,
     # No cap: transactions reach the shapes in fragments of `max_batch_size` changes, and
     # going over a cap drops the slot and purges every shape. Shapes that hold changes in
     # memory have their own limit, `txn_buffer_max_changes`.

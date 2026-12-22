@@ -133,6 +133,39 @@ defmodule Electric.Postgres.Inspector.EtsInspectorTest do
     end
 
     @tag with_sql: [
+           ~s|CREATE TABLE "nested" (a INT, b INT) PARTITION BY RANGE (a)|,
+           ~s|CREATE TABLE "nested_1" PARTITION OF "nested" FOR VALUES FROM (0) TO (99) PARTITION BY RANGE (b)|,
+           ~s|CREATE TABLE "nested_1_1" PARTITION OF "nested_1" FOR VALUES FROM (0) TO (99)|
+         ]
+    test "returns the partitions of partitions", %{opts: opts} do
+      for {table, parent, children} <- [
+            {"nested", nil, ["nested_1", "nested_1_1"]},
+            {"nested_1", {"public", "nested"}, ["nested_1_1"]},
+            {"nested_1_1", {"public", "nested_1"}, []}
+          ] do
+        assert {:ok, {oid, _}} = EtsInspector.load_relation_oid({"public", table}, opts)
+        assert {:ok, %{parent: ^parent} = info} = EtsInspector.load_relation_info(oid, opts)
+        assert Enum.sort(info.children || []) == Enum.map(children, &{"public", &1})
+      end
+    end
+
+    # Attaching a partition writes its catalog rows again, after those of the others.
+    @tag with_sql: [
+           ~s|CREATE TABLE "firms" (id INT) PARTITION BY LIST (id)|,
+           ~s|CREATE TABLE "firms_1" PARTITION OF "firms" FOR VALUES IN (1)|,
+           ~s|CREATE TABLE "firms_2" PARTITION OF "firms" FOR VALUES IN (2)|,
+           ~s|CREATE TABLE "firms_3" PARTITION OF "firms" FOR VALUES IN (3)|,
+           ~s|ALTER TABLE "firms" DETACH PARTITION "firms_1"|,
+           ~s|ALTER TABLE "firms" ATTACH PARTITION "firms_1" FOR VALUES IN (1)|
+         ]
+    test "returns the partitions in the order they were created", %{opts: opts} do
+      assert {:ok, {oid, _}} = EtsInspector.load_relation_oid({"public", "firms"}, opts)
+
+      assert {:ok, %{children: [{_, "firms_1"}, {_, "firms_2"}, {_, "firms_3"}]}} =
+               EtsInspector.load_relation_info(oid, opts)
+    end
+
+    @tag with_sql: [
            ~s|CREATE SCHEMA other|,
            ~s|CREATE TABLE "partitioned_items" (a INT, b INT, PRIMARY KEY (a, b)) PARTITION BY RANGE (b)|,
            ~s|CREATE TABLE "partitioned_items_100" PARTITION OF "partitioned_items" FOR VALUES FROM (0) TO (99)|,

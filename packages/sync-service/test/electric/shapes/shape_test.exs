@@ -1454,6 +1454,29 @@ defmodule Electric.Shapes.ShapeTest do
         end
       )
     end
+
+    # The clause was parsed for the type the column had
+    test "is true when a column only the where clause reads changes", %{inspector: inspector} do
+      assert {:ok, %Shape{} = shape} =
+               Shape.new("the_table", inspector: inspector, columns: ["id"], where: "value > 5")
+
+      relation = %Changes.Relation{
+        id: shape.root_table_id,
+        schema: "public",
+        table: "the_table",
+        columns: ["id", "value", "extra"]
+      }
+
+      assert Shape.is_affected_by_relation_change?(shape, %{
+               relation
+               | affected_columns: ["value"]
+             })
+
+      refute Shape.is_affected_by_relation_change?(shape, %{
+               relation
+               | affected_columns: ["extra"]
+             })
+    end
   end
 
   describe "comparable/1" do

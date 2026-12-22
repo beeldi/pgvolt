@@ -172,6 +172,10 @@ defmodule Electric.Connection.Manager do
   # pg_log_standby_snapshot() is available from PostgreSQL 14.
   @force_standby_snapshot_min_pg_version 140_000
 
+  # pg_terminate_backend() takes a timeout from PostgreSQL 14, and then waits for the backend to end.
+  @terminate_backend_timeout_min_pg_version 140_000
+  @replication_backend_exit_timeout 5_000
+
   # Time after establishing replication connection before we consider it successful
   # from a retrying perspective, to allow for setup errors sent over the stream
   # to be received. Any failure within this period will trigger a retry within
@@ -1912,11 +1916,21 @@ defmodule Electric.Connection.Manager do
   defp kill_replication_backend(%State{replication_pg_backend_pid: pg_backend_pid} = state) do
     execute_and_log_errors(
       admin_pool(state.stack_id),
-      "SELECT pg_terminate_backend(#{pg_backend_pid});"
+      "SELECT pg_terminate_backend(#{terminate_backend_args(pg_backend_pid, state)});"
     )
 
     %{state | replication_pg_backend_pid: nil}
   end
+
+  # A slot stays active until its backend has ended, and Postgres refuses to drop an active slot.
+  defp terminate_backend_args(pg_backend_pid, %State{
+         drop_slot_requested: true,
+         pg_version: pg_version
+       })
+       when is_integer(pg_version) and pg_version >= @terminate_backend_timeout_min_pg_version,
+       do: "#{pg_backend_pid}, #{@replication_backend_exit_timeout}"
+
+  defp terminate_backend_args(pg_backend_pid, _state), do: "#{pg_backend_pid}"
 
   defp execute_and_log_errors(pool, query) do
     case Postgrex.query(pool, query, []) do

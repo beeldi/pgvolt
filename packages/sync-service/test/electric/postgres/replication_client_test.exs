@@ -1018,6 +1018,36 @@ defmodule Electric.Postgres.ReplicationClientTest do
       assert %{rows: [[0]]} = Postgrex.query!(conn, "SELECT slots FROM slots_at_repair", [])
     end
 
+    test "makes the slot a failover slot, a new one and one it finds",
+         %{db_conn: conn, slot_name: slot_name, replication_opts: replication_opts} = ctx do
+      failover? = Support.TestUtils.fetch_pg_version(conn) >= 170_000
+      failover_opts = Keyword.put(replication_opts, :slot_failover?, true)
+
+      start_client(ctx)
+      :ok = stop_supervised(ReplicationClient)
+
+      assert %{"failover" => false} =
+               Map.put_new(fetch_slot_info(conn, slot_name), "failover", false)
+
+      insert_item(conn, "while away")
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        start_client(ctx, replication_opts: failover_opts)
+        assert %NewRecord{record: %{"value" => "while away"}} = receive_tx_change()
+        assert fetch_slot_info(conn, slot_name)["failover"] == if(failover?, do: true)
+        :ok = stop_supervised(ReplicationClient)
+
+        # Postgres ends the connection's backend, and frees the slot, after the client is gone
+        assert Support.TestUtils.wait_until(fn ->
+                 not fetch_slot_info(conn, slot_name)["active"]
+               end)
+
+        Postgrex.query!(conn, "SELECT pg_drop_replication_slot($1)", [slot_name])
+        start_client(ctx, replication_opts: failover_opts)
+        assert fetch_slot_info(conn, slot_name)["failover"] == if(failover?, do: true)
+      end)
+    end
+
     test "works with an existing replication slot",
          %{db_conn: conn, slot_name: slot_name} = ctx do
       pid = start_client(ctx)

@@ -172,14 +172,35 @@ defmodule Electric.Postgres.ReplicationClient.ConnectionSetup do
     wal_sender_timeout_ms = String.to_integer(wal_sender_timeout_str)
 
     {%{server_version_num: version_num, pg_backend_pid: backend_pid_num},
-     %{
+     check_slot_failover_support(%{
        state
        | pg_version: version_num,
          backend_pid: backend_pid_num,
          wal_sender_timeout: wal_sender_timeout_ms,
          database_oid: database_oid
-     }}
+     })}
   end
+
+  @pg17_version 170_000
+  defp check_slot_failover_support(%State{slot_failover?: true} = state) do
+    unsupported =
+      cond do
+        state.pg_version < @pg17_version -> "PostgreSQL has failover slots from version 17 on"
+        state.slot_temporary? -> "a temporary slot cannot be one"
+        true -> nil
+      end
+
+    if unsupported do
+      Logger.warning(
+        "Replication slot #{inspect(state.slot_name)} will not be a failover slot, " <>
+          "and a promoted standby will not have it: #{unsupported}"
+      )
+    end
+
+    %{state | slot_failover?: is_nil(unsupported)}
+  end
+
+  defp check_slot_failover_support(%State{} = state), do: state
 
   ###
 
@@ -357,6 +378,7 @@ defmodule Electric.Postgres.ReplicationClient.ConnectionSetup do
 
   @slot_options "LOGICAL pgoutput NOEXPORT_SNAPSHOT"
   @temp_slot_options "TEMPORARY #{@slot_options}"
+  @failover_slot_options "LOGICAL pgoutput (SNAPSHOT 'nothing', FAILOVER true)"
 
   defp create_slot_query(%State{slot_name: slot_name, slot_temporary?: true} = state) do
     query = "CREATE_REPLICATION_SLOT #{Utils.quote_name(slot_name)} #{@temp_slot_options}"
@@ -365,7 +387,8 @@ defmodule Electric.Postgres.ReplicationClient.ConnectionSetup do
 
   defp create_slot_query(%State{slot_name: slot_name} = state) do
     Logger.debug("ReplicationClient step: create_slot")
-    query = "CREATE_REPLICATION_SLOT #{Utils.quote_name(slot_name)} #{@slot_options}"
+    slot_options = if state.slot_failover?, do: @failover_slot_options, else: @slot_options
+    query = "CREATE_REPLICATION_SLOT #{Utils.quote_name(slot_name)} #{slot_options}"
     {:query, query, prepare_slot_incarnation(state)}
   end
 
@@ -436,8 +459,12 @@ defmodule Electric.Postgres.ReplicationClient.ConnectionSetup do
   defp query_slot_flushed_lsn_query(%State{slot_name: slot_name} = state) do
     Logger.debug("ReplicationClient step: query_slot_flushed_lsn")
 
+    # The failover column is there from PostgreSQL 17 on
+    columns =
+      if state.slot_failover?, do: "confirmed_flush_lsn, failover", else: "confirmed_flush_lsn"
+
     query = """
-      SELECT confirmed_flush_lsn
+      SELECT #{columns}
       FROM pg_replication_slots
       WHERE slot_name = #{Utils.quote_string(slot_name)}
     """
@@ -450,7 +477,7 @@ defmodule Electric.Postgres.ReplicationClient.ConnectionSetup do
   end
 
   defp query_slot_flushed_lsn_result([%Postgrex.Result{} = result], state) do
-    %{rows: [[lsn_str]]} = result
+    %{rows: [[lsn_str | failover]]} = result
     Logger.debug("Queried existing slot flushed lsn=#{lsn_str}")
     lsn = lsn_str |> Lsn.from_string() |> Lsn.to_integer()
     {base_path, generations} = prepare_journal_serving(state)
@@ -467,7 +494,8 @@ defmodule Electric.Postgres.ReplicationClient.ConnectionSetup do
     %{
       state
       | flushed_wal: journal_boundary(state, base_path, generations) || max(lsn - 1, 0),
-        replay_before_lsn: lsn
+        replay_before_lsn: lsn,
+        slot_lacks_failover?: failover == ["f"]
     }
   end
 
@@ -507,6 +535,31 @@ defmodule Electric.Postgres.ReplicationClient.ConnectionSetup do
   end
 
   defp journal_boundary(%State{}, _base_path, _generations), do: nil
+
+  ###
+
+  # A slot from before the option was turned on keeps its position: only the property changes.
+  defp enable_slot_failover_query(%State{slot_name: slot_name} = state) do
+    Logger.debug("ReplicationClient step: enable_slot_failover")
+    query = "ALTER_REPLICATION_SLOT #{Utils.quote_name(slot_name)} (FAILOVER true)"
+    {:query, query, state}
+  end
+
+  defp enable_slot_failover_result([%Postgrex.Result{}], state) do
+    Logger.notice("Replication slot #{inspect(state.slot_name)} is now a failover slot")
+    %{state | slot_lacks_failover?: false}
+  end
+
+  # The slot streams as well without it, so the setup goes on. A slot that Postgres invalidated is
+  # reported when the replication starts, which has it recreated.
+  defp enable_slot_failover_result(%Postgrex.Error{} = error, state) do
+    Logger.warning(
+      "Could not make replication slot #{inspect(state.slot_name)} a failover slot, " <>
+        "so a promoted standby will not have it: #{Exception.message(error)}"
+    )
+
+    %{state | slot_lacks_failover?: false}
+  end
 
   ###
 
@@ -610,7 +663,10 @@ defmodule Electric.Postgres.ReplicationClient.ConnectionSetup do
   defp next_step(%{step: :query_slot_flushed_lsn, slot_incarnation: nil}),
     do: :create_slot
 
-  defp next_step(%{step: :query_slot_flushed_lsn}),
+  defp next_step(%{step: :query_slot_flushed_lsn, slot_lacks_failover?: true}),
+    do: :enable_slot_failover
+
+  defp next_step(%{step: step}) when step in [:query_slot_flushed_lsn, :enable_slot_failover],
     do: :set_display_setting
 
   defp next_step(%{step: :set_display_setting, display_settings: queries}) when queries != [],
@@ -643,6 +699,7 @@ defmodule Electric.Postgres.ReplicationClient.ConnectionSetup do
   defp query_for_step(:drop_slot, state), do: drop_slot_query(state)
   defp query_for_step(:create_slot, state), do: create_slot_query(state)
   defp query_for_step(:query_slot_flushed_lsn, state), do: query_slot_flushed_lsn_query(state)
+  defp query_for_step(:enable_slot_failover, state), do: enable_slot_failover_query(state)
   defp query_for_step(:set_display_setting, state), do: set_display_setting_query(state)
   defp query_for_step(:ready_to_stream, state), do: ready_to_stream(state)
   defp query_for_step(:start_streaming, state), do: start_replication_slot_query(state)
@@ -683,6 +740,9 @@ defmodule Electric.Postgres.ReplicationClient.ConnectionSetup do
 
   defp dispatch_query_result(:query_slot_flushed_lsn, result, state),
     do: query_slot_flushed_lsn_result(result, state)
+
+  defp dispatch_query_result(:enable_slot_failover, result, state),
+    do: enable_slot_failover_result(result, state)
 
   defp dispatch_query_result(:set_display_setting, result, state),
     do: set_display_setting_result(result, state)

@@ -264,8 +264,9 @@ defmodule Electric.Shapes.Filter do
     [{{:oid, oid, shape_id}}, {{:name, name, shape_id}, oid}]
   end
 
-  # Safe only while removal is the one thing here that reads a shape's clause back: membership,
-  # relation-change checks and preparing a change for encoding all ignore it.
+  # Safe only while removal is the one thing here that reads a shape's tree back: membership and
+  # preparing a change for encoding ignore the clause, and a relation-change check reads only its
+  # `used_refs`.
   #
   # `used_refs` holds the refs the evaluated tree kept, and a clause that folds a comparison away
   # -- `"firmId" = NULL` and friends -- drops that column from `used_refs` while the query text
@@ -606,28 +607,23 @@ defmodule Electric.Shapes.Filter do
               do: {MapSet.put(affected, shape_id), tpl_cache},
               else: {affected, tpl_cache}
 
-          [{_, tpl_id, _stored_where}] ->
-            case tpl_cache do
-              %{^tpl_id => true} ->
-                {MapSet.put(affected, shape_id), tpl_cache}
-
-              %{^tpl_id => false} ->
-                {affected, tpl_cache}
-
-              _ ->
+          [{_, tpl_id, stored_where}] ->
+            tpl_cache =
+              Map.put_new_lazy(tpl_cache, tpl_id, fn ->
                 case :ets.lookup(filter.shape_templates_table, {:id, tpl_id}) do
                   [{_, template, _refcount, _scope}] ->
-                    affected? = Shape.is_affected_by_relation_change?(template, relation)
-                    tpl_cache = Map.put(tpl_cache, tpl_id, affected?)
-
-                    if affected?,
-                      do: {MapSet.put(affected, shape_id), tpl_cache},
-                      else: {affected, tpl_cache}
+                    Shape.is_affected_by_relation_change?(template, relation)
 
                   [] ->
-                    {affected, tpl_cache}
+                    false
                 end
-            end
+              end)
+
+            # The template carries no clause, so its answer leaves out the columns this shape's own reads
+            if tpl_cache[tpl_id] or
+                 Shape.where_reads_any?(stored_where, relation.affected_columns),
+               do: {MapSet.put(affected, shape_id), tpl_cache},
+               else: {affected, tpl_cache}
 
           [] ->
             {affected, tpl_cache}

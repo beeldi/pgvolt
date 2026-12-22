@@ -2,7 +2,8 @@ defmodule Electric.Replication.ShapeLogCollector.AffectedColumns do
   @moduledoc false
 
   require Logger
-  alias Electric.Replication.Changes.Relation
+  alias Electric.Postgres.Inspector
+  alias Electric.Replication.Changes.{Column, Relation}
 
   def init(%{id_to_table_info: id_to_table_info, table_to_id: table_to_id})
       when is_map(id_to_table_info) and is_map(table_to_id) do
@@ -59,6 +60,57 @@ defmodule Electric.Replication.ShapeLogCollector.AffectedColumns do
          |> delete_tracked_relation(schema_table_key(existing_rel), existing_id)
          |> add_relation(id, rel)}
     end
+  end
+
+  # What the rows and keys of a shape depend on beside the type of a column. A type modifier or a
+  # NOT NULL alone does not start a shape over.
+  @compared_fields [
+    :pk_position,
+    :deterministic_collation,
+    :collation_byte_order
+  ]
+
+  @doc """
+  The names of the columns that differ between two readings of a table by the inspector, or that
+  only one of them has.
+
+  They differ by type, place in the primary key or collation. A relation message carries the
+  type only.
+  """
+  @spec changed_columns([Inspector.column_info()], [Inspector.column_info()]) :: [String.t()]
+  def changed_columns(known_columns, columns) do
+    retyped =
+      find_differing_columns(
+        %Relation{columns: describe_columns(known_columns)},
+        %Relation{columns: describe_columns(columns)}
+      )
+
+    known = Map.new(known_columns, &{&1.name, &1})
+
+    redefined =
+      for %{name: name} = column <- columns,
+          is_map_key(known, name),
+          redefined?(known[name], column),
+          do: name
+
+    Enum.uniq(retyped ++ redefined)
+  end
+
+  # A cache written before the inspector read a field has no value to compare for it.
+  defp redefined?(known, column) do
+    Enum.any?(@compared_fields, fn field ->
+      is_map_key(known, field) and known[field] != Map.get(column, field)
+    end)
+  end
+
+  @doc """
+  The columns the inspector read, as a relation message describes them.
+  """
+  @spec describe_columns([Inspector.column_info()]) :: [Column.t()]
+  def describe_columns(columns) do
+    Enum.map(columns, fn %{name: name, type_id: {type_oid, _type_mod}} ->
+      %Column{name: name, type_oid: type_oid}
+    end)
   end
 
   defp schema_table_key(%Relation{schema: schema, table: table}), do: {schema, table}
