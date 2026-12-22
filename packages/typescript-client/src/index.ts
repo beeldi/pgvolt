@@ -20,4 +20,5 @@ export {
   snakeToCamel,
   camelToSnake,
 } from './column-mapper'
+export { clearShapeCaches } from './clear-shape-caches'
 export { compileExpression, compileOrderBy } from './expression-compiler'

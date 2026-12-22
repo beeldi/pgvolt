@@ -38,6 +38,7 @@ import {
   BackoffDefaults,
   BackoffOptions,
   InternalBackoffOptions,
+  RetryWaiter,
   consumeResponseBody,
   createFetchWithBackoff,
   createFetchWithChunkBuffer,
@@ -45,8 +46,11 @@ import {
   createFetchWithResponseHeadersCheck,
   observeResponseBodyChunks,
   readConsumedResponseText,
+  createRetryWaiter,
   retryOnBodyReadFailure,
   watchRetryWaits,
+  isLongPoll,
+  withoutLongPoll,
 } from './fetch'
 import {
   CHUNK_LAST_OFFSET_HEADER,
@@ -777,6 +781,15 @@ export class ShapeStream<T extends Row<unknown> = Row>
   #pendingSelfHealCheck: { shapeKey: string; staleHandle: string } | null = null
   #consecutiveErrorRetries = 0
   #maxConsecutiveErrorRetries = 50
+  // What the next long poll waits with if it fails, set from the failure of one
+  // to the first that is answered. The plain requests in between are answered
+  // even where long polls never are, so they reset neither this backoff nor
+  // #consecutiveErrorRetries.
+  #failedLongPollWaiter?: RetryWaiter
+  // Whether the last request that this turn of the request loop sent was a long
+  // poll. The URL of the turn does not tell: a retry may have replaced its long
+  // poll with a plain request, or the turn may have failed before it sent one.
+  #lastRequestWasLongPoll = false
   #onErrorBackoff: {
     initialDelay: number
     maxDelay: number
@@ -857,8 +870,12 @@ export class ShapeStream<T extends Row<unknown> = Row>
 
     const backOffOpts: InternalBackoffOptions = {
       ...(options.backoffOptions ?? BackoffDefaults),
-      onFailedAttempt: () => {
-        this.#connected = false
+      onFailedAttempt: (signal) => {
+        // A request aborted by a pause can settle after the resumed loop has
+        // connected again. It says nothing about the new connection.
+        const isSuperseded =
+          signal?.aborted && signal !== this.#requestAbortController?.signal
+        if (!isSuperseded) this.#connected = false
         options.backoffOptions?.onFailedAttempt?.()
       },
       onRetryWait: ({ notBeforeMs }) => {
@@ -867,6 +884,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
           Date.now() + notBeforeMs
         )
       },
+      returnFailedLongPolls: true,
     }
     this.#backoffOptions = backOffOpts
     this.#onErrorBackoff = {
@@ -953,6 +971,12 @@ export class ShapeStream<T extends Row<unknown> = Row>
             }
           }
 
+          // A plain request that fails too means the failure is not about long
+          // polls, so the next answer is a recovery.
+          this.#failedLongPollWaiter = this.#lastRequestWasLongPoll
+            ? createRetryWaiter(this.#backoffOptions)
+            : undefined
+
           // Bound the onError retry loop to prevent unbounded retries
           this.#consecutiveErrorRetries++
           if (
@@ -1018,16 +1042,17 @@ export class ShapeStream<T extends Row<unknown> = Row>
   // the resume can begin a new #start before the aborted loop has settled. The new start finds the
   // wake and online subscriptions still in place and reuses them, so when the aborted loop then
   // reaches its teardown it must leave them alone: dropping them would leave the resumed stream
-  // with no wake detection and no online listener. Only the newest #start drops them. Callers on
+  // with no wake detection and no online listener. The connection is the new start's too by then.
+  // Only the newest #start drops them. Callers on
   // the terminal paths (#stop and the stop check in #requestShape) pass no generation and always
   // drop them. The visibility listener is NOT dropped here: #teardown also runs on a temporary
   // visibility pause, and the listener is registered once in the constructor — not per-start — so
   // removing it would leave nothing to resume the stream when the tab reappears. It is dropped
   // only on the terminal paths, through #teardownForGood.
   #teardown(generation?: number) {
+    if (generation !== undefined && generation !== this.#startGeneration) return
     this.#connected = false
     this.#tickPromiseRejecter?.()
-    if (generation !== undefined && generation !== this.#startGeneration) return
     this.#unsubscribeFromWakeDetection?.()
     this.#unsubscribeFromOnlineEvent?.()
   }
@@ -1037,6 +1062,11 @@ export class ShapeStream<T extends Row<unknown> = Row>
   #teardownForGood(generation?: number) {
     this.#teardown(generation)
     this.#unsubscribeFromVisibilityChanges?.()
+  }
+
+  #resetConsecutiveErrorRetries(): void {
+    if (this.#failedLongPollWaiter) return
+    this.#consecutiveErrorRetries = 0
   }
 
   async #backoffOnErrorRetry(retryAttempt: number): Promise<void> {
@@ -1105,9 +1135,22 @@ export class ShapeStream<T extends Row<unknown> = Row>
         return
       }
 
+      this.#lastRequestWasLongPoll = false
+
       // Only check for fast loops on non-live requests; live polling is expected to be rapid
-      if (!this.#syncState.isUpToDate) {
+      if (!this.#syncState.isUpToDate || this.#syncState.isCatchingUp) {
         await this.#checkFastLoop()
+
+        // The stream may have been stopped or paused meanwhile, by a subscriber
+        // told to start over or during the backoff: the checks above decide.
+        if (
+          this.#stopped ||
+          this.options.signal?.aborted ||
+          this.#pauseLock.isPaused
+        ) {
+          pendingCacheBuster = activeCacheBuster
+          continue
+        }
       } else {
         this.#fastLoopConsecutiveCount = 0
         this.#recentRequestEntries = []
@@ -1322,8 +1365,14 @@ export class ShapeStream<T extends Row<unknown> = Row>
         expiredShapesCache.clear()
         upToDateTracker.clear()
       }
+      const hasDeliveredRows = this.#syncState.offset !== `-1`
       this.#reset()
       this.#recentRequestEntries = []
+      // Subscribers hold the rows up to that offset. The new snapshot does not
+      // name the ones that are gone since, so they have to start over.
+      if (hasDeliveredRows) {
+        await this.#publish([{ headers: { control: `must-refetch` } }])
+      }
       return
     }
 
@@ -1469,9 +1518,13 @@ export class ShapeStream<T extends Row<unknown> = Row>
     // Add state-specific parameters (offset, handle, live cache busters, etc.)
     this.#syncState.applyUrlParams(fetchUrl, {
       isSnapshotRequest: subsetParams !== undefined,
-      // Don't long-poll when resuming from pause or refreshing — avoids
-      // a 20s hold during which `isConnected` would be false
-      canLongPoll: !this.#isRefreshing && !resumingFromPause,
+      // Don't long-poll when resuming from pause, refreshing, or retrying after
+      // a failure — avoids a 20s hold during which `isConnected` would be
+      // false. An SSE response connects the stream as soon as it opens.
+      canLongPoll:
+        !this.#isRefreshing &&
+        !resumingFromPause &&
+        (this.#connected || this.#useSse({ resumingFromPause })),
     })
     fetchUrl.searchParams.set(LOG_MODE_QUERY_PARAM, this.#mode)
 
@@ -1583,7 +1636,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
     }
 
     if (transition.action === `accepted` && status === 204) {
-      this.#consecutiveErrorRetries = 0
+      this.#resetConsecutiveErrorRetries()
     }
 
     if (transition.action === `stale-retry`) {
@@ -1733,12 +1786,15 @@ export class ShapeStream<T extends Row<unknown> = Row>
     })
 
     this.#snapshotTracker = snapshotTracker
-    this.#consecutiveErrorRetries = 0
+    this.#resetConsecutiveErrorRetries()
     this.#syncState = transition.state
 
     if (hasUpToDateMessage) {
       this.#refreshCatchUpWatchdogActive = false
-      if (!transition.suppressUpToDate && this.#currentFetchUrl) {
+      // A response that was being parsed when the stream was aborted leaves no
+      // trace: the application may have just cleared the browser's storage.
+      const isAborted = this.#stopped || !!this.options.signal?.aborted
+      if (!transition.suppressUpToDate && this.#currentFetchUrl && !isAborted) {
         const shapeKey = canonicalShapeKey(this.#currentFetchUrl)
         upToDateTracker.recordUpToDate(
           shapeKey,
@@ -1791,14 +1847,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
       }
     }
 
-    const useSse = this.options.liveSse ?? this.options.experimentalLiveSse
-    if (
-      this.#syncState.shouldUseSse({
-        liveSseEnabled: !!useSse,
-        isRefreshing: this.#isRefreshing,
-        resumingFromPause: !!opts.resumingFromPause,
-      })
-    ) {
+    if (this.#useSse({ resumingFromPause: !!opts.resumingFromPause })) {
       opts.fetchUrl.searchParams.set(EXPERIMENTAL_LIVE_SSE_QUERY_PARAM, `true`)
       opts.fetchUrl.searchParams.set(LIVE_SSE_QUERY_PARAM, `true`)
       return this.#requestShapeSSE(opts)
@@ -1807,19 +1856,30 @@ export class ShapeStream<T extends Row<unknown> = Row>
     return this.#requestShapeLongPoll(opts)
   }
 
+  #useSse(opts: { resumingFromPause: boolean }): boolean {
+    return this.#syncState.shouldUseSse({
+      liveSseEnabled: !!(
+        this.options.liveSse ?? this.options.experimentalLiveSse
+      ),
+      isRefreshing: this.#isRefreshing,
+      resumingFromPause: opts.resumingFromPause,
+    })
+  }
+
   // `start` runs the request and gets `progress`, which it calls when the request moves on, to
   // give the watchdog a whole window again.
   async #withRequestTimeout<T>(
     start: (progress: () => void) => Promise<T>,
-    requestAbortController: AbortController,
-    fetchUrl: URL
+    requestAbortController: AbortController
   ): Promise<T> {
     const timeoutMs = this.#liveRequestTimeoutMs
-    const isLiveRequest = fetchUrl.searchParams.get(LIVE_QUERY_PARAM) === `true`
     const isRefreshCatchUpRequest =
       this.#isRefreshing || this.#refreshCatchUpWatchdogActive
 
-    if (timeoutMs === false || (!isLiveRequest && !isRefreshCatchUpRequest)) {
+    if (
+      timeoutMs === false ||
+      (!this.#syncState.isUpToDate && !isRefreshCatchUpRequest)
+    ) {
       return start(() => {})
     }
 
@@ -1896,56 +1956,84 @@ export class ShapeStream<T extends Row<unknown> = Row>
     fetchUrl: URL
     requestAbortController: AbortController
     headers: Record<string, string>
+    resumingFromPause?: boolean
   }): Promise<void> {
     const { fetchUrl, requestAbortController, headers } = opts
-    const fetchUrlString = fetchUrl.toString()
-    const isLiveRequest = fetchUrl.searchParams.get(LIVE_QUERY_PARAM) === `true`
-    const consumeBody = (raw: Response, onChunk?: () => void) =>
+    const longPollUrl = fetchUrl.toString()
+    // A live long-poll streams its body over a held-open connection, so a body
+    // that stalls past the timeout must trip the same watchdog as stalled
+    // headers, and so must that of a live stream's plain request: the retry
+    // after a failure, or the rows a long poll left behind. The watchdog counts
+    // the time since the last sign of life, not the time of the whole request,
+    // so a large body that keeps arriving finishes. Any other catch-up (the
+    // first sync, a refresh, a resume) is bounded data that may legitimately be
+    // slow, so only its headers are watched and the body is read afterwards.
+    const isLive = this.#syncState.isUpToDate
+    const watchBody =
+      isLive &&
+      !this.#isRefreshing &&
+      !this.#refreshCatchUpWatchdogActive &&
+      !opts.resumingFromPause
+    const consumeBody = (
+      raw: Response,
+      requestUrl: string,
+      onChunk?: () => void
+    ) =>
       consumeResponseBody(
         raw,
-        fetchUrlString,
+        requestUrl,
         requestAbortController.signal,
         this.#maxResponseBytes,
         onChunk
       )
+
+    // A `live` parameter in the stream's own URL is the caller's: until the
+    // stream is live, a request that carries it is sent as it stands.
+    const isLiveLongPoll = isLive && isLongPoll(longPollUrl)
+    const retryWaiter =
+      (isLiveLongPoll && this.#failedLongPollWaiter) ||
+      createRetryWaiter(this.#backoffOptions)
 
     // A body cut off mid-read is as transient as a connection dropped before
     // the headers, so retry it with the fetch backoff instead of ending the
     // stream. Nothing is committed to the sync state until this returns.
     const response = await retryOnBodyReadFailure(
       async () => {
-        const fetchResponse = this.#sseFetchClient(fetchUrlString, {
-          signal: requestAbortController.signal,
-          headers,
-        })
+        // A retry after a failure does not long-poll: see `canLongPoll` in
+        // #constructUrl.
+        const requestUrl =
+          this.#connected || !isLive
+            ? longPollUrl
+            : withoutLongPoll(longPollUrl)
+        this.#lastRequestWasLongPoll = isLive && isLongPoll(requestUrl)
+        // Sent from inside the watchdog, so that it knows of a prefetched request
+        // that is already waiting to retry.
+        const send = () =>
+          this.#sseFetchClient(requestUrl, {
+            signal: requestAbortController.signal,
+            headers,
+          })
 
-        // A live long-poll streams its body over a held-open connection, so a
-        // body that stalls past the timeout must trip the same watchdog as
-        // stalled headers. The watchdog counts the time since the last sign of
-        // life, not the time of the whole request, so a large body that keeps
-        // arriving finishes. A non-live catch-up is bounded data that may
-        // legitimately be slow, so only its headers are watched and the body
-        // is read afterwards.
-        return isLiveRequest
-          ? this.#withRequestTimeout(
-              async (progress) => {
-                const res = await fetchResponse
-                progress()
-                return consumeBody(res, progress)
-              },
-              requestAbortController,
-              fetchUrl
+        return watchBody
+          ? this.#withRequestTimeout(async (progress) => {
+              const res = await send()
+              progress()
+              return consumeBody(res, requestUrl, progress)
+            }, requestAbortController)
+          : this.#withRequestTimeout(send, requestAbortController).then((res) =>
+              consumeBody(res, requestUrl)
             )
-          : this.#withRequestTimeout(
-              () => fetchResponse,
-              requestAbortController,
-              fetchUrl
-            ).then((res) => consumeBody(res))
       },
       this.#backoffOptions,
-      requestAbortController.signal
+      requestAbortController.signal,
+      retryWaiter
     )
 
+    if (isLiveLongPoll) {
+      this.#failedLongPollWaiter = this.#lastRequestWasLongPoll
+        ? undefined
+        : retryWaiter
+    }
     this.#connected = true
     // #onInitialResponse commits the offset and live cursor from the response
     // headers before the body below is parsed. Snapshot the pre-response sync
@@ -2044,6 +2132,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
             throw new FetchBackoffAbortError()
           }
           watchdog.rearm()
+          this.#failedLongPollWaiter = undefined
           this.#connected = true
           const shouldProcessBody = await this.#onInitialResponse(
             response,
@@ -2521,6 +2610,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
   #reset(handle?: string) {
     this.#syncState = this.#syncState.markMustRefetch(handle)
     this.#connected = false
+    this.#failedLongPollWaiter = undefined
     // The row map is cleared on rotation, so the per-key snapshot freshness
     // tracking must reset with it.
     this.#snapshotAppliedLsnByKey.clear()

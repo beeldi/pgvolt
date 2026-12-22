@@ -488,7 +488,8 @@ describe(`Wake detection`, () => {
         input: RequestInfo | URL,
         init?: RequestInit
       ): Promise<Response> => {
-        if (!input.toString().includes(`live=true`)) {
+        // A long poll that failed is retried without `live`.
+        if (input.toString().includes(`offset=-1`)) {
           return Promise.resolve(upToDateResponse())
         }
         liveSignals.push(init!.signal!)
@@ -1190,7 +1191,8 @@ describe(`Wake detection`, () => {
       fetchSignals.some((signal) => signal.reason === `live-request-timeout`)
     ).toBe(true)
     expect(fetchUrls.length).toBeGreaterThan(4)
-    expect(fetchUrls[4]).toContain(`live=true`)
+    // The rows after that chunk are still asked for without a long poll.
+    expect(fetchUrls[4]).not.toContain(`live=true`)
 
     unsub()
     aborter.abort()

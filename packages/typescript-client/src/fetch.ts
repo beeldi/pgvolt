@@ -4,6 +4,7 @@ import {
   EXPIRED_HANDLE_QUERY_PARAM,
   LIVE_CACHE_BUSTER_HEADER,
   LIVE_QUERY_PARAM,
+  LIVE_SSE_QUERY_PARAM,
   OFFSET_QUERY_PARAM,
   SHAPE_SCHEMA_HEADER,
   SHAPE_HANDLE_HEADER,
@@ -64,6 +65,16 @@ export interface InternalBackoffOptions extends BackoffOptions {
    * clients that were given the same `Retry-After`.
    */
   onRetryWait?: (wait: { notBeforeMs: number }) => void
+  /**
+   * Called for each failed attempt, with the signal of its request. A request
+   * that is aborted counts too.
+   */
+  onFailedAttempt?: (signal?: AbortSignal) => void
+  /**
+   * Hands a failed long poll back to the operation that sent it, through
+   * `retryOnBodyReadFailure`, instead of sending the same one again.
+   */
+  returnFailedLongPolls?: boolean
 }
 
 export const BackoffDefaults = {
@@ -137,6 +148,9 @@ export interface RetryWaitWatcher {
 
 const retryWaitWatchers = new WeakMap<AbortSignal, RetryWaitWatcher>()
 
+// The signals of the requests that are waiting to retry right now.
+const waitingToRetry = new WeakSet<AbortSignal>()
+
 /**
  * Tells `watcher` whenever a request sent with `signal` waits to retry, so a
  * timeout on that request does not count the wait against the request.
@@ -157,12 +171,27 @@ export function watchRetryWaits(
 }
 
 /**
+ * Lets the watcher of `consumer` also watch the request sent with `signal`,
+ * which may already be waiting. A prefetched request keeps its own signal when
+ * it answers a later request, and that later request is the one being timed.
+ */
+function shareRetryWaitWatcher(
+  consumer: AbortSignal | null | undefined,
+  signal: AbortSignal
+): void {
+  const watcher = consumer && retryWaitWatchers.get(consumer)
+  if (!watcher) return
+  retryWaitWatchers.set(signal, watcher)
+  if (waitingToRetry.has(signal)) watcher.pause()
+}
+
+/**
  * Returns a function that waits before the next attempt of a failed request.
  * It rethrows the error once `maxRetries` is exhausted, and throws
  * `FetchBackoffAbortError` if `signal` aborts the wait. The attempt count and
  * the growing delay live in the closure, so make one per retry loop.
  */
-function createRetryWaiter(backoffOptions: InternalBackoffOptions) {
+export function createRetryWaiter(backoffOptions: InternalBackoffOptions) {
   const {
     initialDelay,
     maxDelay,
@@ -227,13 +256,19 @@ function createRetryWaiter(backoffOptions: InternalBackoffOptions) {
     // Wait for the calculated duration, but let stream-level aborts
     // interrupt the backoff immediately (e.g. system wake reconnects). A
     // watchdog on this request stands still meanwhile: the wait is deliberate,
-    // and a Retry-After can be longer than the watchdog's timeout.
-    const watcher = signal ? retryWaitWatchers.get(signal) : undefined
-    watcher?.pause()
+    // and a Retry-After can be longer than the watchdog's timeout. It is looked
+    // up again at the end, because it may have arrived during the wait.
+    if (signal) {
+      waitingToRetry.add(signal)
+      retryWaitWatchers.get(signal)?.pause()
+    }
     try {
       await abortableSleep(waitMs, signal ?? undefined)
     } finally {
-      watcher?.resume()
+      if (signal) {
+        waitingToRetry.delete(signal)
+        retryWaitWatchers.get(signal)?.resume()
+      }
     }
 
     // Increase the delay for the next attempt (capped at maxDelay)
@@ -241,7 +276,7 @@ function createRetryWaiter(backoffOptions: InternalBackoffOptions) {
   }
 }
 
-type RetryWaiter = ReturnType<typeof createRetryWaiter>
+export type RetryWaiter = ReturnType<typeof createRetryWaiter>
 
 /**
  * The retry waiter of a request whose body read is retried, by the signal of
@@ -266,7 +301,7 @@ export function createFetchWithBackoff(
   fetchClient: typeof fetch,
   backoffOptions: InternalBackoffOptions = BackoffDefaults
 ): typeof fetch {
-  const { onFailedAttempt } = backoffOptions
+  const { onFailedAttempt, returnFailedLongPolls } = backoffOptions
   return async (...args: Parameters<typeof fetch>): Promise<Response> => {
     const url = args[0]
     const options = args[1]
@@ -287,7 +322,7 @@ export function createFetchWithBackoff(
 
         throw err
       } catch (e) {
-        onFailedAttempt?.()
+        onFailedAttempt?.(options?.signal ?? undefined)
         if (options?.signal?.aborted) {
           throw new FetchBackoffAbortError()
         } else if (
@@ -300,6 +335,9 @@ export function createFetchWithBackoff(
           throw e
         } else {
           await waitBeforeRetry(e, options?.signal)
+          if (returnFailedLongPolls && isLongPoll(url.toString())) {
+            throw new LongPollRetryError()
+          }
         }
       }
     }
@@ -307,9 +345,34 @@ export function createFetchWithBackoff(
 }
 
 /**
+ * Thrown to `retryOnBodyReadFailure` in place of sending a failed long poll
+ * again, once the wait before its retry is over. A quiet shape's long poll is
+ * held for the server's whole timeout, and a client that lost its connection
+ * would report itself disconnected all that time, so its operation sends a
+ * request that is answered at once instead.
+ */
+class LongPollRetryError extends Error {}
+
+export function isLongPoll(url: string): boolean {
+  const { searchParams } = new URL(url)
+  return (
+    searchParams.get(LIVE_QUERY_PARAM) === `true` &&
+    !searchParams.has(LIVE_SSE_QUERY_PARAM)
+  )
+}
+
+export function withoutLongPoll(url: string): string {
+  if (!isLongPoll(url)) return url
+  const plainUrl = new URL(url)
+  plainUrl.searchParams.delete(LIVE_QUERY_PARAM)
+  return plainUrl.toString()
+}
+
+/**
  * Runs `operation`, which sends a request with `signal` and reads its body,
- * and runs it again when reading the body fails (`FetchBodyReadError`). Any
- * other error is rethrown.
+ * and runs it again when reading the body fails (`FetchBodyReadError`) or when
+ * its long poll failed and is due a retry (`returnFailedLongPolls`). Any other
+ * error is rethrown.
  *
  * The retries share one budget and one backoff with the `createFetchWithBackoff`
  * retries of the requests inside `operation`: `maxRetries` holds for the whole
@@ -320,9 +383,9 @@ export function createFetchWithBackoff(
 export async function retryOnBodyReadFailure<T>(
   operation: () => Promise<T>,
   backoffOptions: InternalBackoffOptions,
-  signal: AbortSignal
+  signal: AbortSignal,
+  waitBeforeRetry: RetryWaiter = createRetryWaiter(backoffOptions)
 ): Promise<T> {
-  let waitBeforeRetry = createRetryWaiter(backoffOptions)
   sharedRetryWaiters.set(signal, waitBeforeRetry)
 
   try {
@@ -330,8 +393,10 @@ export async function retryOnBodyReadFailure<T>(
       try {
         return await operation()
       } catch (e) {
+        // The fetch backoff has counted this failure and waited already.
+        if (e instanceof LongPollRetryError) continue
         if (!(e instanceof FetchBodyReadError)) throw e
-        backoffOptions.onFailedAttempt?.()
+        backoffOptions.onFailedAttempt?.(signal)
         if (signal.aborted) throw new FetchBackoffAbortError()
         // For a response this request fetched itself that is the waiter it
         // already has.
@@ -710,6 +775,7 @@ class PrefetchQueue {
     // whole queue when nothing is consumed and fetches afresh.
     if (identity !== requestIdentity(args[0], args[1])) return
     this.#prefetchQueue.delete(url)
+    shareRetryWaitWatcher(args[1]?.signal, aborter.signal)
 
     // fire off new prefetch since request has been consumed
     request

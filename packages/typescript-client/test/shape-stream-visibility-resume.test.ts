@@ -83,4 +83,67 @@ describe(`ShapeStream visibility pause/resume`, () => {
       expect(harness.consumedCount).toBeGreaterThan(countWhilePaused)
     )
   })
+
+  // The pause aborts a held long poll, and the resume starts the next request loop while the first
+  // is still unwinding. What wraps `fetch` decides how many promise jobs the abort takes, so sweep
+  // it to land the end of the first loop at every point of the second. Without the watchdog, which
+  // settles a request on its abort, the first loop itself ends that late.
+  it.each([45_000, false] as const)(
+    `keeps going after a hidden -> visible cycle in one task (liveRequestTimeoutMs: %s)`,
+    async (liveRequestTimeoutMs) => {
+      const resumeWith = async (abortJobs: number) => {
+        const aborter = new AbortController()
+        const visibility = controllableVisibility()
+        const errors: string[] = []
+        let longPolls = 0
+
+        const stream = new ShapeStream({
+          url: `http://localhost:3000/v1/shape`,
+          params: { table: `test_table` },
+          headers: { Authorization: async () => `Bearer token` },
+          signal: aborter.signal,
+          runtimeVisibility: visibility.adapter,
+          liveRequestTimeoutMs,
+          onError: (error) => {
+            errors.push(error.message)
+          },
+          fetchClient: async (input, init) => {
+            if (!new URL(input.toString()).searchParams.has(`live`)) {
+              return upToDateResponse()
+            }
+            longPolls++
+            return new Promise((_resolve, reject) => {
+              init!.signal!.addEventListener(`abort`, async () => {
+                for (let job = 0; job < abortJobs; job++) await null
+                reject(new DOMException(`Aborted`, `AbortError`))
+              })
+            })
+          },
+        })
+        stream.subscribe(() => {})
+        const requested = (count: number) =>
+          vi.waitFor(() => expect(longPolls).toBe(count), { interval: 1 })
+        await requested(1)
+
+        visibility.setState(`hidden`)
+        visibility.setState(`visible`)
+        await requested(2)
+        // Every promise job of the abort is done by the next task.
+        await new Promise((resolve) => setTimeout(resolve, 0))
+
+        const isConnected = stream.isConnected()
+        aborter.abort()
+        return { abortJobs, errors, isConnected }
+      }
+
+      const sweep = Array.from({ length: 100 }, (_, jobs) => jobs)
+      for (const abortJobs of sweep) {
+        expect(await resumeWith(abortJobs)).toEqual({
+          abortJobs,
+          errors: [],
+          isConnected: true,
+        })
+      }
+    }
+  )
 })

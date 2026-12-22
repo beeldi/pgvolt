@@ -131,6 +131,18 @@ describe(`roundtrip conversions`, () => {
     }
   })
 
+  it(`should roundtrip a segment that ends with a digit`, () => {
+    for (const original of [
+      `address2_id`,
+      `oauth2_token`,
+      `line_1_text`,
+      `md5_hash_`,
+      `sha256__sum`,
+    ]) {
+      expect(camelToSnake(snakeToCamel(original))).toBe(original)
+    }
+  })
+
   it(`should roundtrip with trailing underscores`, () => {
     const testCases = [`user_id_`, `metric__`, `data_point_value_`]
 
