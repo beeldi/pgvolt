@@ -35,6 +35,37 @@ defmodule Electric.Client.MessageTest do
     end
   end
 
+  describe "ChangeMessage columns" do
+    defmodule Employee do
+      use Ecto.Schema
+
+      schema "employees" do
+        field(:name, :string)
+        field(:division_id, :integer, source: :divisionId)
+        field(:left_at, :utc_datetime)
+      end
+    end
+
+    test "tell a column set to NULL from one the update did not carry" do
+      msg = %{
+        "headers" => %{"operation" => "update"},
+        "key" => ~s|"public"."employees"/"1"|,
+        "value" => %{"id" => "1", "divisionId" => nil}
+      }
+
+      mapper = Electric.Client.EctoAdapter.for_schema(%{}, Employee)
+
+      assert [
+               %ChangeMessage{
+                 value: %Employee{id: 1, name: nil, division_id: nil, left_at: nil},
+                 columns: columns
+               }
+             ] = Message.parse(msg, "handle", mapper, @ts)
+
+      assert Enum.sort(columns) == ["divisionId", "id"]
+    end
+  end
+
   describe "ChangeMessage with a value that cannot be cast" do
     test "logs the kind of failure without the row value, and raises" do
       msg = %{

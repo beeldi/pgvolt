@@ -115,13 +115,23 @@ defmodule Electric.Client.Message do
   end
 
   defmodule ChangeMessage do
-    defstruct [:key, :value, :old_value, :headers, :request_timestamp]
+    @moduledoc """
+    A change to a row of the shape.
+
+    `columns` lists the database columns the server sent in `value`. In the
+    default replica mode an update carries the primary key and the columns it
+    changed, and a `value` mapped to a struct has all the fields of the struct.
+    `columns` then tells a column set to `NULL` from one the update did not carry.
+    """
+
+    defstruct [:key, :value, :old_value, :headers, :request_timestamp, columns: []]
 
     @type key :: String.t()
     @type value :: %{String.t() => binary()}
     @type t :: %__MODULE__{
             key: key(),
             value: value(),
+            columns: [String.t()],
             old_value: nil | value(),
             headers: Headers.t(),
             request_timestamp: DateTime.t()
@@ -141,6 +151,7 @@ defmodule Electric.Client.Message do
         key: msg["key"],
         headers: Headers.from_message(headers, handle),
         value: value,
+        columns: Map.keys(raw_value),
         old_value: old_value(msg, value_mapping_fun),
         request_timestamp: request_timestamp
       }

@@ -231,6 +231,8 @@ defmodule Electric.Client.TagTracker do
         %ChangeMessage{
           key: key,
           value: original_msg.value,
+          # absent from a message an application stored before the field existed
+          columns: Map.get(original_msg, :columns, []),
           old_value: nil,
           headers:
             Headers.delete(
