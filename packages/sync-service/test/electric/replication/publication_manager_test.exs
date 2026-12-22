@@ -2216,6 +2216,8 @@ defmodule Electric.Replication.PublicationManagerTest do
     # The other session's addition commits, and Electric's drain of the writers it left in flight
     # times out.
     setup ctx do
+      answer_first_wait_for_open_transactions(:ok)
+
       Repatch.patch(
         Configuration,
         :add_table_to_publication,
@@ -2248,7 +2250,7 @@ defmodule Electric.Replication.PublicationManagerTest do
       adder =
         Task.async(fn -> PublicationManager.add_shape(ctx.stack_id, shape_handle, shape) end)
 
-      assert_drain_waiting(ctx, writer, adder.pid, shape_handle)
+      assert_drain_waiting(ctx, adder.pid, shape_handle)
 
       finish_writer(writer)
       assert :ok = Task.await(adder)
@@ -2277,7 +2279,7 @@ defmodule Electric.Replication.PublicationManagerTest do
       adder =
         Task.async(fn -> PublicationManager.add_shape(ctx.stack_id, shape_handle, shape) end)
 
-      assert_drain_waiting(ctx, writer, adder.pid, shape_handle)
+      assert_drain_waiting(ctx, adder.pid, shape_handle)
 
       finish_writer(writer)
       assert :ok = Task.await(adder)
@@ -2589,6 +2591,15 @@ defmodule Electric.Replication.PublicationManagerTest do
       assert_served_after_writer(ctx, writer, @where_clause_1)
     end
 
+    @tag connection_opt_overrides: [pool_size: 4]
+    test "lets others write to it while its drain waits for a writer", ctx do
+      Postgrex.query!(ctx.pool, "ALTER PUBLICATION #{ctx.publication_name} ADD TABLE items", [])
+
+      assert_others_go_on(ctx, "ROW EXCLUSIVE", [
+        "INSERT INTO items VALUES (gen_random_uuid(), 'written meanwhile')"
+      ])
+    end
+
     # A migration can add the table and hand the publication to another role in one transaction.
     # Committed after the pass found the publication Electric's and before it read the tables,
     # the addition is not one Electric made, and its writers in flight are drained all the same.
@@ -2638,6 +2649,7 @@ defmodule Electric.Replication.PublicationManagerTest do
     @tag connection_opt_overrides: [pool_size: 3]
     test "is drained when that migration commits before Electric's own addition", ctx do
       :atomics.put(ctx.owned, 1, 1)
+      answer_first_wait_for_open_transactions(:ok)
       writer = start_writer(ctx)
       armed = :atomics.new(1, [])
       publication = ctx.publication_name
@@ -2688,7 +2700,7 @@ defmodule Electric.Replication.PublicationManagerTest do
       refute_received {:remove_shapes_for_relations, _}
 
       retry = admission_waiter(ctx, handle, shape)
-      assert_drain_waiting(ctx, writer, retry.pid, handle)
+      assert_drain_waiting(ctx, retry.pid, handle)
       finish_writer(writer)
       assert :ok = Task.await(retry)
     end
@@ -2714,7 +2726,7 @@ defmodule Electric.Replication.PublicationManagerTest do
 
       # The writer is still open, and the configurator's only connection, queued for the lock no
       # more, answers another user.
-      refute drain_waiting?(ctx, writer)
+      refute drain_waiting?(ctx)
       assert %{rows: [[1]]} = Postgrex.query!(ctx.configurator_pool, "SELECT 1", [])
 
       finish_writer(writer)
@@ -3037,7 +3049,7 @@ defmodule Electric.Replication.PublicationManagerTest do
              end)
 
       send(checker, :finish_check)
-      assert_drain_waiting(ctx, writer, adder.pid, handle)
+      assert_drain_waiting(ctx, adder.pid, handle)
       finish_writer(writer)
       assert :ok = Task.await(adder)
     end
@@ -3797,7 +3809,7 @@ defmodule Electric.Replication.PublicationManagerTest do
             GenServer.call(ctx.pub_mgr_opts[:server], {:add_shape, handle, filter}, :infinity)
           end)
 
-        assert_drain_waiting(ctx, writer, adder.pid, handle)
+        assert_drain_waiting(ctx, adder.pid, handle)
 
         # A canceled query, a `statement_timeout` say, is as transient as a lost connection.
         error =
@@ -3859,7 +3871,7 @@ defmodule Electric.Replication.PublicationManagerTest do
       shape = generate_shape(ctx.relation_with_oid, @where_clause_1)
       {:ok, handle} = ShapeStatus.add_shape(ctx.stack_id, shape)
       adder = admission_waiter(ctx, handle, shape)
-      assert_drain_waiting(ctx, writer, adder.pid, handle)
+      assert_drain_waiting(ctx, adder.pid, handle)
 
       configurator = PublicationManager.Configurator.name(ctx.stack_id)
       oid = elem(ctx.relation_with_oid, 0)
@@ -3883,7 +3895,7 @@ defmodule Electric.Replication.PublicationManagerTest do
       assert {:error, %SnapshotError{type: :publication_admission_pending}} = Task.await(adder)
       assert %{^drain_ref => _} = :sys.get_state(configurator).drains
       assert Process.alive?(drain)
-      assert drain_waiting?(ctx, writer)
+      assert drain_waiting?(ctx)
 
       # The drain that went on is the one whose end serves the table.
       Repatch.restore(Configuration, :check_publication_status!, 2, mode: :shared)
@@ -3908,7 +3920,7 @@ defmodule Electric.Replication.PublicationManagerTest do
       shape = generate_shape(ctx.relation_with_oid, @where_clause_1)
       {:ok, handle} = ShapeStatus.add_shape(ctx.stack_id, shape)
       adder = admission_waiter(ctx, handle, shape)
-      assert_drain_waiting(ctx, writer, adder.pid, handle)
+      assert_drain_waiting(ctx, adder.pid, handle)
 
       configurator = PublicationManager.Configurator.name(ctx.stack_id)
 
@@ -3940,26 +3952,8 @@ defmodule Electric.Replication.PublicationManagerTest do
 
     @tag connection_opt_overrides: [pool_size: 3]
     test "keeps a failed drain owed across ownership transfer and configurator restart", ctx do
-      drains = :atomics.new(1, [])
-
-      Repatch.patch(
-        Configuration,
-        :wait_for_in_flight_writers_on_published_table,
-        [mode: :shared],
-        fn pool, publication, filter, expected ->
-          if :atomics.add_get(drains, 1, 1) == 1 do
-            {:error, Electric.DbConfigurationError.table_lock_timeout("public.items")}
-          else
-            Repatch.real(
-              Configuration.wait_for_in_flight_writers_on_published_table(
-                pool,
-                publication,
-                filter,
-                expected
-              )
-            )
-          end
-        end
+      answer_first_wait_for_open_transactions(
+        {:error, Electric.DbConfigurationError.table_lock_timeout("public.items")}
       )
 
       writer = start_writer(ctx)
@@ -4008,7 +4002,7 @@ defmodule Electric.Replication.PublicationManagerTest do
       assert [nil, [^oid], [], false | _] = Jason.decode!(record)
 
       adder = admission_waiter(ctx, handle, shape)
-      assert_drain_waiting(ctx, writer, adder.pid, handle)
+      assert_drain_waiting(ctx, adder.pid, handle)
       finish_writer(writer)
       assert :ok = Task.await(adder)
       refute_received {:remove_shapes_for_relations, _}
@@ -4059,13 +4053,13 @@ defmodule Electric.Replication.PublicationManagerTest do
 
       assert %{drains: drains} = sweep_and_wait(ctx)
       assert drains == %{}, "expected the stale SQLite row to hold back the drain"
-      refute drain_waiting?(ctx, writer)
+      refute drain_waiting?(ctx)
       assert shape_on_disk?(ctx.stack_id, stale)
 
       unblock.()
       :ok = WriteBuffer.flush_sync(ctx.stack_id)
       adder = admission_waiter(ctx, handle, shape)
-      assert_drain_waiting(ctx, writer, adder.pid, handle)
+      assert_drain_waiting(ctx, adder.pid, handle)
       refute shape_on_disk?(ctx.stack_id, stale)
       finish_writer(writer)
       assert :ok = Task.await(adder)
@@ -4109,7 +4103,7 @@ defmodule Electric.Replication.PublicationManagerTest do
       tracker = GenServer.whereis(ctx.pub_mgr_opts[:server])
 
       adder = admission_waiter(ctx, handle, shape)
-      assert_drain_waiting(ctx, writer, adder.pid, handle)
+      assert_drain_waiting(ctx, adder.pid, handle)
       assert_receive {PersistentKV.Memory, {:set, key, record}}
       assert [nil, [^oid], [], false | _] = Jason.decode!(record)
 
@@ -4269,14 +4263,14 @@ defmodule Electric.Replication.PublicationManagerTest do
         shape = generate_shape(relation, @where_clause_1)
         {:ok, handle} = ShapeStatus.add_shape(ctx.stack_id, shape)
         adder = admission_waiter(ctx, handle, shape)
-        assert_drain_waiting(ctx, writer, adder.pid, handle)
+        assert_drain_waiting(ctx, adder.pid, handle)
         finish_writer(writer)
         assert :ok = Task.await(adder)
 
         writer = start_writer(ctx)
         assert %{drains: drains} = sweep_and_wait(ctx)
         assert drains == %{}, "expected the check to reuse the owned addition's drain"
-        refute drain_waiting?(ctx, writer)
+        refute drain_waiting?(ctx)
 
         shape = generate_shape(relation, @where_clause_2)
         {:ok, handle} = ShapeStatus.add_shape(ctx.stack_id, shape)
@@ -4319,7 +4313,7 @@ defmodule Electric.Replication.PublicationManagerTest do
       shape = generate_shape(relation, @where_clause_1)
       {:ok, handle} = ShapeStatus.add_shape(ctx.stack_id, shape)
       adder = admission_waiter(ctx, handle, shape)
-      assert_drain_waiting(ctx, writer, adder.pid, handle, "AccessExclusiveLock")
+      assert_drain_waiting(ctx, adder.pid, handle)
       finish_writer(writer)
       assert :ok = Task.await(adder)
       assert replica_identity(ctx) == "f"
@@ -4330,7 +4324,7 @@ defmodule Electric.Replication.PublicationManagerTest do
       shape = generate_shape(relation, @where_clause_2)
       {:ok, handle} = ShapeStatus.add_shape(ctx.stack_id, shape)
       assert :ok = Task.await(admission_waiter(ctx, handle, shape))
-      refute drain_waiting?(ctx, writer, nil)
+      refute drain_waiting?(ctx)
 
       assert {owed, %{^relation => membership}, true, _} = tracker.barrier_state(ctx.pub_mgr_opts)
       assert MapSet.size(owed) == 0
@@ -4605,7 +4599,7 @@ defmodule Electric.Replication.PublicationManagerTest do
         shape = generate_shape(relation, @where_clause_2)
         {:ok, handle} = ShapeStatus.add_shape(ctx.stack_id, shape)
         adder = admission_waiter(ctx, handle, shape)
-        assert_drain_waiting(ctx, writer, adder.pid, handle)
+        assert_drain_waiting(ctx, adder.pid, handle)
         refute shape_on_disk?(ctx.stack_id, completed)
         finish_writer(writer)
         assert :ok = Task.await(adder)
@@ -4682,7 +4676,7 @@ defmodule Electric.Replication.PublicationManagerTest do
       ctx = %{ctx | pub_mgr_opts: opts}
       Repatch.allow(self(), PublicationManager.Configurator.name(ctx.stack_id))
       {adder, handle} = add_shape_async(ctx, ctx.relation_with_oid, @where_clause_2)
-      assert_drain_waiting(ctx, writer, adder.pid, handle)
+      assert_drain_waiting(ctx, adder.pid, handle)
       refute shape_on_disk?(ctx.stack_id, completed)
       finish_writer(writer)
       assert :ok = Task.await(adder)
@@ -5006,6 +5000,7 @@ defmodule Electric.Replication.PublicationManagerTest do
     @tag connection_opt_overrides: [pool_size: 4]
     test "retries an owned addition when its writer lock times out", ctx do
       :atomics.put(ctx.owned, 1, 1)
+      answer_first_wait_for_open_transactions(:ok)
       writer = start_writer(ctx)
 
       Repatch.patch(
@@ -5089,7 +5084,7 @@ defmodule Electric.Replication.PublicationManagerTest do
       checker =
         Task.Supervisor.async_nolink(ctx.task_supervisor, fn ->
           assert_receive :check_waiter
-          assert_drain_waiting(ctx, writer, adder.pid, handle)
+          assert_drain_waiting(ctx, adder.pid, handle)
         end)
 
       checker_pid = checker.pid
@@ -5237,9 +5232,9 @@ defmodule Electric.Replication.PublicationManagerTest do
       assert wait_until(fn -> map_size(:sys.get_state(tracker).waiters) == 2 end)
 
       restart_configurator(ctx, &Process.exit(&1, :kill))
-      assert_drain_waiting(ctx, writer, blocked.pid, handle)
+      assert_drain_waiting(ctx, blocked.pid, handle)
       assert :ok = Task.await(unblocked)
-      assert drain_waiting?(ctx, writer)
+      assert drain_waiting?(ctx)
 
       finish_writer(writer)
       assert :ok = Task.await(blocked)
@@ -5272,16 +5267,37 @@ defmodule Electric.Replication.PublicationManagerTest do
       )
 
       {blocked, handle} = add_shape_async(ctx, ctx.relation_with_oid, @where_clause_1)
-      assert_drain_waiting(ctx, writer, blocked.pid, handle)
+      assert_drain_waiting(ctx, blocked.pid, handle)
 
       other_table = {"public", "serial_ids"}
       other_relation = {lookup_relation_oid(ctx.pool, other_table), other_table}
       {unblocked, _} = add_shape_async(ctx, other_relation, nil)
       assert {:ok, :ok} = Task.yield(unblocked)
-      assert drain_waiting?(ctx, writer)
+      assert drain_waiting?(ctx)
 
       finish_writer(writer)
       assert :ok = Task.await(blocked)
+    end
+  end
+
+  # Postgres queues the locks asked for after one that waits, so a lock asked for while a long
+  # transaction is open on the table would stall every other session that uses it.
+  describe "a table with a long transaction open on it" do
+    for {name, identity, holder, statements} <- [
+          {"writes go on while an addition waits for a writer", "FULL", "ROW EXCLUSIVE",
+           ["INSERT INTO items VALUES (gen_random_uuid(), 'written meanwhile')"]},
+          {"reads and writes go on while a first addition waits for a reader", "DEFAULT",
+           "ACCESS SHARE",
+           [
+             "SELECT FROM items",
+             "INSERT INTO items VALUES (gen_random_uuid(), 'written meanwhile')"
+           ]}
+        ] do
+      @tag connection_opt_overrides: [pool_size: 4]
+      test name, ctx do
+        Postgrex.query!(ctx.pool, "ALTER TABLE items REPLICA IDENTITY #{unquote(identity)}", [])
+        assert_others_go_on(ctx, unquote(holder), unquote(statements))
+      end
     end
   end
 
@@ -5294,11 +5310,14 @@ defmodule Electric.Replication.PublicationManagerTest do
       :with_shape_cleaner
     ]
 
-    for {test_name, drain_timeout} <- [
-          {"keeps the completed snapshot when the admission call expires", 6_500},
-          {"keeps the writer alive when a drain times out with a flush pending", 3_000}
+    # The writer is open before the drain starts, or opened between its wait and its lock.
+    for {test_name, drain_timeout, writer_opened} <- [
+          {"keeps the completed snapshot when the admission call expires", 6_500, :before},
+          {"keeps the writer alive when a drain times out with a flush pending", 3_000, :before},
+          {"keeps the writer alive when the lock of a drain times out", 3_000, :meanwhile}
         ] do
       @tag drain_timeout: drain_timeout
+      @tag writer_opened: writer_opened
       @tag connection_opt_overrides: [
              pool_size: 4,
              parameters: [lock_timeout: "#{drain_timeout}ms"]
@@ -5318,6 +5337,21 @@ defmodule Electric.Replication.PublicationManagerTest do
           send(parent, {:flush_ready, handle, offset})
           :ok
         end)
+
+        Repatch.patch(
+          Configuration,
+          :wait_for_open_transactions,
+          [mode: :shared],
+          fn pool, filter, locks ->
+            if ctx.writer_opened == :before do
+              result = Repatch.real(Configuration.wait_for_open_transactions(pool, filter, locks))
+              send(parent, {:drain_result, result})
+              result
+            else
+              :ok
+            end
+          end
+        )
 
         Repatch.patch(
           Configuration,
@@ -5368,7 +5402,11 @@ defmodule Electric.Replication.PublicationManagerTest do
 
         snapshotter = Consumer.Snapshotter.name(ctx.stack_id, handle)
         assert wait_until(fn -> GenServer.whereis(snapshotter) end)
-        assert_drain_waiting(ctx, writer, GenServer.whereis(snapshotter), handle)
+
+        waiting? =
+          if ctx.writer_opened == :before, do: &drain_waiting?/1, else: &drain_lock_queued?/1
+
+        assert_drain_waiting(ctx, GenServer.whereis(snapshotter), handle, waiting?)
 
         fragment =
           complete_txn_fragment(10, 100, [
@@ -5432,7 +5470,7 @@ defmodule Electric.Replication.PublicationManagerTest do
   # A shape on the table waits for the writer, and is served once it commits.
   defp assert_served_after_writer(ctx, writer, where_clause) do
     {adder, handle} = add_shape_async(ctx, ctx.relation_with_oid, where_clause)
-    assert_drain_waiting(ctx, writer, adder.pid, handle)
+    assert_drain_waiting(ctx, adder.pid, handle)
 
     finish_writer(writer)
     assert :ok = Task.await(adder)
@@ -5535,10 +5573,10 @@ defmodule Electric.Replication.PublicationManagerTest do
     end
   end
 
-  defp assert_drain_waiting(ctx, writer, caller, handle, mode \\ "ShareLock")
+  defp assert_drain_waiting(ctx, caller, handle, waiting? \\ &drain_waiting?/1)
        when is_pid(caller) do
-    assert wait_until(fn -> drain_waiting?(ctx, writer, mode) end),
-           "expected a #{mode} waiting on the writer"
+    assert wait_until(fn -> waiting?.(ctx) end),
+           "expected the configurator to wait for the writer"
 
     tracker = PublicationManager.RelationTracker.name(ctx.stack_id)
     oid = elem(ctx.relation_with_oid, 0)
@@ -5551,38 +5589,28 @@ defmodule Electric.Replication.PublicationManagerTest do
            end),
            "expected the shape's admission call to still be waiting"
 
-    assert drain_waiting?(ctx, writer, mode)
+    assert waiting?.(ctx)
   end
 
-  defp drain_waiting?(ctx, writer, mode \\ "ShareLock") do
-    oid = elem(ctx.relation_with_oid, 0)
+  defp drain_waiting?(ctx), do: waiting_for_open_transactions?(ctx.stack_id)
 
-    %{rows: [[waiting?]]} =
-      Postgrex.query!(
-        ctx.pool,
-        """
-        SELECT EXISTS (
-          SELECT 1 FROM pg_locks
-          WHERE relation = $1 AND ($3::text IS NULL OR mode = $3) AND NOT granted
-            AND $2 = ANY(pg_blocking_pids(pid))
-        )
-        """,
-        [oid, writer.backend, mode]
-      )
-
-    waiting?
+  defp drain_lock_queued?(%{relation_with_oid: {oid, _relation}} = ctx) do
+    query = "SELECT FROM pg_locks WHERE relation = $1 AND mode = 'ShareLock' AND NOT granted"
+    Postgrex.query!(ctx.pool, query, [oid]).num_rows > 0
   end
 
   # A transaction that holds the lock a write takes on the table and waits for `:commit`. It takes
   # no transaction id, which would hold back the creation of a replication slot by any other test
   # on the server for as long as the writer is kept open.
-  defp start_writer(ctx) do
+  defp start_writer(ctx), do: start_lock_holder(ctx, "ROW EXCLUSIVE")
+
+  defp start_lock_holder(ctx, mode) do
     test_pid = self()
 
     writer =
       Task.Supervisor.async_nolink(ctx.task_supervisor, fn ->
         Postgrex.transaction(ctx.pool, fn conn ->
-          Postgrex.query!(conn, "LOCK TABLE items IN ROW EXCLUSIVE MODE", [])
+          Postgrex.query!(conn, "LOCK TABLE items IN #{mode} MODE", [])
 
           %{rows: [[backend]]} = Postgrex.query!(conn, "SELECT pg_backend_pid()", [])
           send(test_pid, {:written, backend})
@@ -5677,26 +5705,61 @@ defmodule Electric.Replication.PublicationManagerTest do
     end
   end
 
+  # A shape waits for its table behind a transaction that holds a lock on it, and every other
+  # session runs these statements meanwhile without a wait.
+  defp assert_others_go_on(ctx, holder, statements) do
+    holder = start_lock_holder(ctx, holder)
+    {adder, handle} = add_shape_async(ctx, ctx.relation_with_oid, @where_clause_1)
+
+    # A statement that finds itself queued behind a lock request fails.
+    run_statements = fn ->
+      Postgrex.transaction(ctx.pool, fn conn ->
+        Postgrex.query!(conn, "SET LOCAL lock_timeout = '500ms'", [])
+        for statement <- statements, do: Postgrex.query!(conn, statement, [])
+      end)
+    end
+
+    assert wait_until(fn ->
+             run_statements.()
+             waiting_for_open_transactions?(ctx.stack_id)
+           end)
+
+    assert_drain_waiting(ctx, adder.pid, handle)
+    run_statements.()
+
+    finish_writer(holder)
+    assert :ok = Task.await(adder)
+    assert_pub_tables(ctx, [ctx.relation])
+  end
+
+  # The first wait for the transactions open on a table gets this answer: `:ok` stands for a writer
+  # that opens right after it, which the lock then meets, and a timeout for one that outlasts it.
+  defp answer_first_wait_for_open_transactions(answer) do
+    waits = :atomics.new(1, [])
+
+    Repatch.patch(
+      Configuration,
+      :wait_for_open_transactions,
+      [mode: :shared],
+      fn pool, filter, locks ->
+        if :atomics.add_get(waits, 1, 1) == 1,
+          do: answer,
+          else: Repatch.real(Configuration.wait_for_open_transactions(pool, filter, locks))
+      end
+    )
+  end
+
   # Reports the wait of each try of a drain on a pool of one, in order.
   defp report_drain_tries do
     test_pid = self()
 
     Repatch.patch(
       Configuration,
-      :wait_for_in_flight_writers_on_published_table,
+      :wait_for_open_transactions,
       [mode: :shared],
-      fn pool, publication, filter, expected, lock_timeout ->
-        send(test_pid, {:drain_try, lock_timeout})
-
-        Repatch.real(
-          Configuration.wait_for_in_flight_writers_on_published_table(
-            pool,
-            publication,
-            filter,
-            expected,
-            lock_timeout
-          )
-        )
+      fn pool, filter, [:share], timeout ->
+        send(test_pid, {:drain_try, timeout})
+        Repatch.real(Configuration.wait_for_open_transactions(pool, filter, [:share], timeout))
       end
     )
   end

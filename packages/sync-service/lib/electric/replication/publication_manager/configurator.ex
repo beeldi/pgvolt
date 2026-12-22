@@ -45,7 +45,9 @@ defmodule Electric.Replication.PublicationManager.Configurator do
   # How long a drain that holds the only connection of the admin pool waits for the writers on its
   # table the first time it tries: other users of the pool wait about as long as for a busy query.
   # Each try of the table the writers outlast doubles the wait, up to the five seconds a drain on a
-  # larger pool waits. The connection is held that long and for the membership read after it.
+  # larger pool waits. A try waits that long for the writers already open, between reads that each
+  # give the connection back, then again for the lock. The connection is held for the second wait
+  # and for the membership read after it.
   @single_connection_drain_lock_timeout 100
   @single_connection_drain_max_lock_timeout 5_000
   @recheck_initial_delay 100
@@ -104,8 +106,8 @@ defmodule Electric.Replication.PublicationManager.Configurator do
   def name(stack_ref), do: Electric.ProcessRegistry.name(stack_ref, __MODULE__)
 
   @doc false
-  # A drain holds an admin connection while it waits for the writers on its table, up to the
-  # action timeout. One connection is left to the configurator's own reads and to every other user
+  # A drain holds an admin connection while it waits for its lock on the table, up to the action
+  # timeout. One connection is left to the configurator's own reads and to every other user
   # of the pool. A pool of one has none to spare, and runs one drain at a time, which waits for the
   # writers only briefly each time it tries (`drain_lock_timeout/1`).
   def max_concurrent_drains(nil), do: @max_concurrent_drains
@@ -830,28 +832,30 @@ defmodule Electric.Replication.PublicationManager.Configurator do
        when action in [:add, :add_and_configure, :configure] do
     publication = state.publication_name
 
-    update_table =
+    {locks, update_table} =
       case action do
         :add ->
-          &Configuration.add_table_to_publication(&1, publication, filter)
+          {[:share], &Configuration.add_table_to_publication(&1, publication, filter)}
 
         :add_and_configure ->
-          &Configuration.configure_table_for_replication(&1, publication, filter)
+          {[:share, :access_exclusive],
+           &Configuration.configure_table_for_replication(&1, publication, filter)}
 
         :configure ->
-          &Configuration.set_table_replica_identity_full(&1, filter)
+          {[:access_exclusive], &Configuration.set_table_replica_identity_full(&1, filter)}
       end
 
-    case Configuration.update_and_verify_table_membership(
-           state.db_pool,
-           publication,
-           filter,
-           expected,
-           update_table
-         ) do
-      {:ok, membership} ->
-        {:ok, {:drained, membership}}
-
+    with :ok <- Configuration.wait_for_open_transactions(state.db_pool, filter, locks),
+         {:ok, membership} <-
+           Configuration.update_and_verify_table_membership(
+             state.db_pool,
+             publication,
+             filter,
+             expected,
+             update_table
+           ) do
+      {:ok, {:drained, membership}}
+    else
       {:error, %Postgrex.Error{postgres: %{code: code}} = reason}
       when code in [:query_canceled, :lock_not_available, :deadlock_detected] ->
         hold_publication_update(filter, reason)
@@ -1392,22 +1396,27 @@ defmodule Electric.Replication.PublicationManager.Configurator do
   end
 
   defp wait_for_writers(db_pool, publication, oid_rel, expected, nil) do
-    Configuration.wait_for_in_flight_writers_on_published_table(
-      db_pool,
-      publication,
-      oid_rel,
-      expected
-    )
+    with :ok <- Configuration.wait_for_open_transactions(db_pool, oid_rel, [:share]) do
+      Configuration.wait_for_in_flight_writers_on_published_table(
+        db_pool,
+        publication,
+        oid_rel,
+        expected
+      )
+    end
   end
 
   defp wait_for_writers(db_pool, publication, oid_rel, expected, lock_timeout) do
-    Configuration.wait_for_in_flight_writers_on_published_table(
-      db_pool,
-      publication,
-      oid_rel,
-      expected,
-      lock_timeout
-    )
+    with :ok <-
+           Configuration.wait_for_open_transactions(db_pool, oid_rel, [:share], lock_timeout) do
+      Configuration.wait_for_in_flight_writers_on_published_table(
+        db_pool,
+        publication,
+        oid_rel,
+        expected,
+        lock_timeout
+      )
+    end
   end
 
   defp notify_filters_result(filters, reply, state) do

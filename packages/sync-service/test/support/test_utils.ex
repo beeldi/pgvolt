@@ -162,6 +162,38 @@ defmodule Support.TestUtils do
     end
   end
 
+  @doc """
+  Whether the publication configurator of the stack waits for the transactions open on a table, by
+  itself for an update or in one of its drains.
+  """
+  def waiting_for_open_transactions?(stack_id) do
+    alias Electric.Replication.PublicationManager.Configurator
+
+    with configurator when is_pid(configurator) <- GenServer.whereis(Configurator.name(stack_id)),
+         {:links, linked} <- Process.info(configurator, :links) do
+      Enum.any?([configurator | linked], &(is_pid(&1) and in_wait_for_open_transactions?(&1)))
+    else
+      _ -> false
+    end
+  end
+
+  @doc """
+  Whether the process is in `Electric.Postgres.Configuration.wait_for_open_transactions/4`.
+
+  That wait asks Postgres for no lock, so only the stack of the process tells. Repatch prefixes the
+  names of the functions there once a test has patched their module.
+  """
+  def in_wait_for_open_transactions?(pid) do
+    with {:current_stacktrace, stack} <- Process.info(pid, :current_stacktrace) do
+      Enum.any?(stack, fn {module, function, _arity, _location} ->
+        module == Electric.Postgres.Configuration and
+          String.ends_with?(Atom.to_string(function), "end_before?")
+      end)
+    else
+      nil -> false
+    end
+  end
+
   def generate_shape(relation, where_clause \\ nil, selected_columns \\ nil) do
     all_columns = Enum.uniq(["id", "value", "foo_enum"] ++ (selected_columns || []))
     selected_columns = selected_columns || all_columns
