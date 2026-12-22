@@ -193,6 +193,33 @@ defmodule Electric.ConfigTest do
       refute Keyword.has_key?(default_opts[:thousand_island_options], :read_timeout)
     end
 
+    for {address, ipv6?} <- [{{127, 0, 0, 1}, true}, {{0, 0, 0, 0, 0, 0, 0, 1}, false}] do
+      test "api_server/1 listens on #{:inet.ntoa(address)} only, with listen_on_ipv6?: #{ipv6?}" do
+        address = unquote(Macro.escape(address))
+        opts = [listen_address: address, listen_on_ipv6?: unquote(ipv6?), service_port: 0]
+
+        [server] = Electric.Application.api_server(opts)
+
+        assert {:ok, {^address, _port}} =
+                 server |> start_supervised!() |> ThousandIsland.listener_info()
+
+        [{Plug.Cowboy, cowboy_opts}] = Electric.Application.api_server(Plug.Cowboy, opts)
+        assert cowboy_opts[:options][:ip] == address
+        assert :inet6 in cowboy_opts[:options] == (tuple_size(address) == 8)
+      end
+    end
+
+    test "prometheus_endpoint/1 listens on every interface, whatever the address of the API" do
+      Application.put_env(:electric, :listen_address, {127, 0, 0, 1})
+      on_exit(fn -> Application.delete_env(:electric, :listen_address) end)
+
+      assert [{Bandit, metrics_opts}] = Electric.Application.prometheus_endpoint(9090)
+      refute Keyword.has_key?(metrics_opts[:thousand_island_options][:transport_options], :ip)
+
+      assert [{Bandit, api_opts}] = Electric.Application.api_server([])
+      assert api_opts[:thousand_island_options][:transport_options][:ip] == {127, 0, 0, 1}
+    end
+
     test "api_server/1 applies conn_max_requests to HTTP/1 connections only" do
       [{Bandit, bandit_opts}] = Electric.Application.api_server(tweaks: [conn_max_requests: 50])
 
@@ -344,6 +371,22 @@ defmodule Electric.ConfigTest do
         assert msg =~ "invalid HTTP/2 reset stream rate"
       end
     end
+  end
+
+  test "ELECTRIC_SSE_TIMEOUT is a time that a cache and a client can work with" do
+    assert Electric.Config.parse_sse_timeout!("5min") == 300_000
+    assert Electric.Config.parse_sse_timeout!("2s") == 2_000
+
+    for bad <- ["1999ms", "0", "-5s", "soon", ""] do
+      assert_raise Dotenvy.Error, ~r/2 seconds or more/, fn ->
+        Electric.Config.parse_sse_timeout!(bad)
+      end
+    end
+  end
+
+  test "sse_timeout reaches the API" do
+    assert Electric.Application.api_plug_opts(sse_timeout: 5_000)[:api].sse_timeout == 5_000
+    assert Electric.Application.api_plug_opts([])[:api].sse_timeout == 60_000
   end
 
   describe "validations" do
@@ -628,6 +671,33 @@ defmodule Electric.ConfigTest do
         end)
 
       refute log =~ "Ignoring unsupported options"
+    end
+
+    test "names a socket directory it ignores because the URL has a host" do
+      uri = "postgres://user@localhost/db?host=/tmp/sockets"
+      log = ExUnit.CaptureLog.capture_log(fn -> Electric.Config.parse_postgresql_uri(uri) end)
+      assert log =~ ~s(Ignoring unsupported options in the database URL query: "host")
+
+      uri = "postgres://user@/db?host=/tmp/sockets&sslmode=disable"
+      log = ExUnit.CaptureLog.capture_log(fn -> Electric.Config.parse_postgresql_uri(uri) end)
+      refute log =~ "Ignoring unsupported options"
+    end
+
+    test "a URL without a password gives options a stack accepts" do
+      uri = "postgres://user@/db?host=/tmp/sockets"
+      {:ok, opts} = Electric.Config.parse_postgresql_uri(uri)
+
+      # What the stack does with them before it opens a connection
+      obfuscated = Electric.Utils.obfuscate_password(opts)
+      assert {:ok, _} = NimbleOptions.validate(obfuscated, Electric.connection_opts_schema())
+      assert Electric.Utils.deobfuscate_password(obfuscated) == opts
+      assert Electric.Utils.obfuscate_password(Map.new(opts)) == Map.new(opts)
+
+      # Postgrex then adds the `PGPASSWORD` variable as it is, set or not
+      for password <- [nil, "from the environment"] do
+        completed = Keyword.put(opts, :password, password)
+        assert Electric.Utils.deobfuscate_password(completed) == completed
+      end
     end
 
     test "still rejects an unknown sslmode" do

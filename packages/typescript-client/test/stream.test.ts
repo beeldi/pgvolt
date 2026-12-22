@@ -31,6 +31,91 @@ describe(`ShapeStream`, () => {
 
   afterEach(() => aborter.abort())
 
+  describe(`relative URL`, () => {
+    afterEach(() => window.history.replaceState(null, ``, `/`))
+
+    const requestedUrls = (url: string) => {
+      const urls: URL[] = []
+      const stream = new ShapeStream({
+        url,
+        params: { table: `test` },
+        signal: aborter.signal,
+        backoffOptions: { initialDelay: 1, maxDelay: 1, multiplier: 1 },
+        fetchClient: async (input) => {
+          urls.push(new URL(input.toString()))
+          await resolveInMacrotask(undefined)
+          return new Response(null, { status: 503 })
+        },
+      })
+      stream.subscribe(() => {})
+      return { stream, urls }
+    }
+
+    it.each([
+      [`/api/shape?tenant=a`, `/api/shape`],
+      [`shape?tenant=a`, `/app/shape`],
+    ])(`resolves %s against the page`, async (url, pathname) => {
+      window.history.replaceState(null, ``, `/app/home?tab=1`)
+
+      const { urls } = requestedUrls(url)
+      await vi.waitFor(() => expect(urls).not.toHaveLength(0))
+
+      expect(urls[0].origin).toBe(window.location.origin)
+      expect(urls[0].pathname).toBe(pathname)
+      expect(urls[0].searchParams.get(`tenant`)).toBe(`a`)
+      expect(urls[0].searchParams.get(`tab`)).toBeNull()
+      expect(urls[0].searchParams.get(`table`)).toBe(`test`)
+    })
+
+    it(`resolves against the base that the document sets, as fetch does`, async () => {
+      const base = document.createElement(`base`)
+      base.href = `/tenants/a/`
+      document.head.append(base)
+      try {
+        const { urls } = requestedUrls(`shape`)
+        await vi.waitFor(() => expect(urls).not.toHaveLength(0))
+
+        expect(urls[0].pathname).toBe(`/tenants/a/shape`)
+      } finally {
+        base.remove()
+      }
+    })
+
+    it(`keeps the address of the page that created the stream`, async () => {
+      window.history.replaceState(null, ``, `/app/home`)
+      const { stream } = requestedUrls(`shape`)
+
+      window.history.pushState(null, ``, `/settings/profile`)
+
+      expect(new URL(stream.options.url).pathname).toBe(`/app/shape`)
+    })
+
+    it(`leaves an absolute URL as it was given`, () => {
+      const { stream } = requestedUrls(`https://EXAMPLE.com/a/../shape`)
+
+      expect(stream.options.url).toBe(`https://EXAMPLE.com/a/../shape`)
+    })
+
+    it.each([
+      [`/api/shape`, undefined],
+      [`/api/shape`, null],
+      [` `, window.location],
+    ])(
+      `reports %j as invalid with the location %s and no document`,
+      async (url, location) => {
+        vi.stubGlobal(`document`, undefined)
+        vi.stubGlobal(`location`, location)
+        try {
+          const { stream, urls } = requestedUrls(url)
+          await vi.waitFor(() => expect(stream.error).toBeInstanceOf(TypeError))
+          expect(urls).toEqual([])
+        } finally {
+          vi.unstubAllGlobals()
+        }
+      }
+    )
+  })
+
   it(`does not create an unhandled rejection when a subscriber handles an error`, async () => {
     const unhandledRejections: unknown[] = []
     const onUnhandledRejection = (reason: unknown) => {
@@ -1058,21 +1143,21 @@ describe(`ShapeStream`, () => {
 
       const fetchMock = vi.fn((input: string | URL | Request) => {
         const url = new URL(input.toString())
-        if (url.searchParams.get(`live`) !== `true`) {
+        if (url.searchParams.get(`offset`) === `-1`) {
           return Promise.resolve(initialResponse())
         }
 
         const sse = url.searchParams.get(`live_sse`) === `true`
         requests.push({ offset: url.searchParams.get(`offset`), sse })
         // Never reached when the stream behaves; stops a regression from
-        // looping on instant long-poll responses.
+        // looping on instant responses.
         if (requests.length > 12) return new Promise<Response>(() => {})
 
         const n = sseRequests + (sse ? 1 : 0)
         const row = insertRow(n, `${n}_0`)
 
         if (!sse) {
-          // The long poll that follows reads the whole chunk, then it is
+          // The plain request that follows reads the whole chunk, then it is
           // up to date and SSE resumes.
           return Promise.resolve(
             upToDateResponse(
@@ -1107,8 +1192,8 @@ describe(`ShapeStream`, () => {
         expect(sseRequests).toBe(catchUps + 1)
       })
 
-      // Each short body is followed by a long poll from the same offset, and
-      // SSE is never given up on.
+      // Each short body is followed by a plain request from the same offset,
+      // and SSE is never given up on.
       expect(requests.map((r) => r.sse)).toEqual([
         true,
         false,
@@ -3454,7 +3539,6 @@ describe(`ShapeStream`, () => {
 
     it(`retries a live request whose body is cut off and keeps receiving updates`, async () => {
       const requests: Array<{ live: boolean; offset: string | null }> = []
-      let liveCount = 0
       let requestCount = 0
 
       const stream = new ShapeStream({
@@ -3468,15 +3552,14 @@ describe(`ShapeStream`, () => {
           const live = params.get(`live`) === `true`
           requests.push({ live, offset: params.get(`offset`) })
 
-          if (!live) {
+          if (requestCount === 1) {
             return new Response(upToDateRows(1), {
               status: 200,
               headers: initialHeaders,
             })
           }
-          liveCount++
-          if (liveCount === 1) return cutOffResponse(liveHeaders(`c1`))
-          if (liveCount === 2) {
+          if (requestCount === 2) return cutOffResponse(liveHeaders(`c1`))
+          if (requestCount === 3) {
             return new Response(upToDateRows(2), {
               status: 200,
               headers: liveHeaders(`c2`),
@@ -3499,11 +3582,51 @@ describe(`ShapeStream`, () => {
 
       expect(errors).toEqual([])
       expect(stream.error).toBeNull()
-      // Both live attempts used the offset the stream had before the cut-off.
-      const liveRequests = requests.filter((r) => r.live)
-      expect(liveRequests[0].offset).toBe(`0_0`)
-      expect(liveRequests[1].offset).toBe(`0_0`)
-      expect(requestCount).toBeGreaterThanOrEqual(3)
+      // Both attempts used the offset the stream had before the cut-off, and
+      // the retry does not long-poll.
+      expect(requests.slice(1, 3)).toEqual([
+        { live: true, offset: `0_0` },
+        { live: false, offset: `0_0` },
+      ])
+    })
+
+    it(`counts the retries of a failed long poll and of its body as one budget`, async () => {
+      const urls: Array<string> = []
+      const errors: Array<Error> = []
+      const stream = new ShapeStream({
+        url: shapeUrl,
+        params: { table: `test` },
+        signal: aborter.signal,
+        backoffOptions: { ...backoffOptions, maxRetries: 3 },
+        fetchClient: async (url) => {
+          urls.push(url.toString())
+          if (urls.length === 1) {
+            return new Response(upToDateRows(1), {
+              status: 200,
+              headers: initialHeaders,
+            })
+          }
+          if (urls.length % 2 === 0) throw new TypeError(`Failed to fetch`)
+          return cutOffResponse(initialHeaders)
+        },
+        onError: () => {},
+      })
+      stream.subscribe(
+        () => {},
+        (err) => errors.push(err)
+      )
+
+      await vi.waitFor(() => expect(errors).toHaveLength(1))
+
+      // The first request, the long poll, and its three retries.
+      expect(urls).toHaveLength(5)
+      expect(urls.map((url) => url.includes(`live=true`))).toEqual([
+        false,
+        true,
+        false,
+        false,
+        false,
+      ])
     })
 
     it(`reports the error once the retries are exhausted`, async () => {

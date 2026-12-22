@@ -6,6 +6,7 @@ defmodule Electric.ShapeCache.ShapeCleaner do
   alias Electric.Shapes.Consumer
   alias Electric.Replication.PublicationManager
   alias Electric.ShapeCache.ShapeStatus
+  alias Electric.ShapeCache.ShapeStatus.ShapeDb
   alias Electric.ShapeCache.Storage
   alias Electric.ShapeCache.ShapeCleaner.CleanupTaskSupervisor
   alias Electric.Telemetry.OpenTelemetry
@@ -311,13 +312,24 @@ defmodule Electric.ShapeCache.ShapeCleaner do
     fun.()
   catch
     :exit, {:timeout, {NimblePool, :checkout, _args}} = reason ->
-      if deadline != :infinity and System.monotonic_time(:millisecond) >= deadline do
-        Logger.error("Shape cleanup gave up waiting for the busy ShapeDb connection")
-        exit(reason)
-      end
-
-      Logger.warning("Shape cleanup is waiting for the busy ShapeDb connection")
+      keep_waiting_for_shape_db!(deadline, reason)
       wait_for_shape_db(fun, deadline)
+
+    # In exclusive mode a read also fails on the lock another connection holds on the file
+    :error, %ShapeDb.Error{error: code} = error ->
+      if not ShapeDb.Connection.lock_contention?(code), do: reraise(error, __STACKTRACE__)
+
+      keep_waiting_for_shape_db!(deadline, {error, __STACKTRACE__})
+      wait_for_shape_db(fun, deadline)
+  end
+
+  defp keep_waiting_for_shape_db!(deadline, reason) do
+    if deadline != :infinity and System.monotonic_time(:millisecond) >= deadline do
+      Logger.error("Shape cleanup gave up waiting for the busy ShapeDb connection")
+      exit(reason)
+    end
+
+    Logger.warning("Shape cleanup is waiting for the busy ShapeDb connection")
   end
 
   defp report_storage_reclaim(:ok, _shape_handle), do: :ok

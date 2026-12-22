@@ -189,6 +189,16 @@ defmodule Electric.DbConnectionError do
     }
   end
 
+  # Postgrex reads the password only once the server asks for one.
+  def from_error(%KeyError{key: :password} = error) do
+    %DbConnectionError{
+      message: "the database asks for a password and the connection URL has none",
+      type: :invalid_username_or_password,
+      original_error: error,
+      retry_may_fix?: false
+    }
+  end
+
   def from_error(%Postgrex.Error{postgres: %{code: :invalid_password}} = error) do
     %DbConnectionError{
       message: error.postgres.message,

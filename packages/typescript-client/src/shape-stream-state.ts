@@ -145,6 +145,9 @@ export abstract class ShapeStreamState {
   get isUpToDate(): boolean {
     return false
   }
+  get isCatchingUp(): boolean {
+    return false
+  }
 
   // --- Per-state field defaults ---
   get staleCacheBuster(): string | undefined {
@@ -502,7 +505,7 @@ export class LiveState extends ActiveState {
   readonly kind = `live` as const
   readonly #consecutiveShortSseConnections: number
   readonly #sseFallbackToLongPolling: boolean
-  readonly #longPollUntilUpToDate: boolean
+  readonly #catchingUp: boolean
   readonly #sseResponseOffset: Offset | undefined
 
   constructor(
@@ -510,7 +513,7 @@ export class LiveState extends ActiveState {
     sseState?: {
       consecutiveShortSseConnections?: number
       sseFallbackToLongPolling?: boolean
-      longPollUntilUpToDate?: boolean
+      catchingUp?: boolean
       sseResponseOffset?: Offset
     }
   ) {
@@ -518,7 +521,7 @@ export class LiveState extends ActiveState {
     this.#consecutiveShortSseConnections =
       sseState?.consecutiveShortSseConnections ?? 0
     this.#sseFallbackToLongPolling = sseState?.sseFallbackToLongPolling ?? false
-    this.#longPollUntilUpToDate = sseState?.longPollUntilUpToDate ?? false
+    this.#catchingUp = sseState?.catchingUp ?? false
     this.#sseResponseOffset = sseState?.sseResponseOffset
   }
 
@@ -542,10 +545,19 @@ export class LiveState extends ActiveState {
     return new LiveState({ ...this.currentFields, handle }, this.sseState)
   }
 
+  /**
+   * True from a response that left rows behind it to the next up-to-date. Those
+   * rows are asked for like any catch-up: without `live`, so the next chunks can
+   * be prefetched, and without the live cursor, so a CDN can share them.
+   */
+  get isCatchingUp(): boolean {
+    return this.#catchingUp
+  }
+
   applyUrlParams(url: URL, context: UrlParamsContext): void {
     super.applyUrlParams(url, context)
     // Snapshot requests (with subsetParams) should never use live polling
-    if (!context.isSnapshotRequest) {
+    if (!context.isSnapshotRequest && !this.#catchingUp) {
       url.searchParams.set(LIVE_CACHE_BUSTER_QUERY_PARAM, this.liveCacheBuster)
       if (context.canLongPoll) {
         url.searchParams.set(LIVE_QUERY_PARAM, `true`)
@@ -557,7 +569,7 @@ export class LiveState extends ActiveState {
     return {
       consecutiveShortSseConnections: this.#consecutiveShortSseConnections,
       sseFallbackToLongPolling: this.#sseFallbackToLongPolling,
-      longPollUntilUpToDate: this.#longPollUntilUpToDate,
+      catchingUp: this.#catchingUp,
       sseResponseOffset: this.#sseResponseOffset,
     }
   }
@@ -573,9 +585,27 @@ export class LiveState extends ActiveState {
       action: `accepted`,
       state: new LiveState(shared, {
         ...this.sseState,
+        // A 204 means "no content, you're caught up"
+        catchingUp: this.#catchingUp && input.status !== 204,
         sseResponseOffset: input.isSse
           ? (input.responseOffset ?? undefined)
           : undefined,
+      }),
+    }
+  }
+
+  handleMessageBatch(input: MessageBatchInput): MessageBatchTransition {
+    const transition = super.handleMessageBatch(input)
+    // An SSE response streams its chunk's up-to-date later, or ends without it
+    // (see `handleSseConnectionClosed`).
+    if (transition.becameUpToDate || !input.hasMessages || input.isSse) {
+      return transition
+    }
+    return {
+      ...transition,
+      state: new LiveState(this.currentFields, {
+        ...this.sseState,
+        catchingUp: true,
       }),
     }
   }
@@ -587,7 +617,7 @@ export class LiveState extends ActiveState {
     return {
       state: new LiveState(shared, {
         ...this.sseState,
-        longPollUntilUpToDate: false,
+        catchingUp: false,
         sseResponseOffset: undefined,
       }),
       suppressUpToDate: false,
@@ -605,7 +635,7 @@ export class LiveState extends ActiveState {
       !opts.isRefreshing &&
       !opts.resumingFromPause &&
       !this.#sseFallbackToLongPolling &&
-      !this.#longPollUntilUpToDate
+      !this.#catchingUp
     )
   }
 
@@ -644,9 +674,9 @@ export class LiveState extends ActiveState {
         sseFallbackToLongPolling: nextFallback,
         // The offset is still where those messages started and their header
         // was dropped (see `parseResponseFields`). Asking again over SSE could
-        // get the same catch-up chunk forever; a long poll reads the whole
+        // get the same catch-up chunk forever; a plain request reads the whole
         // body and takes the chunk's end from its header, so it moves on.
-        longPollUntilUpToDate: input.hadUnflushedMessages,
+        catchingUp: input.hadUnflushedMessages,
       }),
       fellBackToLongPolling,
       wasShortConnection,
@@ -753,6 +783,9 @@ export class PausedState extends ShapeStreamState {
   get isUpToDate(): boolean {
     return this.previousState.isUpToDate
   }
+  get isCatchingUp(): boolean {
+    return this.previousState.isCatchingUp
+  }
   get staleCacheBuster(): string | undefined {
     return this.previousState.staleCacheBuster
   }
@@ -841,6 +874,9 @@ export class ErrorState extends ShapeStreamState {
   }
   get isUpToDate(): boolean {
     return this.previousState.isUpToDate
+  }
+  get isCatchingUp(): boolean {
+    return this.previousState.isCatchingUp
   }
   get staleCacheBuster(): string | undefined {
     return this.previousState.staleCacheBuster

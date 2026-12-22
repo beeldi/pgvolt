@@ -572,6 +572,39 @@ defmodule Electric.Client.EctoAdapterTest do
     end
   end
 
+  describe "ValueMapper.for_schema/2 with an embedded schema" do
+    defmodule Employee do
+      use Ecto.Schema
+
+      @primary_key {:id, :integer, autogenerate: false}
+      embedded_schema do
+        field(:name, :string)
+        field(:division_id, :integer, source: :divisionId)
+      end
+    end
+
+    test "maps the rows of a table that has no schema of its own" do
+      {:ok, client} = Client.Mock.new()
+      shape = ShapeDefinition.new!("employees", parser: {EctoAdapter, Employee})
+
+      Client.Mock.async_response(client,
+        status: 200,
+        schema: %{id: %{type: "int4"}, name: %{type: "text"}, divisionId: %{type: "int4"}},
+        last_offset: Client.Offset.first(),
+        shape_handle: "handle",
+        body: [
+          Client.Mock.change(value: %{"id" => "1", "name" => "Ada", "divisionId" => "7"}),
+          Client.Mock.up_to_date()
+        ]
+      )
+
+      assert [%Message.ChangeMessage{value: value}] =
+               client |> Client.stream(shape) |> Enum.take(1)
+
+      assert value == %Employee{id: 1, name: "Ada", division_id: 7}
+    end
+  end
+
   describe "Client.stream/2" do
     test "maps db changes to structs", ctx do
       parent = self()

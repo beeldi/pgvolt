@@ -7,6 +7,7 @@ import {
   isChangeMessage,
   ShapeData,
   ExternalParamsRecord,
+  ShapeStreamOptions,
 } from '../src'
 import {
   COLUMNS_QUERY_PARAM,
@@ -25,6 +26,40 @@ type CustomRow = {
 
 describe(`client`, () => {
   describe(`ShapeStream`, () => {
+    it(`should name the built-in types a parser can be given for`, () => {
+      type NamedTypes<T> = keyof {
+        [K in keyof T as string extends K ? never : K]: T[K]
+      }
+
+      type ConstructorOptions = ConstructorParameters<
+        typeof ShapeStream<Row>
+      >[0]
+
+      expectTypeOf<`int4` | `timestamptz`>().toExtend<
+        NamedTypes<Required<ConstructorOptions>[`parser`]>
+      >()
+      new ShapeStream({
+        url: ``,
+        parser: {
+          int4: (value) => {
+            expectTypeOf(value).toBeString()
+            return Number(value)
+          },
+          my_enum: (value) => value.toLowerCase(),
+        },
+      })
+    })
+
+    it(`should read a parser back from the options as a function`, () => {
+      const options: ShapeStreamOptions<Date> = {
+        url: ``,
+        parser: { timestamptz: (value: string) => new Date(value) },
+      }
+
+      expectTypeOf(options.parser!.timestamptz).toBeFunction()
+      new ShapeStream<Row<Date>>(options)
+    })
+
     it(`should infer generic row return type when no type is provided`, () => {
       const shapeStream = new ShapeStream({
         url: ``,

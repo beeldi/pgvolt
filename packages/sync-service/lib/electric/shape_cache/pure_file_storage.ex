@@ -1290,7 +1290,7 @@ defmodule Electric.ShapeCache.PureFileStorage do
   defp read_boot_id do
     case :os.type() do
       {:unix, :linux} -> File.read("/proc/sys/kernel/random/boot_id")
-      {:unix, :darwin} -> System.cmd("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"])
+      {:unix, :darwin} -> run_apart("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"])
       _ -> nil
     end
     |> case do
@@ -1298,8 +1298,17 @@ defmodule Electric.ShapeCache.PureFileStorage do
       {boot, 0} -> non_empty(boot)
       _ -> nil
     end
-  rescue
-    ErlangError -> nil
+  end
+
+  # In a process of its own: a command runs behind a port linked to its caller, and the caller here
+  # is a shape's consumer, which traps exits and stops on the port's normal one.
+  defp run_apart(command, args) do
+    {pid, ref} = spawn_monitor(fn -> exit({:shutdown, System.cmd(command, args)}) end)
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, {:shutdown, result}} -> result
+      {:DOWN, ^ref, :process, ^pid, _reason} -> nil
+    end
   end
 
   defp non_empty(boot) do

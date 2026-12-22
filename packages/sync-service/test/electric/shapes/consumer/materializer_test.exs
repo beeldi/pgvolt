@@ -1413,6 +1413,79 @@ defmodule Electric.Shapes.Consumer.MaterializerTest do
     end
   end
 
+  describe "a stored update that leaves a selected column unchanged" do
+    @composite %{
+      columns: ["firm_id", "division_id"],
+      materialized_type: {:array, {:row, [:int8, :int8]}}
+    }
+    @row %{"id" => "1", "firm_id" => "1", "division_id" => "2"}
+
+    test "keeps that column's value when read from a storage range", %{writer: writer} = ctx do
+      ctx = with_materializer(ctx, Keyword.new(@composite))
+      Materializer.new_changes(ctx, prep_changes([%Changes.NewRecord{record: @row}]))
+      assert_receive {:materializer_changes, _, %{move_in: [{{1, 2}, {"1", "2"}}]}}
+
+      {offset, _, _, _} =
+        entry = stored_update(LogOffset.new(10, 0), %{@row | "division_id" => "5"})
+
+      Storage.append_to_log!([entry], writer)
+      Materializer.new_changes(ctx, {LogOffset.last_before_real_offsets(), offset})
+
+      assert_receive {:materializer_changes, _,
+                      %{move_out: [{{1, 2}, {"1", "2"}}], move_in: [{{1, 5}, {"1", "5"}}]}}
+
+      assert Materializer.get_link_values(ctx) == MapSet.new([{1, 5}])
+    end
+
+    test "keeps that column's value when replayed at startup", ctx do
+      shape_handle = "partial-update-#{System.unique_integer()}"
+      storage = Storage.for_shape(shape_handle, ctx.storage)
+      Storage.start_link(storage)
+      writer = Storage.init_writer!(storage, @shape)
+      Storage.mark_snapshot_as_started(storage)
+      Storage.make_new_snapshot!(make_snapshot_data([%Changes.NewRecord{record: @row}]), storage)
+
+      {offset, _, _, _} =
+        entry = stored_update(LogOffset.new(100, 0), %{@row | "division_id" => "5"})
+
+      writer = Storage.append_to_log!([entry], writer)
+      Storage.hibernate(writer)
+
+      ConsumerRegistry.register_consumer(self(), shape_handle, ctx.stack_id)
+
+      {:ok, _pid} =
+        Materializer.start_link(
+          Map.merge(@composite, %{
+            stack_id: ctx.stack_id,
+            shape_handle: shape_handle,
+            storage: ctx.storage
+          })
+        )
+
+      respond_to_call(:await_snapshot_start, :started)
+      respond_to_call(:subscribe_materializer, {:ok, offset})
+
+      mat_ctx = %{stack_id: ctx.stack_id, shape_handle: shape_handle}
+      assert Materializer.wait_until_ready(mat_ctx) == :ok
+      assert Materializer.get_link_values(mat_ctx) == MapSet.new([{1, 5}])
+    end
+  end
+
+  defp stored_update(offset, record) do
+    [{^offset, item}] =
+      Changes.UpdatedRecord.new(
+        relation: {"public", "test_table"},
+        old_record: @row,
+        record: record,
+        log_offset: offset
+      )
+      |> Changes.fill_key(["id"])
+      |> LogItems.from_change(1, ["id"], :default)
+
+    refute is_map_key(item.value, "firm_id")
+    {offset, item.key, :update, Jason.encode!(item)}
+  end
+
   defp respond_to_call(request, response) do
     receive do
       {:"$gen_call", {from, ref}, {^request, _arg}} ->

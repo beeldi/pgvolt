@@ -288,4 +288,55 @@ defmodule Electric.Replication.ShapeLogCollector.AffectedColumnsTest do
       assert new_state.id_to_table_info == %{1 => updated_relation}
     end
   end
+
+  describe "changed_columns/2" do
+    defp read(columns),
+      do: for({name, type_oid, mod} <- columns, do: %{name: name, type_id: {type_oid, mod}})
+
+    test "names the columns that changed type, came or went" do
+      known = read([{"id", 23, -1}, {"rank", 23, -1}, {"dropped", 25, -1}])
+      now = read([{"rank", 20, -1}, {"id", 23, -1}, {"added", 25, -1}])
+
+      assert ["added", "dropped", "rank"] =
+               Enum.sort(AffectedColumns.changed_columns(known, now))
+    end
+
+    # None of these shows in a relation message.
+    test "names the columns whose key position or collation changed" do
+      known = [
+        %{name: "id", type_id: {23, -1}, pk_position: 0},
+        %{name: "code", type_id: {23, -1}, pk_position: nil},
+        %{name: "name", type_id: {25, -1}, deterministic_collation: true},
+        %{name: "note", type_id: {25, -1}, collation_byte_order: true}
+      ]
+
+      changes = %{
+        "code" => %{pk_position: 1},
+        "name" => %{deterministic_collation: false},
+        "note" => %{collation_byte_order: false}
+      }
+
+      now = Enum.map(known, &Map.merge(&1, Map.get(changes, &1.name, %{})))
+
+      assert ["code", "name", "note"] =
+               Enum.sort(AffectedColumns.changed_columns(known, now))
+    end
+
+    test "ignores NOT NULL, and what a cache of an older version does not hold" do
+      known = [%{name: "id", type_id: {23, -1}, not_null: false}]
+
+      now = [
+        %{name: "id", type_id: {23, -1}, not_null: true, deterministic_collation: false}
+      ]
+
+      assert [] = AffectedColumns.changed_columns(known, now)
+    end
+
+    test "ignores the order and the type modifier" do
+      known = read([{"id", 23, -1}, {"name", 1043, 14}])
+      now = read([{"name", 1043, 24}, {"id", 23, -1}])
+
+      assert [] = AffectedColumns.changed_columns(known, now)
+    end
+  end
 end

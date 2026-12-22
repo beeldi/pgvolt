@@ -4,7 +4,10 @@ defmodule Electric do
     port: [type: :integer, required: true, doc: "Server port"],
     database: [type: :string, required: true, doc: "Database"],
     username: [type: :string, required: true, doc: "Username"],
-    password: [type: {:or, [:string, {:fun, 0}]}, required: true, doc: "User password"],
+    password: [
+      type: {:or, [:string, {:fun, 0}]},
+      doc: "User password. Left out where Postgres asks for none"
+    ],
     sslmode: [
       type: {:in, [:disable, :allow, :prefer, :require, :"verify-ca", :"verify-full"]},
       required: false,
@@ -48,9 +51,11 @@ defmodule Electric do
         db_pool_size: #{default.(:db_pool_size)},
         replication_stream_id: #{default.(:replication_stream_id)},
         replication_slot_temporary?: #{default.(:replication_slot_temporary?)},
+        replication_slot_failover?: #{default.(:replication_slot_failover?)},
         max_txn_size: #{default.(:max_txn_size)},
         # HTTP API
         service_port: #{default.(:service_port)},
+        listen_address: #{inspect(default.(:listen_address))},
         allow_shape_deletion?: #{default.(:allow_shape_deletion?)},
         cache_max_age: #{default.(:cache_max_age)},
         cache_stale_age: #{default.(:cache_stale_age)},
@@ -79,6 +84,7 @@ defmodule Electric do
   ### HTTP API
 
   - `service_port` (`t:integer/0`) - Port that the [HTTP API](https://electric-sql.com/docs/api/http) is exposed on (default: `#{default.(:service_port)}`)
+  - `listen_address` (`t::inet.ip_address/0`) - IP address that the HTTP API listens on. It decides between IPv4 and IPv6, whatever `listen_on_ipv6?` says. (default: `#{inspect(default.(:listen_address))}` - listen on every interface)
   - `allow_shape_deletion?` (`t:boolean/0`) - Whether to allow deletion of Shapes via the HTTP API (default: `#{default.(:allow_shape_deletion?)}`)
   - `cache_max_age` (`t:integer/0`) - Default `max-age` for the cache headers of the HTTP API in seconds (default: `#{default.(:cache_max_age)}`s)
   - `cache_stale_age` (`t:integer/0`) - Default `stale-age` for the cache headers of the HTTP API in seconds (default: `#{default.(:cache_stale_age)}`s)

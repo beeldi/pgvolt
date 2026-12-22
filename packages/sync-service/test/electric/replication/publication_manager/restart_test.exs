@@ -374,18 +374,7 @@ defmodule Electric.Replication.PublicationManager.RestartTest do
     oid = ctx.oid
     adder = Task.async(fn -> PublicationManager.add_shape(ctx.stack_id, handle, shape) end)
 
-    assert wait_until(fn ->
-             scalar(
-               ctx.pool,
-               """
-               SELECT EXISTS (
-                 SELECT 1 FROM pg_locks l
-                 WHERE l.relation = $1 AND l.mode = 'ShareLock' AND NOT l.granted
-               )
-               """,
-               [oid]
-             )
-           end),
+    assert wait_until(fn -> waiting_for_open_transactions?(ctx.stack_id) end),
            "expected the restored drain to wait on the writer"
 
     assert wait_until(fn ->
@@ -435,21 +424,12 @@ defmodule Electric.Replication.PublicationManager.RestartTest do
 
     Repatch.patch(
       Configuration,
-      :wait_for_in_flight_writers_on_published_table,
+      :wait_for_open_transactions,
       [mode: :shared],
-      fn pool, publication, filter, expected ->
-        if :atomics.add_get(drains, 1, 1) == 1 do
-          {:error, Electric.DbConfigurationError.table_lock_timeout("public.items")}
-        else
-          Repatch.real(
-            Configuration.wait_for_in_flight_writers_on_published_table(
-              pool,
-              publication,
-              filter,
-              expected
-            )
-          )
-        end
+      fn pool, filter, locks ->
+        if :atomics.add_get(drains, 1, 1) == 1,
+          do: {:error, Electric.DbConfigurationError.table_lock_timeout("public.items")},
+          else: Repatch.real(Configuration.wait_for_open_transactions(pool, filter, locks))
       end
     )
   end

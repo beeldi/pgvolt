@@ -147,6 +147,10 @@ that failed. Replayed transactions are dropped as on any reconnection: the slot
 on the new primary may resume from an older position than the one Electric
 acknowledged.
 
+The slot itself has to survive the promotion. On PostgreSQL 17 or later,
+`ELECTRIC_REPLICATION_SLOT_FAILOVER=true` makes it a failover slot, which a standby
+with `sync_replication_slots = on` keeps a copy of.
+
 The check needs `ELECTRIC_ACK_AFTER_JOURNAL=true`: clients read transactions
 before the shape logs keep them, and without the journal nothing on disk records
 those, so every timeline change purges, as does one before the journal has

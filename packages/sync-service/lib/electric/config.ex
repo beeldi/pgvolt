@@ -53,6 +53,7 @@ defmodule Electric.Config do
     replication_stream_id: "default",
     replication_slot_temporary?: false,
     replication_slot_temporary_random_name?: false,
+    replication_slot_failover?: false,
     # No cap: transactions reach the shapes in fragments of `max_batch_size` changes, and
     # going over a cap drops the slot and purges every shape. Shapes that hold changes in
     # memory have their own limit, `txn_buffer_max_changes`.
@@ -67,6 +68,7 @@ defmodule Electric.Config do
     # set enable_http_api: false to turn off the HTTP server totally
     enable_http_api: true,
     long_poll_timeout: 20_000,
+    sse_timeout: 60_000,
     http_api_num_acceptors: nil,
     tcp_send_timeout: :timer.seconds(30),
     # Socket read/keep-alive timeout (ThousandIsland's read_timeout). Bandit reaps
@@ -82,6 +84,7 @@ defmodule Electric.Config do
     compaction_period: :timer.minutes(10),
     allow_shape_deletion?: false,
     service_port: 3000,
+    listen_address: nil,
     listen_on_ipv6?: false,
     stack_ready_timeout: 5_000,
     send_cache_headers?: true,
@@ -401,6 +404,37 @@ defmodule Electric.Config do
       iex> parse_postgresql_uri("postgres://super_user@localhost:7801/postgres?sslmode=yesplease")
       {:error, "invalid \"sslmode\" value: \"yesplease\""}
 
+      iex> parse_postgresql_uri("postgresql://electric@/db?host=/var/run/postgresql")
+      {:ok, [
+        hostname: "/var/run/postgresql",
+        port: 5432,
+        database: "db",
+        username: "electric",
+      ]}
+
+      iex> parse_postgresql_uri("postgresql://electric@/db?host=/tmp/pg+sock%201&sslmode=disable")
+      {:ok, [
+        hostname: "/tmp/pg+sock 1",
+        port: 5432,
+        database: "db",
+        username: "electric",
+      ]}
+
+      iex> parse_postgresql_uri("postgresql://electric@/db?host=/tmp&sslmode=yesplease")
+      {:error, "invalid \"sslmode\" value: \"yesplease\""}
+
+      iex> parse_postgresql_uri("postgresql://electric@localhost/db?host=/var/run/postgresql&sslmode=verify-full")
+      {:ok, [
+        hostname: "localhost",
+        port: 5432,
+        database: "db",
+        username: "electric",
+        sslmode: :"verify-full"
+      ]}
+
+      iex> parse_postgresql_uri("postgresql://electric@/db?host=elsewhere")
+      {:error, "missing host"}
+
       iex> parse_postgresql_uri("postgrex://localhost")
       {:error, "invalid URL scheme: \"postgrex\""}
 
@@ -457,10 +491,13 @@ defmodule Electric.Config do
     %URI{scheme: scheme, host: host, port: port, path: path, userinfo: userinfo, query: query} =
       URI.parse(uri_str)
 
+    socket_directory = if host in [nil, ""], do: socket_directory(query)
+    host = socket_directory || host
+
     with :ok <- validate_url_scheme(scheme),
          :ok <- validate_url_host(host),
          {:ok, {username, password}} <- parse_url_userinfo(userinfo),
-         {:ok, options} <- parse_url_query(query) do
+         {:ok, options} <- parse_url_query(query, socket_directory) do
       conn_params =
         Enum.reject(
           [
@@ -495,6 +532,19 @@ defmodule Electric.Config do
     end
   end
 
+  # The directory of a Unix socket cannot stand where a URL has its host, so it is given as libpq
+  # takes it, in a `host` option that starts with a slash. It is read only when the URL names no
+  # host: a leftover option must not send a TCP connection, and its TLS, elsewhere.
+  defp socket_directory(nil), do: nil
+
+  defp socket_directory(query_str) do
+    # Unlike in a form, a plus sign stands for itself here
+    case URI.decode_query(query_str, %{}, :rfc3986) do
+      %{"host" => "/" <> _ = directory} -> directory
+      _ -> nil
+    end
+  end
+
   defp parse_url_userinfo(str) do
     with false <- is_nil(str),
          {:ok, {username, password}} <- split_userinfo(str),
@@ -513,9 +563,9 @@ defmodule Electric.Config do
     end
   end
 
-  defp parse_url_query(nil), do: {:ok, []}
+  defp parse_url_query(nil, _socket_directory), do: {:ok, []}
 
-  defp parse_url_query(query_str) do
+  defp parse_url_query(query_str, nil) do
     params = URI.decode_query(query_str)
 
     with :ok <- validate_no_replication_param(params) do
@@ -524,8 +574,20 @@ defmodule Electric.Config do
     end
   end
 
-  # Only `sslmode` is read from the query. Another key is accepted and dropped, which hides a
-  # misspelt option, so each is named. Values stay out of the log: a query can carry a secret.
+  # There is no TLS over a Unix socket, so its `sslmode` is checked and then dropped.
+  defp parse_url_query(query_str, _socket_directory) do
+    params = query_str |> URI.decode_query() |> Map.delete("host")
+
+    with :ok <- validate_no_replication_param(params),
+         {:ok, _sslmode} <- parse_sslmode(params) do
+      warn_ignored_query_options(params)
+      {:ok, []}
+    end
+  end
+
+  # Only `sslmode` and a socket directory are read from the query. Another key is accepted and
+  # dropped, which hides a misspelt option, so each is named. Values stay out of the log: a query
+  # can carry a secret.
   defp warn_ignored_query_options(params) do
     case params |> Map.keys() |> List.delete("sslmode") |> Enum.sort() do
       [] ->
@@ -535,7 +597,8 @@ defmodule Electric.Config do
         Logger.warning(
           "Ignoring unsupported options in the database URL query: " <>
             Enum.map_join(ignored, ", ", &inspect/1) <>
-            ". Only \"sslmode\" is read from it."
+            ". Only \"sslmode\" is read from it, and, in a URL without a host, a \"host\" that is " <>
+            "a directory."
         )
     end
   end
@@ -584,6 +647,22 @@ defmodule Electric.Config do
     raise Dotenvy.Error, message: "Must be one of #{inspect(@public_log_levels)}"
   end
 
+  # The response is served with a `max-age` of a second at the least, which it has to outlive, and the
+  # TypeScript client goes back to long polling when connections end within a second.
+  @min_sse_timeout 2_000
+
+  def parse_sse_timeout!(value) do
+    case parse_human_readable_time(value) do
+      {:ok, timeout} when timeout >= @min_sse_timeout ->
+        timeout
+
+      _ ->
+        raise Dotenvy.Error,
+          message:
+            "ELECTRIC_SSE_TIMEOUT must be a time of 2 seconds or more, such as 60s, got: #{inspect(value)}"
+    end
+  end
+
   @log_formats ~w[text json]
 
   @spec parse_log_format(binary) :: {:ok, :text | :json} | {:error, binary}
@@ -606,6 +685,33 @@ defmodule Electric.Config do
     case parse_log_format(str) do
       {:ok, format} -> format
       {:error, message} -> raise Dotenvy.Error, message: message
+    end
+  end
+
+  @doc """
+  Parse the IP address the HTTP API binds to. Without one it binds to every interface.
+
+  ## Examples
+
+      iex> parse_listen_address!("10.1.2.3")
+      {10, 1, 2, 3}
+
+      iex> parse_listen_address!("::1")
+      {0, 0, 0, 0, 0, 0, 0, 1}
+
+      iex> parse_listen_address!("")
+      nil
+
+      iex> parse_listen_address!("3000")
+      ** (Dotenvy.Error) invalid IP address: "3000"
+  """
+  @spec parse_listen_address!(String.t()) :: :inet.ip_address() | nil
+  def parse_listen_address!(""), do: nil
+
+  def parse_listen_address!(address) do
+    case address |> String.to_charlist() |> :inet.parse_strict_address() do
+      {:ok, ip} -> ip
+      {:error, _} -> raise Dotenvy.Error, message: "invalid IP address: #{inspect(address)}"
     end
   end
 

@@ -192,6 +192,34 @@ defmodule Electric.Shapes.FilterTest do
       assert Filter.affected_shapes(filter, rename) == MapSet.new(["s2"])
     end
 
+    # Shapes that differ only in their where clause share one template, so each clause has to be read
+    test "returns shapes whose where clause reads a changed column" do
+      filter =
+        Enum.reduce(
+          [
+            {"reads", "number > 5"},
+            {"reads_too", "id = 1 AND number = 3"},
+            {"does_not", "id > 5"},
+            {"none", nil}
+          ],
+          Filter.new(),
+          fn {id, where}, filter ->
+            shape = Shape.new!("t1", inspector: @inspector, columns: ["id"], where: where)
+            Filter.add_shape(filter, id, shape)
+          end
+        )
+
+      relation = %Relation{
+        schema: "public",
+        table: "t1",
+        id: :erlang.phash2({"public", "t1"}),
+        columns: ["id", "number", "an_array"],
+        affected_columns: ["number"]
+      }
+
+      assert Filter.affected_shapes(filter, relation) == MapSet.new(["reads", "reads_too"])
+    end
+
     test "returns shapes affected by column addition" do
       s1 = Shape.new!("t1", inspector: @inspector)
       s2 = Shape.new!("t1", inspector: @inspector, columns: ["id", "number"])

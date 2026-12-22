@@ -126,9 +126,9 @@ export function camelToSnake(str: string): string {
   return (
     str
       // Insert underscore before uppercase letters that follow a
-      // lowercase letter or an underscore. The `_` case preserves the
-      // injective encoding from snakeToCamel: `user_Id` → `user__id`.
-      .replace(/([a-z_])([A-Z])/g, `$1_$2`)
+      // lowercase letter, a digit or an underscore. The `_` case preserves
+      // the injective encoding from snakeToCamel: `user_Id` → `user__id`.
+      .replace(/([a-z0-9_])([A-Z])/g, `$1_$2`)
       // Insert underscore before uppercase letters that are followed by lowercase letters
       // This handles acronyms: userID -> user_ID, but parseHTMLString -> parse_HTML_String
       .replace(/([A-Z]+)([A-Z][a-z])/g, `$1_$2`)

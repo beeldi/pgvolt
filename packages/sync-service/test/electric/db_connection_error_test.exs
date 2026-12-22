@@ -4,6 +4,17 @@ defmodule Electric.DbConnectionErrorTest do
   alias Electric.DbConnectionError
 
   describe "from_error/1" do
+    test "with a password that the server asks for and the options lack" do
+      error = %KeyError{key: :password, term: [username: "user"]}
+
+      assert %DbConnectionError{
+               message: "the database asks for a password and the connection URL has none",
+               type: :invalid_username_or_password,
+               original_error: error,
+               retry_may_fix?: false
+             } == DbConnectionError.from_error(error)
+    end
+
     test "with an invalid username or password error" do
       error = %Postgrex.Error{
         message: nil,

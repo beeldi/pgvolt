@@ -1015,7 +1015,8 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
 
           1235, _ ->
             {:ok, %{id: 1235, schema: "public", name: "bar", parent: nil, children: nil}}
-        end
+        end,
+        load_column_info: fn _, _ -> {:ok, []} end
       )
 
       expect_inspector(
@@ -1092,6 +1093,7 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
         load_relation_info: fn 1234, _ ->
           {:error, "ERROR 53200 (out_of_memory) out of memory"}
         end,
+        load_column_info: fn _, _ -> {:ok, []} end,
         clean: fn _, _ -> :ok end
       )
 
@@ -1109,6 +1111,7 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
 
       stub_inspector([force: true],
         clean: fn ^id, _ -> :ok end,
+        load_column_info: fn ^id, _ -> {:ok, []} end,
         load_relation_info: fn ^id, _ ->
           call =
             Agent.get_and_update(partition_relation_info_calls, fn calls ->
@@ -1146,10 +1149,158 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
       Support.TransactionConsumer.assert_consume(ctx.consumers, [changed_relation])
     end
 
+    # The message was written before the column was added, and the next one finds the cache already
+    # refreshed: what is published for the root has its current columns, not the partition's.
+    test "a retried relation of a partition still ends the shapes on the root whose columns changed",
+         ctx do
+      root_id = @shape.root_table_id
+      {partition_id, middle_id} = {root_id + 1, root_id + 2}
+      tables = %{"test_table" => root_id, "test_table_1" => middle_id}
+      {:ok, reads} = Agent.start_link(fn -> :cached end)
+
+      stub_inspector([force: true],
+        clean: fn
+          ^root_id, _ -> Agent.update(reads, &if(&1 == :cached, do: :failing, else: &1))
+          _, _ -> :ok
+        end,
+        load_relation_oid: fn {"public", name}, _ -> {:ok, {tables[name], {"public", name}}} end,
+        load_relation_info: fn
+          ^partition_id, _ -> {:ok, %{parent: {"public", "test_table_1"}, children: nil}}
+          ^middle_id, _ -> {:ok, %{parent: {"public", "test_table"}, children: nil}}
+          ^root_id, _ -> {:ok, %{parent: nil, children: [{"public", "test_table_1"}]}}
+        end,
+        load_column_info: fn ^root_id, _ ->
+          id = %{name: "id", type_id: {20, -1}}
+
+          case Agent.get_and_update(reads, &{&1, if(&1 == :failing, do: :current, else: &1)}) do
+            :cached -> {:ok, [id]}
+            :failing -> {:error, :connection_not_available}
+            :current -> {:ok, [id, %{name: "extra", type_id: {25, -1}}]}
+          end
+        end
+      )
+
+      relation = %Relation{
+        id: partition_id,
+        table: "test_table_1_1",
+        schema: "public",
+        columns: [%Changes.Column{name: "id", type_oid: 20}]
+      }
+
+      assert {:error, :connection_not_available} =
+               ShapeLogCollector.handle_event(relation, ctx.stack_id)
+
+      Support.TransactionConsumer.refute_consume(ctx.consumers)
+      assert :ok = ShapeLogCollector.handle_event(relation, ctx.stack_id)
+
+      Support.TransactionConsumer.assert_consume(ctx.consumers, [
+        %Relation{
+          id: root_id,
+          schema: "public",
+          table: "test_table",
+          columns: [
+            %Changes.Column{name: "id", type_oid: 20},
+            %Changes.Column{name: "extra", type_oid: 25}
+          ],
+          affected_columns: ["extra"]
+        }
+      ])
+    end
+
+    # The cache still puts the partition's parent under the root, so the root is refreshed too. Its
+    # previous columns are gone from the cache then, and nothing else would compare them.
+    test "a relation of a partition detached from the root ends the shapes on the root whose columns changed",
+         ctx do
+      root_id = @shape.root_table_id
+      {partition_id, middle_id} = {root_id + 1, root_id + 2}
+      tables = %{"test_table" => root_id, "test_table_1" => middle_id}
+      {:ok, cleaned} = Agent.start_link(fn -> MapSet.new() end)
+      cleaned? = fn id -> Agent.get(cleaned, &MapSet.member?(&1, id)) end
+
+      stub_inspector([force: true],
+        clean: fn id, _ -> Agent.update(cleaned, &MapSet.put(&1, id)) end,
+        load_relation_oid: fn {"public", name}, _ -> {:ok, {tables[name], {"public", name}}} end,
+        load_relation_info: fn
+          ^partition_id, _ ->
+            {:ok, %{parent: {"public", "test_table_1"}, children: nil}}
+
+          ^middle_id, _ ->
+            parent = if cleaned?.(middle_id), do: nil, else: {"public", "test_table"}
+            {:ok, %{parent: parent, children: nil}}
+
+          ^root_id, _ ->
+            {:ok, %{parent: nil, children: [{"public", "test_table_1"}]}}
+        end,
+        load_column_info: fn ^root_id, _ ->
+          type_oid = if cleaned?.(root_id), do: 25, else: 20
+          {:ok, [%{name: "id", type_id: {type_oid, -1}}]}
+        end
+      )
+
+      relation = %Relation{
+        id: partition_id,
+        table: "test_table_1_1",
+        schema: "public",
+        columns: [%Changes.Column{name: "id", type_oid: 20}]
+      }
+
+      assert :ok = ShapeLogCollector.handle_event(relation, ctx.stack_id)
+
+      Support.TransactionConsumer.assert_consume(ctx.consumers, [
+        %Relation{
+          id: root_id,
+          schema: "public",
+          table: "test_table",
+          columns: [%Changes.Column{name: "id", type_oid: 25}],
+          affected_columns: ["id"]
+        }
+      ])
+    end
+
+    # The first message a table gets already has the new type, so only the cached columns tell it
+    # from the type the shapes were built with. They are gone from the cache by the redelivery.
+    test "a retried first relation still ends the shapes whose column changed since they were built",
+         ctx do
+      id = @shape.root_table_id
+      {:ok, cleans} = Agent.start_link(fn -> 0 end)
+
+      stub_inspector([force: true],
+        clean: fn ^id, _ -> Agent.update(cleans, &(&1 + 1)) end,
+        load_column_info: fn ^id, _ ->
+          type_oid = if Agent.get(cleans, & &1) == 0, do: 23, else: 20
+          {:ok, [%{name: "id", type_id: {type_oid, -1}}]}
+        end,
+        load_relation_info: fn ^id, _ ->
+          if Agent.get(cleans, & &1) == 1,
+            do: {:error, :connection_not_available},
+            else: {:ok, %{relation_id: id, parent: nil, children: nil}}
+        end
+      )
+
+      relation = %Relation{
+        id: id,
+        table: "test_table",
+        schema: "public",
+        columns: [%Changes.Column{name: "id", type_oid: 20}]
+      }
+
+      assert {:error, :connection_not_available} =
+               ShapeLogCollector.handle_event(relation, ctx.stack_id)
+
+      assert :ok = ShapeLogCollector.handle_event(relation, ctx.stack_id)
+
+      Support.TransactionConsumer.assert_consume(ctx.consumers, [
+        %{relation | affected_columns: ["id"]}
+      ])
+    end
+
     test "does not persist changed relation before routing completes", ctx do
       id = @shape.root_table_id
 
-      stub_inspector([force: true], clean: fn ^id, _ -> :ok end)
+      stub_inspector([force: true],
+        clean: fn ^id, _ -> :ok end,
+        load_column_info: fn ^id, _ -> {:ok, []} end
+      )
 
       relation = %Relation{
         id: id,

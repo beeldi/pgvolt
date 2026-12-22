@@ -144,6 +144,7 @@ export function assertStateInvariants(state: ShapeStreamState): void {
     expect(state.liveCacheBuster).toBe(state.previousState.liveCacheBuster)
     expect(state.lastSyncedAt).toBe(state.previousState.lastSyncedAt)
     expect(state.isUpToDate).toBe(state.previousState.isUpToDate)
+    expect(state.isCatchingUp).toBe(state.previousState.isCatchingUp)
     expect(state.staleCacheBuster).toBe(state.previousState.staleCacheBuster)
     expect(state.staleCacheRetryCount).toBe(
       state.previousState.staleCacheRetryCount
@@ -175,6 +176,7 @@ export function assertStateInvariants(state: ShapeStreamState): void {
     expect(state.liveCacheBuster).toBe(state.previousState.liveCacheBuster)
     expect(state.lastSyncedAt).toBe(state.previousState.lastSyncedAt)
     expect(state.isUpToDate).toBe(state.previousState.isUpToDate)
+    expect(state.isCatchingUp).toBe(state.previousState.isCatchingUp)
     expect(state.staleCacheBuster).toBe(state.previousState.staleCacheBuster)
     expect(state.staleCacheRetryCount).toBe(
       state.previousState.staleCacheRetryCount

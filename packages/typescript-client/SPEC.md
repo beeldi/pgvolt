@@ -161,7 +161,7 @@ When `state.kind === 'replaying'`: `replayCursor` is defined.
 PausedState delegates ALL field getters to `previousState`:
 
 - `handle`, `offset`, `schema`, `liveCacheBuster`, `lastSyncedAt`
-- `isUpToDate`, `staleCacheBuster`, `staleCacheRetryCount`
+- `isUpToDate`, `isCatchingUp`, `staleCacheBuster`, `staleCacheRetryCount`
 - `sseFallbackToLongPolling`, `consecutiveShortSseConnections`, `replayCursor`
 - `applyUrlParams` (URL params match inner state)
 
@@ -279,18 +279,18 @@ responses cannot overwrite it.
   chunk the body is about to send, so taking it at open would skip that chunk
   whenever the body ends first.
 - An SSE body that ends (cleanly, with an error, or aborted) with messages no
-  up-to-date has flushed drops them, and LiveState then long polls from the
-  same offset until the next up-to-date. A body that ends cleanly before its
-  up-to-date may be a complete catch-up chunk, so asking again over SSE could
-  return the same chunk forever; a long poll reads the whole body before taking
-  the header, so it moves past each chunk.
+  up-to-date has flushed drops them, and LiveState then sends plain requests
+  from the same offset until the next up-to-date (C11). A body that ends cleanly
+  before its up-to-date may be a complete catch-up chunk, so asking again over
+  SSE could return the same chunk forever; a plain request reads the whole body
+  before taking the header, so it moves past each chunk.
 
 **Enforcement**: Dedicated tests in `shape-stream-state.test.ts`
 (`SSE up-to-date message updates offset`,
 `non-SSE up-to-date message preserves existing offset`, the
 `SSE up-to-date offset ...` cases for behind, ahead, same LSN with a higher op
 and the `0_inf` boundary, `SSE response keeps the offset until an up-to-date`,
-`long polls after an SSE body ends with unflushed messages, until an up-to-date`)
+`does not use SSE after a body ends with unflushed messages, until an up-to-date`)
 and `SSE body that ends cleanly / breaks before its up-to-date` in
 `stream.test.ts`.
 
@@ -306,12 +306,13 @@ The `currentFields` (including any valid local handle) are preserved in the new
 ### C8: SSE state is private to LiveState
 
 `sseFallbackToLongPolling`, `consecutiveShortSseConnections`, and C6's pending
-SSE header and long-poll flag are private fields on `LiveState`, not carried in
-`SharedStateFields`. LiveState preserves SSE state through its own
-self-transitions (`handleResponseMetadata`, `onUpToDate`,
+SSE header, and C11's catch-up flag, are private fields on `LiveState`, not
+carried in `SharedStateFields`. LiveState preserves them through its own
+self-transitions (`handleResponseMetadata`, `handleMessageBatch`, `onUpToDate`,
 `handleSseConnectionClosed`, `withHandle`) via a private `sseState` accessor,
-except that `onUpToDate` clears the pending header and the long-poll flag, and
-`handleResponseMetadata` replaces the pending header with the new response's.
+except that `onUpToDate` clears the pending header and the catch-up flag,
+`handleResponseMetadata` replaces the pending header with the new response's,
+and C11 lists what else moves the flag.
 Other states don't carry SSE state — when transitioning from a non-Live state
 back to Live, SSE state resets to defaults.
 
@@ -355,13 +356,48 @@ at one offset still backs off and falls back.
 
 A response that ended with messages no up-to-date had flushed (C6) is exempt in
 the same way: it is a catch-up chunk the server closed at a chunk boundary, it
-leaves the offset where it was by design, and the next request is a long poll.
+leaves the offset where it was by design, and the next request is a plain one.
 
 **Enforcement**: Dedicated tests in `shape-stream-state.test.ts`
 (`short connection that advanced the offset leaves the counter unchanged`,
 `short connection that ended with unflushed messages leaves the counter unchanged`)
 and `SSE short-connection fallback` in `stream.test.ts`, which covers both the
 exempt and the still-counted responses.
+
+### C11: A live stream with rows behind it catches up with plain requests
+
+LiveState is catching up (`isCatchingUp`) from a response that left rows behind
+it to the next up-to-date. While it is, `applyUrlParams` adds neither `live` nor
+the live cursor, so the chunk buffer can prefetch the next chunks and a CDN can
+share them, and `shouldUseSse` is false. `isUpToDate` stays true: the stream is
+live and does not enter replay mode.
+
+- A non-SSE batch without an up-to-date starts it, and so does an SSE body that
+  ended with unflushed messages (C6).
+- An up-to-date ends it, and so does a 204, which means "caught up".
+
+**Enforcement**: `LiveState catching up` in `shape-stream-state.test.ts` and
+`prefetches the chunks a long poll left behind it` in `live-catch-up.test.ts`.
+
+### C12: A disconnected stream does not long-poll
+
+The server holds the long poll of a quiet shape for its whole timeout, and
+`isConnected()` would stay false all that time. So the retry of a failed long
+poll, inside the fetch backoff or after `onError`, is a plain request, and the
+stream long-polls again once that is answered. A live SSE request is not held
+back: the stream is connected as soon as its response opens.
+
+The answer to such a plain request says nothing about long polls. Until a long
+poll is answered, the next one that fails goes on with the backoff and the
+`maxRetries` budget of the last, and `onError` retries keep counting towards
+their limit. Otherwise a server or proxy that only ever fails long polls would
+be asked again at the shortest delay forever. Two things end this early: a
+plain request that reaches `onError` too, since the failure was not about long
+polls, and a new shape handle.
+
+**Enforcement**: `live-catch-up.test.ts`, and
+`counts the retries of a failed long poll and of its body as one budget` in
+`stream.test.ts`.
 
 ## Subset snapshot stream-position semantics
 
@@ -473,6 +509,8 @@ observing an intermediate empty-rows notification. The
 | C8         | -     | -           | yes            |
 | C9         | -     | -           | yes            |
 | C10        | -     | -           | yes            |
+| C11        | -     | -           | yes            |
+| C12        | -     | -           | yes            |
 
 ### Code -> Doc: Is each test derived from the spec?
 
@@ -545,7 +583,7 @@ Six sites in `client.ts` recurse or loop to issue a new fetch:
 
 | #   | Method/path                         | Trigger                                                                                        | URL changes because                                                                                               | Guard                                                                                                                                                                                                                                                                                                         |
 | --- | ----------------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| L1  | `#requestShape` normal loop         | Normal completion after `#fetchShape()`                                                        | Offset advances from response headers                                                                             | `#checkFastLoop` (non-live)                                                                                                                                                                                                                                                                                   |
+| L1  | `#requestShape` normal loop         | Normal completion after `#fetchShape()`                                                        | Offset advances from response headers                                                                             | `#checkFastLoop` (non-live, or catching up)                                                                                                                                                                                                                                                                   |
 | L2  | `#requestShape` restart-abort catch | Abort marked for restart by `forceDisconnectAndRefresh`, system wake, or live request watchdog | `isRefreshing` flag changes `canLongPoll` for explicit refresh/wake; watchdog retries keep the live URL valid     | Restart intent is tracked on the controller, not solely by `AbortSignal.reason`, because some runtimes (e.g. React Native) do not preserve abort reasons. Refresh/wake paths hold `isRefreshing` until the next request-loop tick completes so async URL construction cannot re-enable `live=true` too early. |
 | L3  | `#requestShape` stale-cache catch   | `StaleCacheError` thrown by `#onInitialResponse`                                               | `StaleRetryState` adds `cache_buster` param; after max retries, self-healing clears expired entry + resets stream | `maxStaleCacheRetries` counter + `#expiredShapeRecoveryKey` (once per shape)                                                                                                                                                                                                                                  |
 | L4  | `#requestShape` 409 catch           | HTTP 409 (shape rotation)                                                                      | `#reset()` sets offset=-1 + new handle; unconditional cache buster on every 409                                   | New handle + unique retry URL via cache buster                                                                                                                                                                                                                                                                |
@@ -554,18 +592,18 @@ Six sites in `client.ts` recurse or loop to issue a new fetch:
 
 ### Guard mechanisms
 
-| Guard                         | Scope                                        | How it works                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| ----------------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `#checkFastLoop`              | Non-live `#requestShape` only                | Detects N responses to requests at the same offset within a time window; a request aborted before its response (a snapshot pause, a restart) is not counted. First: clears caches + resets. Persistent: exponential backoff → throws FetchError(502).                                                                                                                                                                                                 |
-| `maxStaleCacheRetries`        | Stale response path (L3)                     | State machine counts stale retries. After 3 consecutive stale responses, clears expired entry and attempts one self-healing retry. Throws FetchError(502) if self-healing also fails.                                                                                                                                                                                                                                                                 |
-| `#expiredShapeRecoveryKey`    | Self-healing (L3 extension)                  | Records shape key after first self-healing attempt. Second exhaustion on same key skips self-healing → FetchError(502). Cleared on up-to-date.                                                                                                                                                                                                                                                                                                        |
-| `#maxSnapshotRetries`         | Snapshot 409 path (L6)                       | Counts consecutive snapshot 409s. Unconditional cache buster on every retry. Throws FetchError(502) after 5. Runtime-enforced by `Shape #fetchSnapshotWithRetry 409 loop PBT` in `test/pbt-micro.test.ts`.                                                                                                                                                                                                                                            |
-| `#maxConsecutiveErrorRetries` | `#start` onError retry (L5)                  | Counts consecutive error retries. Before each retry, waits with abort-aware full-jitter exponential backoff using `backoffOptions` (`initialDelay`, `multiplier`, `maxDelay`). Sends error to subscribers and tears down after 50. Reset on successful message batch or accepted 204.                                                                                                                                                                 |
-| Request watchdog              | Long-poll, SSE and refresh catch-up requests | Aborts with `live-request-timeout` and marks the request for restart after `liveRequestTimeoutMs` (default 45s; positive finite number or `false` to disable), then rejects independently of platform fetch abort behavior so runtimes with stuck fetch promises cannot block the request loop forever. Applies to non-live refresh catch-up requests because mobile runtimes can also wedge after the wake abort has already sent catch-up requests. |
-| Pause lock                    | `#requestShape` entry                        | Returns immediately if paused. Prevents fetches during snapshots and hidden/background runtime states. Browser `document.visibilitychange` is used when available; React Native AppState is wired through the React Native package export when Metro/Expo resolves the `react-native` condition; other runtimes can pass `runtimeVisibility` to pause while hidden/backgrounded and resume with a non-live catch-up request after foregrounding.      |
-| Up-to-date exit               | `#requestShape` entry                        | Returns if `!subscribe` and `isUpToDate`. Breaks loop for one-shot syncs.                                                                                                                                                                                                                                                                                                                                                                             |
+| Guard                         | Scope                                        | How it works                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ----------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `#checkFastLoop`              | Non-live or catching-up `#requestShape`      | Detects N responses to requests at the same offset within a time window; a request aborted before its response (a snapshot pause, a restart) is not counted. First: clears caches + resets, and publishes a must-refetch if rows were delivered. Persistent: exponential backoff → throws FetchError(502).                                                                                                                                                                                              |
+| `maxStaleCacheRetries`        | Stale response path (L3)                     | State machine counts stale retries. After 3 consecutive stale responses, clears expired entry and attempts one self-healing retry. Throws FetchError(502) if self-healing also fails.                                                                                                                                                                                                                                                                                                                   |
+| `#expiredShapeRecoveryKey`    | Self-healing (L3 extension)                  | Records shape key after first self-healing attempt. Second exhaustion on same key skips self-healing → FetchError(502). Cleared on up-to-date.                                                                                                                                                                                                                                                                                                                                                          |
+| `#maxSnapshotRetries`         | Snapshot 409 path (L6)                       | Counts consecutive snapshot 409s. Unconditional cache buster on every retry. Throws FetchError(502) after 5. Runtime-enforced by `Shape #fetchSnapshotWithRetry 409 loop PBT` in `test/pbt-micro.test.ts`.                                                                                                                                                                                                                                                                                              |
+| `#maxConsecutiveErrorRetries` | `#start` onError retry (L5)                  | Counts consecutive error retries (C12 has what does not end the count). Before each retry, waits with abort-aware full-jitter exponential backoff using `backoffOptions` (`initialDelay`, `multiplier`, `maxDelay`). Sends error to subscribers and tears down after 50. Reset on successful message batch or accepted 204.                                                                                                                                                                             |
+| Request watchdog              | Long-poll, SSE and refresh catch-up requests | Aborts with `live-request-timeout` and marks the request for restart after `liveRequestTimeoutMs` (default 45s; positive finite number or `false` to disable), then rejects independently of platform fetch abort behavior so runtimes with stuck fetch promises cannot block the request loop forever. Applies to every request of a live stream (C11, C12), and to non-live refresh catch-up requests because mobile runtimes can also wedge after the wake abort has already sent catch-up requests. |
+| Pause lock                    | `#requestShape` entry                        | Returns immediately if paused. Prevents fetches during snapshots and hidden/background runtime states. Browser `document.visibilitychange` is used when available; React Native AppState is wired through the React Native package export when Metro/Expo resolves the `react-native` condition; other runtimes can pass `runtimeVisibility` to pause while hidden/backgrounded and resume with a non-live catch-up request after foregrounding.                                                        |
+| Up-to-date exit               | `#requestShape` entry                        | Returns if `!subscribe` and `isUpToDate`. Breaks loop for one-shot syncs.                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
-The request watchdog times an SSE request from its start and re-arms when the headers arrive and on every body chunk, including the server's keep-alive comments, so only a request that receives nothing for the whole timeout (a half-open connection) restarts. The watchdog of any request stands still while that request waits to retry (a fetch backoff, or a retried body read), and starts a whole window again after the wait, so a `Retry-After` longer than `liveRequestTimeoutMs` is honoured rather than aborted by the watchdog. When an SSE request is aborted, by the watchdog or otherwise, the body it was reading is cancelled too and fails with the reason of the abort, so a runtime whose fetch ignores the abort does not leave bodies open with a read pending.
+The request watchdog times an SSE request from its start and re-arms when the headers arrive and on every body chunk, including the server's keep-alive comments, so only a request that receives nothing for the whole timeout (a half-open connection) restarts. The watchdog of any request stands still while that request waits to retry (a fetch backoff, or a retried body read), and starts a whole window again after the wait, so a `Retry-After` longer than `liveRequestTimeoutMs` is honoured rather than aborted by the watchdog. That holds for a prefetched request too, from the moment the stream asks for its response, even if it was already waiting by then. When an SSE request is aborted, by the watchdog or otherwise, the body it was reading is cancelled too and fails with the reason of the abort, so a runtime whose fetch ignores the abort does not leave bodies open with a read pending.
 
 ### Coverage gaps
 

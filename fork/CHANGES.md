@@ -19,12 +19,12 @@ additions and performance switches are opt-in and off by default.
 | Category                            |                               Count | Summary                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ----------------------------------- | ----------------------------------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Security & hardening**            |                25+ fixes & defaults | Authentication and config validation, TLS `verify-ca`/`verify-full`, strict request-parameter and cache-key isolation, credential redaction, SHA-256 handle digests, query/response/memory bounds, compaction isolation, and least-privilege container/network defaults (see [Before you switch](#before-you-switch), [Access and exposure](#access-and-exposure), and [SECURITY.md](../SECURITY.md)).                                                                                                    |
-| **Fixes & improvements**            |                                 121 | Itemized under [Fixes and improvements](#fixes-and-improvements): `23` where-clause and subquery parity, `24` storage and compaction durability, `23` replication and restart recovery, `12` shape catalog, `8` change routing, `4` HTTP API, `4` logging/telemetry, `2` release image, `15` TypeScript client, `6` Elixir client.                                                                                                                                                                        |
+| **Fixes & improvements**            |                                 159 | Itemized under [Fixes and improvements](#fixes-and-improvements): `24` where-clause and subquery parity, `26` storage and compaction durability, `33` replication and restart recovery, `14` shape catalog, `15` change routing, `8` HTTP API, `5` logging/telemetry, `2` release image, `24` TypeScript client, `8` Elixir client.                                                                                                                                                                       |
 | **Default behaviour differences**   |                                  47 | Always-on changes documented under [Default behaviour that differs from upstream](#default-behaviour-that-differs-from-upstream), plus `17` migration notes (`12` upstream-to-fork, `5` fork-to-upstream) under [Before you switch](#before-you-switch).                                                                                                                                                                                                                                                  |
 | **Performance & scale**             |             Always-on + 10 switches | Always-on speedups preventing WAL stalls, boot OOMs, and deploy hangs (`23.3 ms` to `6.0 µs` multi-tenant filter routing, `4.2 s` to `17 ms` wide fan-out, `489.3 MB` to `2.9 MB` boot fold RAM, `4x` smaller compressed catalog, `>10x` cold-cache open, `>3x` parallel restore, `14 min` to `1.1 s` graceful shutdown), plus `10` opt-in high-scale and failover switches (`6-8x` faster write-storm WAL catch-up, zero-resync replica promotion; see [Performance and scale](#performance-and-scale)). |
-| **New configuration options**       |                                  28 | New `ELECTRIC_*` options added in `runtime.exs` and documented in [fork/docs/sync/api/config.md](docs/sync/api/config.md) (`10` opt-in switches, `1` arena-reclaim threshold, and `17` operational, resilience, and security options), alongside newly documented `ELECTRIC_LIVE_DASHBOARD_PORT` and changed default `RELEASE_DISTRIBUTION=none`.                                                                                                                                                         |
+| **New configuration options**       |                                  31 | New `ELECTRIC_*` options added in `runtime.exs` and documented in [fork/docs/sync/api/config.md](docs/sync/api/config.md) (`10` opt-in switches, `1` arena-reclaim threshold, and `20` operational, resilience, and security options), alongside newly documented `ELECTRIC_LIVE_DASHBOARD_PORT` and changed default `RELEASE_DISTRIBUTION=none`.                                                                                                                                                         |
 | **Experimental HTTP API additions** |                                   8 | Opt-in endpoints and parameters documented in [packages/sync-service/README.md](../packages/sync-service/README.md): subset snapshot row cap, full transaction provenance, live-request multiplexing, locale-projected columns, covered LSN wait, shape generation reclaim, read-only health probes (`/v1/health?require=read_only`), and stateless request-body shape requests (`POST /v1/shape` behind `post_shape_requests`).                                                                          |
-| **Verification added**              | 162 test files, formal verification | `152` test files (plus `1` fixture module) in `sync-service`, `6` in `typescript-client`, `2` in `elixir-client`, `1` in `electric-telemetry`, `1` Lux suite in `integration-tests`, plus TLC-checked TLA+ formal verification (`ReplicationFlush.tla`, `SubqueryMoves.tla`) under [fork/tla](tla/README.md).                                                                                                                                                                                             |
+| **Verification added**              | 172 test files, formal verification | `160` test files (plus `1` fixture module) in `sync-service`, `8` in `typescript-client`, `2` in `elixir-client`, `1` in `electric-telemetry`, `1` Lux suite in `integration-tests`, plus TLC-checked TLA+ formal verification (`ReplicationFlush.tla`, `SubqueryMoves.tla`) under [fork/tla](tla/README.md).                                                                                                                                                                                             |
 
 ## Performance and scale
 
@@ -95,6 +95,8 @@ All `10` switches default to off and are exercised off and on in CI:
   `ELECTRIC_INGEST_PRIORITY_HIGH` (prevent live HTTP serving from starving WAL ingest), and
   `ELECTRIC_KEEP_SHAPES_ON_PROMOTION` (preserve cached shapes and full-provenance source
   generations across Postgres replica promotions and failovers).
+  `ELECTRIC_REPLICATION_SLOT_FAILOVER` makes the replication slot one that PostgreSQL 17 and
+  later copies to its standbys, so it is still there after the promotion.
 
 ## Before you switch
 
@@ -290,6 +292,8 @@ From this fork back to upstream:
 - A shape that holds more than `ELECTRIC_TXN_BUFFER_MAX_CHANGES` (250,000) changes of one
   transaction in memory, while it waits for its snapshot or as a subquery shape, is removed and
   its clients refetch it. Upstream holds them without a limit.
+- Every connection to Postgres carries an `application_name`: `electric-replication`,
+  `electric-admin`, `electric-snapshot`, or `electric-probe` while the options are tried.
 - When a table leaves the publication, existing shapes on that table are removed and persisted to
   disk before the table is served again, regardless of who re-adds it: Electric, another session,
   or the operator in manual publishing mode. A restart of the publication configurator keeps that
@@ -383,6 +387,10 @@ dropped from one that includes it.
   `("divisionId", "firmId")` with `("firmId", id)`, sorted by name, so the shape held rows Postgres
   does not select, or got a `400` when the paired columns had different types. Such a shape gets
   a new handle, and its clients refetch.
+- An update that changes some of a composite subquery's selected columns keeps the others when
+  the subquery's stored log is read back, after a nested move-in or at startup. The stored update
+  holds only the primary key and the changed columns, so the read raised, and the subquery's shape
+  and every shape depending on it were removed and their clients refetched.
 
 ### Routing changes to shapes
 
@@ -401,6 +409,8 @@ dropped from one that includes it.
 - Containment routing bounds the work for long row arrays while keeping exact matches, and never
   matches a NULL array element.
 - A schema change evaluates only the shapes of its table.
+- A schema change removes a shape that has no running consumer as it is. Upstream starts a consumer
+  for each one, in turn, and only for it to stop, and holds the changes of every table meanwhile.
 - The router stores a shape's where clause as text and parses it again on removal, which lowers
   its memory per shape; clauses whose normalized text exceeds the SQL parser's input limit keep
   their parsed clause so removal does not fail.
@@ -417,6 +427,15 @@ dropped from one that includes it.
   relations per shard once instead of letting each shard re-hash every handle, and deduplicates
   multi-shard payload preparation and arena writes across shards when `ELECTRIC_WORKER_PREPARE` is
   on.
+- A change to a column that only a shape's `where` clause reads starts the shape over, as a change
+  to a column it sends does. Upstream goes on comparing values of the old type, and rows that do not
+  fit it never arrive.
+- A changed column starts the shapes over whether or not the stream had described the table before,
+  and on a partitioned table too. Upstream compares a table with its previous relation message only:
+  a change made before the first one goes unnoticed, and a partitioned table never gets one. A new
+  collation or place in the primary key counts as a change too, though no relation message shows it.
+- A shape on a table whose partitions are partitioned in turn receives the changes written to them.
+  Upstream maps a partition to its direct parent only, so such a shape keeps its initial rows.
 
 ### Storage
 
@@ -496,6 +515,8 @@ dropped from one that includes it.
 - Refreshing shape metadata keeps each shape's last-read time, so expiry removes idle shapes
   rather than shapes that are still read.
 - A lookup that raced a removal reads again, so it never returns a deleted handle.
+- A new shape is recorded before a request can find it, so a request that arrives while another one
+  creates the shape is no longer told to refetch.
 - Flushing a buffered addition deletes only its own lookup entry, which could create a duplicate
   handle.
 - A registration timeout invalidates the shape once, through the usual path.
@@ -511,6 +532,11 @@ dropped from one that includes it.
 
 ### Replication and restarts
 
+- A database host given as an IP address is dialled in the family of that address, whatever
+  `ELECTRIC_DATABASE_USE_IPV6` says.
+- The database URL can name a Unix socket: `postgresql://user@/db?host=/var/run/postgresql`.
+- Database options shared by the replication connection and the pools are tried once at start-up.
+- While an open transaction holds up the creation of the replication slot, the log names it.
 - With `ELECTRIC_ACK_AFTER_JOURNAL` on, consecutive commits delivered in one replication copy
   batch share a single journal write, `datasync`, and slot acknowledgement without rolling past
   trailing uncommitted frames. Sealed journal generations write a checksummed `.meta` sidecar so
@@ -539,6 +565,9 @@ dropped from one that includes it.
   the purge in the timeline. Opening an existing slot leaves no new purge intent. Instances
   waiting for the lock can serve stored shapes read-only during a provisional slot creation.
   A timeline record that cannot be read also triggers a purge.
+- A stack asked to drop its replication slot on stop waits for the replication backend to end
+  first, on PostgreSQL 14 and later. Postgres refuses to drop a slot that is still in use, so the
+  slot could stay behind and hold back WAL removal.
 - Random temporary slots use a publication with the same random suffix when Electric chooses
   and manages the publication. Electric drops that publication on clean shutdown.
 - Standbys load completed shapes for early reads and wait for the replication lock before
@@ -599,6 +628,9 @@ dropped from one that includes it.
   addition, the shapes waiting for the table take their snapshot only once writers already in
   flight have finished, on a later check too if that wait timed out or the configurator
   restarted. Upstream answers them at once.
+- Before Electric locks a table to add it to the publication, set its replica identity or drain
+  its writers, it waits for the transactions already open on it without asking for a lock. A long
+  transaction delays the shapes on that table and no longer stalls its other readers and writers.
 - A message that reaches a paused replication connection is queued instead of dropped.
 - A `Begin` inside an open transaction is refused, and unsupported messages are skipped.
 - A shape counts as caught up once its flush reaches the change sent to it, which ended false
@@ -619,7 +651,11 @@ dropped from one that includes it.
   array, get `400` instead of `500`.
 - A request with two `Origin` headers gets `*` instead of crashing.
 - The `columns` parameter is split in linear time.
+- Opt-in `ELECTRIC_LISTEN_ADDRESS` binds the API to one IP address.
+- `ELECTRIC_SSE_TIMEOUT` sets how long a live SSE response stays open. The default is still 60 s.
 - With a long-poll timeout under one second, the live cursor still moves past the client's.
+- A live request that reads nothing after its offset, though the shape has a later one, wakes on the
+  next change. A wake that brings the client nothing does not start the long-poll timeout again.
 - Encoded `electric-schema` JSON headers are cached in `EtsInspector` with generation-based
   invalidation, SSE responses batch writes and clean up lifecycle timers, subset responses stream,
   admission control sheds overload faster, and HTTP/1 trace context does not leak across reused
@@ -672,13 +708,28 @@ dropped from one that includes it.
   body fails with `ResponseTooLargeError`. Over SSE, messages held for an up-to-date or for slow
   subscribers count towards it, and passing it closes the connection. An error body is read up to
   1 MiB.
+- The retry of a failed long poll is a plain request, so the stream reports itself connected as
+  soon as the server answers. The backoff goes on until a long poll is answered.
+- A live stream asks for the chunks after the first with plain requests, which are prefetched.
+- A request aborted by a pause that settles after the resume no longer stops the stream or marks
+  it disconnected.
+- A stream that starts over because its requests made no progress sends a `must-refetch` if it had
+  delivered rows, so a `Shape` does not keep the ones deleted since.
+- `snakeCamelMapper` maps back a column whose segment ends with a digit.
+- `clearShapeCaches()` forgets every shape kept in memory and in `localStorage`, for a sign-out,
+  and a stream that was aborted records nothing more there.
 - Message parsing replaces the recursive `JSON.parse` reviver with a flat post-parse walk,
   per-schema compiled row transformers with prototype-safe lookups, and cached consumed response
   text.
+- In a browser, `url` can be relative, such as `/api/shape`. It is resolved once, against the
+  address of the page or worker, so a later navigation does not move the stream.
+- An editor completes the names of the built-in Postgres types in the `parser` option.
 
 ### Elixir client
 
 - `delete_shape` sends the shape's definition.
+- `ChangeMessage` lists the `columns` the server sent, so a row mapped to a struct tells a column set
+  to `NULL` from one an update did not carry.
 - A reset clears the schema and the value mapper, and a resumed stream rebuilds its value mapper
   from the stored schema.
 - Array columns pass through the value mapper.

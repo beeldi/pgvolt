@@ -9,6 +9,7 @@ defmodule Electric.ShapeCleanerTest do
   alias Electric.ShapeCache
   alias Electric.ShapeCache.Storage
   alias Electric.ShapeCache.ShapeCleaner
+  alias Electric.ShapeCache.ShapeStatus.ShapeDb
   alias Electric.Replication.LogOffset
   alias Electric.ShapeCache.PureFileStorage
 
@@ -376,6 +377,51 @@ defmodule Electric.ShapeCleanerTest do
 
       assert_shape_cleanup(shape_handle)
       assert_receive {:DOWN, ^consumer_ref, :process, _pid, {:shutdown, :cleanup}}
+
+      assert :error =
+               Electric.ShapeCache.ShapeStatus.fetch_shape_by_handle(ctx.stack_id, shape_handle)
+    end
+
+    # In exclusive mode another connection's lock on the catalog's file fails the read that comes
+    # before the removal.
+    @tag shape_db_opts: [exclusive_mode: true]
+    test "a waiting removal waits for another connection's lock", ctx do
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape, ctx.stack_id)
+      assert :started = ShapeCache.await_snapshot_start(shape_handle, ctx.stack_id)
+      :ok = ShapeDb.WriteBuffer.flush_sync(ctx.stack_id)
+      parent = self()
+
+      patch_shape_status(
+        remove_shape: fn stack_id, handle ->
+          try do
+            Repatch.real(Electric.ShapeCache.ShapeStatus.remove_shape(stack_id, handle))
+          rescue
+            e in ShapeDb.Error ->
+              send(parent, :met_the_lock)
+              reraise e, __STACKTRACE__
+          end
+        end
+      )
+
+      {:ok, path} = ShapeDb.Connection.db_path(storage_dir: ctx.storage_dir)
+      {:ok, holder} = ShapeDb.Sqlite3.open(path, [])
+      :ok = ShapeDb.Connection.execute(holder, "BEGIN EXCLUSIVE")
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          removal =
+            Task.async(fn ->
+              ShapeCleaner.remove_shapes_waiting(ctx.stack_id, [shape_handle], 60_000)
+            end)
+
+          assert_receive :met_the_lock
+          :ok = ShapeDb.Connection.execute(holder, "ROLLBACK")
+          :ok = ShapeDb.Connection.close(holder)
+
+          assert :ok = Task.await(removal)
+        end)
+
+      assert log =~ "waiting for the busy ShapeDb connection"
 
       assert :error =
                Electric.ShapeCache.ShapeStatus.fetch_shape_by_handle(ctx.stack_id, shape_handle)

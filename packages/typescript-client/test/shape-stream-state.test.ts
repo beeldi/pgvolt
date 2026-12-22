@@ -1269,7 +1269,7 @@ describe(`scenario builder`, () => {
     expect(flushed.state.offset).toBe(`8_0`)
   })
 
-  it(`long polls after an SSE body ends with unflushed messages, until an up-to-date`, () => {
+  it(`does not use SSE after a body ends with unflushed messages, until an up-to-date`, () => {
     const sseOpts = {
       liveSseEnabled: true,
       isRefreshing: false,
@@ -1300,7 +1300,7 @@ describe(`scenario builder`, () => {
     expect(closed.offset).toBe(`2_0`)
     expect(closed.shouldUseSse(sseOpts)).toBe(false)
 
-    // A catch-up chunk without an up-to-date keeps long polling from its end.
+    // A chunk without an up-to-date is followed by one more, from its end.
     const chunk = closed.handleResponseMetadata(
       makeResponseInput({ responseOffset: `5_0` })
     ).state
@@ -1310,6 +1310,75 @@ describe(`scenario builder`, () => {
     const upToDate = chunk.handleMessageBatch(makeMessageBatchInput()).state
     expect(upToDate.offset).toBe(`5_0`)
     expect(upToDate.shouldUseSse(sseOpts)).toBe(true)
+  })
+
+  describe(`LiveState catching up`, () => {
+    const liveParams = (state: {
+      applyUrlParams: LiveState[`applyUrlParams`]
+    }) => {
+      const url = new URL(`https://example.com/v1/shape`)
+      state.applyUrlParams(url, { isSnapshotRequest: false, canLongPoll: true })
+      return {
+        live: url.searchParams.get(LIVE_QUERY_PARAM),
+        cursor: url.searchParams.get(LIVE_CACHE_BUSTER_QUERY_PARAM),
+      }
+    }
+    const longPoll = { live: `true`, cursor: `cursor-1` }
+    const plain = { live: null, cursor: null }
+    const live = () =>
+      new LiveState(makeShared({ liveCacheBuster: `cursor-1` }))
+    const catchingUp = () =>
+      live().handleMessageBatch(
+        makeMessageBatchInput({ hasUpToDateMessage: false })
+      ).state
+
+    it(`starts with a batch that has no up-to-date and ends with one that has`, () => {
+      expect(live().isCatchingUp).toBe(false)
+      expect(liveParams(live())).toEqual(longPoll)
+
+      const behind = catchingUp()
+      expect(behind).toBeInstanceOf(LiveState)
+      expect(behind.isUpToDate).toBe(true)
+      expect(behind.isCatchingUp).toBe(true)
+      expect(liveParams(behind)).toEqual(plain)
+
+      const caughtUp = behind.handleMessageBatch(makeMessageBatchInput()).state
+      expect(caughtUp.isCatchingUp).toBe(false)
+      expect(liveParams(caughtUp)).toEqual(longPoll)
+    })
+
+    it(`ends with a 204, and not with another response's headers`, () => {
+      expect(
+        catchingUp().handleResponseMetadata(makeResponseInput()).state
+          .isCatchingUp
+      ).toBe(true)
+      expect(
+        catchingUp().handleResponseMetadata(makeResponseInput({ status: 204 }))
+          .state.isCatchingUp
+      ).toBe(false)
+    })
+
+    it(`does not start with an empty batch or with one from an SSE body`, () => {
+      expect(
+        live().handleMessageBatch(
+          makeMessageBatchInput({
+            hasMessages: false,
+            hasUpToDateMessage: false,
+          })
+        ).state.isCatchingUp
+      ).toBe(false)
+      expect(
+        live().handleMessageBatch(
+          makeMessageBatchInput({ hasUpToDateMessage: false, isSse: true })
+        ).state.isCatchingUp
+      ).toBe(false)
+    })
+
+    it(`is kept across a pause and an error`, () => {
+      expect(catchingUp().pause().isCatchingUp).toBe(true)
+      expect(catchingUp().toErrorState(new Error(`x`)).isCatchingUp).toBe(true)
+      expect(live().pause().isCatchingUp).toBe(false)
+    })
   })
 
   it(`stale response when local handle matches expired handle`, () => {

@@ -14,6 +14,7 @@ defmodule Electric.Client.TagTrackerTest do
     %ChangeMessage{
       key: key,
       value: value,
+      columns: Map.keys(value),
       old_value: nil,
       headers: %Headers{
         operation: operation,
@@ -111,6 +112,29 @@ defmodule Electric.Client.TagTrackerTest do
   end
 
   describe "generate_synthetic_deletes/5" do
+    # A resume message an application stored before the field existed holds such structs
+    test "deletes a row whose message was stored without columns" do
+      msg =
+        make_change_msg("key1", :insert,
+          tags: ["tag_a"],
+          active_conditions: [true],
+          value: %{"id" => "1"}
+        )
+
+      {tag_to_keys, key_data, dp} = TagTracker.update_tag_index(%{}, %{}, nil, msg)
+      key_data = update_in(key_data["key1"].msg, &Map.delete(&1, :columns))
+      patterns = [%{pos: 0, value: "tag_a"}]
+
+      assert {[%ChangeMessage{key: "key1", columns: []}], _, _} =
+               TagTracker.generate_synthetic_deletes(
+                 tag_to_keys,
+                 key_data,
+                 dp,
+                 patterns,
+                 DateTime.utc_now()
+               )
+    end
+
     test "generates deletes for keys matching pattern" do
       msg1 =
         make_change_msg("key1", :insert,
@@ -143,6 +167,7 @@ defmodule Electric.Client.TagTrackerTest do
       Enum.each(deletes, fn delete ->
         assert delete.headers.operation == :delete
         assert delete.request_timestamp == timestamp
+        assert delete.columns == ["id"]
       end)
 
       assert new_tag_to_keys == %{}

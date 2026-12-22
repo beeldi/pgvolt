@@ -151,6 +151,55 @@ defmodule Electric.Connection.ConnectionManagerTest do
     end
   end
 
+  defmodule ForwardLogs do
+    def log(%{msg: {:string, message}}, %{config: %{test_pid: test_pid}}),
+      do: send(test_pid, {:logged, IO.chardata_to_string(message)})
+
+    def log(_event, _config), do: :ok
+  end
+
+  describe "slot creation held up by an open transaction" do
+    @tag connection_status_check_interval: 50
+    test "logs the transaction it waits for, and no other", ctx do
+      handler_id = :"forward_logs_#{ctx.stack_id}"
+      :ok = :logger.add_handler(handler_id, ForwardLogs, %{config: %{test_pid: self()}})
+      on_exit(fn -> :logger.remove_handler(handler_id) end)
+
+      {pid, transaction_id} = open_transaction(ctx)
+      start_connection_manager(ctx)
+      wait_until_conn_starting(ctx.stack_id)
+
+      assert_slot_waits_for(pid, transaction_id)
+
+      # The slot does not need a transaction that starts once the wait has begun
+      {_pid, later_transaction_id} = open_transaction(ctx)
+      for _ <- 1..3, do: assert_slot_waits_for(pid, transaction_id)
+
+      {:messages, messages} = Process.info(self(), :messages)
+      refute inspect(messages) =~ "transaction #{later_transaction_id} "
+    end
+
+    defp assert_slot_waits_for(pid, transaction_id) do
+      prefix =
+        "The replication slot waits for transaction #{transaction_id} to end " <>
+          "(pid #{pid}, idle in transaction, open for "
+
+      assert_receive {:logged, message}
+                     when binary_part(message, 0, byte_size(prefix)) == prefix
+    end
+
+    # Opens a transaction that has an id of its own, and leaves it open until the test ends
+    defp open_transaction(ctx) do
+      {:ok, conn} = Postgrex.start_link(Electric.Utils.deobfuscate_password(ctx.db_config))
+      Postgrex.query!(conn, "BEGIN", [])
+
+      %{rows: [[pid, transaction_id]]} =
+        Postgrex.query!(conn, "SELECT pg_backend_pid(), txid_current()", [])
+
+      {pid, transaction_id}
+    end
+  end
+
   describe "self-healing stuck slot creation" do
     @tag connection_status_check_interval: 50
     test "emits a one-time notice and keeps waiting when the function is not permitted",
@@ -241,6 +290,22 @@ defmodule Electric.Connection.ConnectionManagerTest do
 
     test "reports status=active when all connection processes are running", %{stack_id: stack_id} do
       wait_until_active(stack_id)
+    end
+
+    test "each connection tells Postgres its role", %{stack_id: stack_id, db_conn: db_conn} do
+      StatusMonitor.wait_until_active(stack_id,
+        timeout: ExUnit.configuration()[:assert_receive_timeout]
+      )
+
+      %{rows: rows} =
+        Postgrex.query!(
+          db_conn,
+          "SELECT DISTINCT application_name FROM pg_stat_activity WHERE datname = current_database()",
+          []
+        )
+
+      roles = ["electric-replication", "electric-admin", "electric-snapshot"]
+      assert [] == roles -- List.flatten(rows)
     end
 
     test "backtracks the status when the replication client goes down", %{stack_id: stack_id} do
@@ -1811,11 +1876,42 @@ defmodule Electric.Connection.ConnectionManagerTest do
     end
 
     test "are used correctly", %{stack_id: stack_id} = ctx do
-      %{replication_connection_opts: repl_opts, db_config: pooled_conn_opts} = ctx
+      %{replication_connection_opts: repl_opts, db_config: db_config} = ctx
+      repl_opts = Keyword.put(repl_opts, :parameters, work_mem: "2345kB")
+      pooled_conn_opts = Keyword.put(db_config, :parameters, work_mem: "1234kB")
 
+      start_reporting_validations(%{
+        ctx
+        | replication_connection_opts: repl_opts,
+          db_config: pooled_conn_opts
+      })
+
+      # Assert pooled connection opts are validated separately from replication opts.
+      assert_receive {:validate, ^repl_opts}
+      assert_receive {:validate, ^pooled_conn_opts}
+      refute_received {:validate, _}
+
+      # The admin pool connects with the replication opts, the snapshot pool with the pooled ones.
+      for {pool, work_mem} <- [
+            {Connection.Manager.admin_pool(stack_id), "2345kB"},
+            {Connection.Manager.snapshot_pool(stack_id), "1234kB"}
+          ] do
+        assert %{rows: [[^work_mem]]} = Postgrex.query!(pool, "SHOW work_mem", [])
+      end
+    end
+
+    test "are validated once when they equal the replication ones", ctx do
+      %{db_config: conn_opts} = ctx
+
+      start_reporting_validations(%{ctx | replication_connection_opts: conn_opts})
+
+      assert_receive {:validate, ^conn_opts}
+      refute_received {:validate, _}
+    end
+
+    # Returns once the stack is active, when the replication client and both pools have connected
+    defp start_reporting_validations(%{stack_id: stack_id} = ctx) do
       parent = self()
-
-      refute repl_opts == pooled_conn_opts
 
       Repatch.patch(
         Connection.Manager.ConnectionResolver,
@@ -1848,11 +1944,6 @@ defmodule Electric.Connection.ConnectionManagerTest do
       StatusMonitor.wait_until_active(stack_id,
         timeout: ExUnit.configuration()[:assert_receive_timeout]
       )
-
-      # Assert pooled connection opts are validated separately from replication opts.
-      # If both pool types used the same connection opts, this validation would be cached
-      # from the admin pool's earlier :replication type validation and no message would arrive.
-      assert_receive {:validate, ^pooled_conn_opts}
     end
   end
 

@@ -221,6 +221,94 @@ defmodule Electric.Postgres.ReplicationClient.ConnectionSetupTest do
 
   # Postgres translates error messages into the server's `lc_messages` language, so setup must
   # recognise each expected error by its code alone. These carry the German translations.
+  describe "a failover slot" do
+    defp pg_info(version), do: [%Postgrex.Result{rows: [["#{version}", "42", "60000", "5"]]}]
+    defp slot_row(row), do: [%Postgrex.Result{rows: [row]}]
+
+    test "is asked for when the slot is created" do
+      state = base_state(%{step: :query_pg_info, slot_failover?: true})
+
+      assert {_, :acquire_lock, _, %State{slot_failover?: true} = state, _} =
+               ConnectionSetup.process_query_result(pg_info(170_000), state)
+
+      assert {_, :create_slot, nil, _, {:query, query, _}} =
+               ConnectionSetup.process_query_result(
+                 [%Postgrex.Result{rows: []}],
+                 %{state | step: :query_slot_flushed_lsn}
+               )
+
+      assert query ==
+               ~s|CREATE_REPLICATION_SLOT "test_slot" LOGICAL pgoutput (SNAPSHOT 'nothing', FAILOVER true)|
+    end
+
+    test "is made of an existing slot that is not one, which keeps its position" do
+      state = base_state(%{step: :query_slot_flushed_lsn, slot_failover?: true})
+
+      assert {_, :enable_slot_failover, nil, state, {:query, query, _}} =
+               ConnectionSetup.process_query_result(slot_row(["0/65", "f"]), state)
+
+      assert query == ~s|ALTER_REPLICATION_SLOT "test_slot" (FAILOVER true)|
+      assert state.replay_before_lsn == 0x65
+
+      assert {_, :set_display_setting, nil, %State{replay_before_lsn: 0x65}, _} =
+               ConnectionSetup.process_query_result([%Postgrex.Result{}], %{
+                 state
+                 | step: :enable_slot_failover
+               })
+    end
+
+    test "is left alone once it is one" do
+      state = base_state(%{step: :query_slot_flushed_lsn, slot_failover?: true})
+
+      assert {_, :set_display_setting, nil, _, _} =
+               ConnectionSetup.process_query_result(slot_row(["0/65", "t"]), state)
+    end
+
+    test "that Postgres refuses leaves the service streaming from the slot as it is" do
+      state = base_state(%{step: :enable_slot_failover, slot_lacks_failover?: true})
+
+      refused = %Postgrex.Error{
+        postgres: %{
+          code: :object_not_in_prerequisite_state,
+          pg_code: "55000",
+          severity: "ERROR",
+          message: "cannot alter replication slot"
+        }
+      }
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {_, :set_display_setting, nil, _, _} =
+                   ConnectionSetup.process_query_result(refused, state)
+        end)
+
+      assert log =~ "Could not make replication slot"
+      assert log =~ "cannot alter replication slot"
+    end
+
+    for {reason, version, temporary?, message} <- [
+          {"before PostgreSQL 17", 160_010, false, "from version 17 on"},
+          {"with a temporary slot", 180_000, true, "a temporary slot cannot be one"}
+        ] do
+      test "is not asked for #{reason}" do
+        state =
+          base_state(%{
+            step: :query_pg_info,
+            slot_failover?: true,
+            slot_temporary?: unquote(temporary?)
+          })
+
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            assert {_, _, _, %State{slot_failover?: false}, _} =
+                     ConnectionSetup.process_query_result(pg_info(unquote(version)), state)
+          end)
+
+        assert log =~ unquote(message)
+      end
+    end
+  end
+
   describe "expected errors from a server that does not report in English" do
     defp pg_error(code, pg_code, message) do
       %Postgrex.Error{postgres: %{code: code, pg_code: pg_code, message: message}}

@@ -56,6 +56,8 @@ defmodule Electric.Postgres.Configuration do
   # time on a slow link still does with them. The client's deadline is also what cancels a statement
   # still waiting for a lock, so the update gives up such a wait two seconds later than it did.
   @owned_update_timeout @default_action_timeout + 2 * @drain_read_timeout
+  # The longest pause between two looks at the transactions `wait_for_open_transactions/4` waits for.
+  @open_transactions_max_pause 250
   @publishes_generated_columns """
   CASE WHEN current_setting('server_version_num')::int >= 180000
       THEN (to_jsonb(p) ->> 'pubgencols') = 's'
@@ -162,6 +164,140 @@ defmodule Electric.Postgres.Configuration do
       end,
       timeout
     )
+  end
+
+  @doc """
+  Wait for the transactions already open on a table to end, before asking for `locks` on it.
+
+  Postgres queues every new lock request behind a conflicting one that is still waiting. A `SHARE`
+  lock asked for while a long transaction has written to the table therefore stalls the table's
+  other writers until that transaction ends or the request gives up, and an `ACCESS EXCLUSIVE` lock
+  stalls its readers too. This wait asks for no lock, so nothing queues behind it: it reads from
+  `pg_locks` which transactions hold a conflicting lock, and looks again until each released it.
+
+  Only the transactions open when the wait starts count, so it ends on a table whose writers keep
+  overlapping. It replaces no lock: a transaction opened meanwhile is for the lock to wait for, and
+  a role that may not read `pg_locks` or `pg_stat_activity` goes on to its lock without this wait.
+  The default timeout is an update's own, so transactions its lock would have waited out still end
+  in time. The connection's own `lock_timeout` and `statement_timeout` bound the wait as they bound
+  that of the lock.
+
+  `:share` stands for a `SHARE` lock on the table and every table below it, which is what
+  `LOCK TABLE` takes, and `:access_exclusive` for the lock `ALTER TABLE` takes on the table alone.
+  """
+  @spec wait_for_open_transactions(
+          Postgrex.conn(),
+          Electric.oid_relation(),
+          [:share | :access_exclusive],
+          pos_integer()
+        ) :: :ok | {:error, term()}
+  def wait_for_open_transactions(
+        conn,
+        {oid, relation},
+        locks,
+        timeout \\ @owned_update_timeout
+      ) do
+    start = System.monotonic_time(:millisecond)
+    table = Utils.relation_to_sql(relation)
+
+    result =
+      run_handling_db_connection_errors(fn ->
+        open = open_transactions!(conn, oid, locks)
+
+        if MapSet.size(open) == 0 or
+             end_before?(start + own_lock_wait!(conn, timeout), open, fn ->
+               open_transactions!(conn, oid, locks)
+             end),
+           do: :ok,
+           else: {:error, DbConfigurationError.table_lock_timeout(table)}
+      end)
+
+    case result do
+      {:error, %Postgrex.Error{postgres: %{code: :insufficient_privilege}} = error} ->
+        Logger.notice(
+          "Cannot see the transactions open on #{table}, so its other users may wait behind " <>
+            "Electric's lock on it: #{Exception.message(error)}"
+        )
+
+        :ok
+
+      result ->
+        result
+    end
+  end
+
+  # How long the connection waits for a lock at most: its own timeouts when they are stricter.
+  defp own_lock_wait!(conn, timeout) do
+    %{rows: [[own]]} =
+      Postgrex.query!(
+        conn,
+        """
+        SELECT min(setting::bigint) FROM pg_settings
+        WHERE name IN ('lock_timeout', 'statement_timeout') AND setting <> '0'
+        """,
+        []
+      )
+
+    # `nil` when neither is set, which sorts after every number.
+    min(timeout, own)
+  end
+
+  defp end_before?(deadline, open, look, pause \\ 10) do
+    left = deadline - System.monotonic_time(:millisecond)
+
+    cond do
+      MapSet.size(open) == 0 ->
+        true
+
+      left <= 0 ->
+        false
+
+      true ->
+        Process.sleep(min(pause, left))
+        open = MapSet.intersection(open, look.())
+        end_before?(deadline, open, look, min(pause * 2, @open_transactions_max_pause))
+    end
+  end
+
+  # Two cases are left to the lock itself. An autovacuum worker, the one backend that locks tables
+  # and has no user, gives way to a lock request and to nothing else. And `LOCK TABLE` refuses at
+  # once a role with none of the privileges it asks for. The predicate locks of serializable
+  # transactions (`SIReadLock`) conflict with no lock, and can outlive their transaction.
+  defp open_transactions!(conn, oid, locks) do
+    %{rows: rows} =
+      Postgrex.query!(
+        conn,
+        """
+        WITH RECURSIVE tree(oid) AS (
+          SELECT $1::oid
+          UNION
+          SELECT i.inhrelid FROM pg_inherits i JOIN tree ON i.inhparent = tree.oid
+        )
+        SELECT DISTINCT l.virtualtransaction
+        FROM pg_locks l
+        JOIN tree ON tree.oid = l.relation
+        WHERE l.locktype = 'relation'
+          AND l.granted
+          AND l.mode <> 'SIReadLock'
+          AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND (
+            ($2 AND l.mode NOT IN ('AccessShareLock', 'RowShareLock', 'ShareLock'))
+            OR ($3 AND l.relation = $1)
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM pg_stat_activity a WHERE a.pid = l.pid AND a.usesysid IS NULL
+          )
+          AND has_table_privilege(
+            $1::oid,
+            'UPDATE, DELETE, TRUNCATE' ||
+              CASE WHEN current_setting('server_version_num')::int >= 170000 THEN ', MAINTAIN' ELSE '' END
+          )
+        """,
+        [oid, :share in locks, :access_exclusive in locks],
+        timeout: @default_action_timeout
+      )
+
+    MapSet.new(rows, fn [transaction] -> transaction end)
   end
 
   # Logical decoding evaluates publication membership per change, against the catalog state at

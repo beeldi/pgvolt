@@ -332,11 +332,14 @@ config :electric,
   replication_slot_temporary?: env!("CLEANUP_REPLICATION_SLOTS_ON_SHUTDOWN", :boolean, nil),
   replication_slot_temporary_random_name?:
     env!("ELECTRIC_TEMPORARY_REPLICATION_SLOT_USE_RANDOM_NAME", :boolean, nil),
+  replication_slot_failover?: env!("ELECTRIC_REPLICATION_SLOT_FAILOVER", :boolean, nil),
   # The ELECTRIC_EXPERIMENTAL_MAX_TXN_SIZE is undocumented and will be removed in future versions.
   max_txn_size: env!("ELECTRIC_EXPERIMENTAL_MAX_TXN_SIZE", :integer, nil),
   # The ELECTRIC_EXPERIMENTAL_MAX_BATCH_SIZE is undocumented and used for testing only.
   max_batch_size: env!("ELECTRIC_EXPERIMENTAL_MAX_BATCH_SIZE", :integer, nil),
   service_port: env!("ELECTRIC_PORT", :integer, nil),
+  sse_timeout: env!("ELECTRIC_SSE_TIMEOUT", &Electric.Config.parse_sse_timeout!/1, nil),
+  listen_address: env!("ELECTRIC_LISTEN_ADDRESS", &Electric.Config.parse_listen_address!/1, nil),
   subquery_buffer_max_transactions:
     env!("ELECTRIC_SUBQUERY_BUFFER_MAX_TRANSACTIONS", :integer, nil),
   subset_max_rows:

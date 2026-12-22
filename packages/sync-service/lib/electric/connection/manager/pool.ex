@@ -82,7 +82,10 @@ defmodule Electric.Connection.Manager.Pool do
 
     pool_mod = Access.fetch!(opts, :pool_mod)
     pool_opts = Access.fetch!(opts, :pool_opts)
-    conn_opts = Access.fetch!(opts, :conn_opts)
+
+    conn_opts =
+      Electric.Utils.put_application_name(Access.fetch!(opts, :conn_opts), "electric-#{role}")
+
     host = "#{conn_opts[:hostname]}:#{conn_opts[:port] || 5432}"
 
     pool_ref = make_ref()

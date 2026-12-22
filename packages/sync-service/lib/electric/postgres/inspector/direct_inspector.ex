@@ -130,13 +130,19 @@ defmodule Electric.Postgres.Inspector.DirectInspector do
             JOIN pg_catalog.pg_class pc ON pi.inhparent = pc.oid
             JOIN pg_catalog.pg_namespace pn ON pc.relnamespace = pn.oid
         ) pi_parent ON pc.oid = pi_parent.inhrelid
-        LEFT OUTER JOIN ( -- get list of child partitions (if any)
-          SELECT pi.inhparent, ARRAY_AGG(ARRAY[pn.nspname, pc.relname]) AS children
-            FROM pg_catalog.pg_inherits pi
-            JOIN pg_catalog.pg_class pc ON pi.inhrelid = pc.oid
+        LEFT OUTER JOIN LATERAL ( -- get list of child partitions (if any), and of theirs
+          WITH RECURSIVE below AS (
+            SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = pc.oid
+            UNION
+            SELECT pi.inhrelid
+              FROM pg_catalog.pg_inherits pi
+              JOIN below ON pi.inhparent = below.inhrelid
+          )
+          SELECT ARRAY_AGG(ARRAY[pn.nspname, pc.relname] ORDER BY pc.oid) AS children
+            FROM below
+            JOIN pg_catalog.pg_class pc ON below.inhrelid = pc.oid
             JOIN pg_catalog.pg_namespace pn ON pc.relnamespace = pn.oid
-            GROUP BY pi.inhparent
-        ) pi_children ON pc.oid = pi_children.inhparent
+        ) pi_children ON TRUE
         WHERE
           pc.relkind IN ('r', 'p') AND
       """,

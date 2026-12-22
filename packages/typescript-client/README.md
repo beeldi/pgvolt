@@ -78,6 +78,32 @@ shape.subscribe(({ rows }) => {
 })
 ```
 
+### Behind a proxy
+
+An application usually serves its shapes through a proxy of its own, which checks who is asking and sets `table` and `where` itself. In a browser, `url` can then be relative to the page, as in `fetch`:
+
+```typescript
+const stream = new ShapeStream({ url: `/api/shape` })
+```
+
+The client adds the parameters below to the ones you pass. Forward them unchanged, and keep them in the key of any cache in front of the service. `ELECTRIC_PROTOCOL_QUERY_PARAMS` lists their names, for a proxy written in TypeScript.
+
+| parameter                           | what it says                                                                                                                                                        |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `offset`                            | Where in the shape's log to read from. `-1` is the start, `now` skips to the end.                                                                                   |
+| `handle`                            | Which generation of the shape the offset belongs to.                                                                                                                |
+| `live`                              | `true` when the client has everything, and waits for the next change.                                                                                               |
+| `live_sse`, `experimental_live_sse` | `true` to receive live changes as Server-Sent Events. The second is the older name.                                                                                 |
+| `cursor`                            | The `electric-cursor` of the last response. It gives each round of live requests its own URL, so that a cache answers one round and not the next.                   |
+| `log`                               | `full`, or `changes_only` for a stream that loads its rows through subsets.                                                                                         |
+| `subset__*`                         | Which rows a subset asks for: `where`, `params`, `order_by`, `limit` and `offset`. A `POST` request carries them in its body instead.                               |
+| `expired_handle`                    | The handle of a generation the service has replaced. The service ignores it: it makes the URL differ from the one a cache may still answer with the old generation. |
+| `cache-buster`                      | A random value that gets past any cache, sent when a cache may still answer with an old generation. The service ignores it too.                                     |
+
+With `subsetMethod: 'POST'`, a subset request is a `POST` with a JSON body: forward the method, the body and the `Content-Type` header.
+
+Return the service's status and body as they are, a `409` included: that is how the client learns that a shape was replaced. Keep the `electric-*` response headers as well, and name them in `Access-Control-Expose-Headers` when the page is on another origin. The client reports a `MissingHeadersError` without them.
+
 ### React Native / Expo app lifecycle
 
 Metro and Expo resolve the package's `react-native` export for native builds, so standard imports automatically wire React Native `AppState` into `ShapeStream`. If your bundler setup does not resolve the root `react-native` condition, use the explicit `@electric-sql/client/react-native` entrypoint or pass `runtimeVisibility` explicitly. See the [TypeScript client docs](https://electric-sql.com/docs/sync/api/clients/typescript#react-native-and-expo-lifecycle-handling) for details.

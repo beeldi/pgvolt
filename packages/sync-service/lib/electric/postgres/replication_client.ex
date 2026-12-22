@@ -33,6 +33,7 @@ defmodule Electric.Postgres.ReplicationClient do
           | :drop_slot
           | :create_slot
           | :query_slot_flushed_lsn
+          | :enable_slot_failover
           | :set_display_setting
           | :ready_to_stream
           | :start_streaming
@@ -64,6 +65,8 @@ defmodule Electric.Postgres.ReplicationClient do
       :publication_owner?,
       :replication_idle_timeout,
       repair_publication?: false,
+      slot_failover?: false,
+      slot_lacks_failover?: false,
       manual_table_publishing?: false,
       replication_heartbeat_interval: 0,
       wal_sender_timeout: 60_000,
@@ -153,6 +156,7 @@ defmodule Electric.Postgres.ReplicationClient do
                    start_streaming?: [type: :boolean, default: true],
                    slot_name: [required: true, type: :string],
                    slot_temporary?: [type: :boolean, default: false],
+                   slot_failover?: [type: :boolean, default: false],
                    replication_idle_timeout: [type: :non_neg_integer, default: 0],
                    replication_heartbeat_interval: [type: :non_neg_integer, default: 0],
                    # Set a reasonable limit for the maximum size of a transaction that
@@ -265,6 +269,11 @@ defmodule Electric.Postgres.ReplicationClient do
   def start_link(opts) do
     config = Map.new(opts)
 
+    connection_opts =
+      config.replication_opts[:connection_opts]
+      |> Electric.Utils.deobfuscate_password()
+      |> Electric.Utils.put_application_name("electric-replication")
+
     # Disable the reconnection logic in Postgex.ReplicationConnection to force it to exit with
     # the connection error. Without this, we may observe undesirable restarts in tests between
     # one test process exiting and the next one starting.
@@ -274,7 +283,7 @@ defmodule Electric.Postgres.ReplicationClient do
         timeout: Access.get(opts, :timeout, @default_connect_timeout),
         auto_reconnect: false,
         sync_connect: false
-      ] ++ Electric.Utils.deobfuscate_password(config.replication_opts[:connection_opts])
+      ] ++ connection_opts
 
     Electric.Postgres.ReplicationConnection.start_link(
       __MODULE__,

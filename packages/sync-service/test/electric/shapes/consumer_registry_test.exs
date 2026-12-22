@@ -508,6 +508,49 @@ defmodule Electric.Shapes.ConsumerRegistryTest do
     end
   end
 
+  describe "publish/2 of a relation change" do
+    test "removes the shapes that have no consumer instead of starting one", ctx do
+      %{stack_id: stack_id} = ctx
+      parent = self()
+
+      Repatch.patch(
+        Electric.ShapeCache.ShapeCleaner,
+        :remove_shapes_waiting,
+        fn ^stack_id, handles, _wait ->
+          send(parent, {:remove_shapes, handles})
+          :ok
+        end
+      )
+
+      {:ok, running} =
+        TestSubscriber.start_link(stack_id, "running", fn message, state ->
+          send(parent, {:broadcast, "running", message})
+          {:reply, :ok, state}
+        end)
+
+      relation = %Electric.Replication.Changes.Relation{
+        id: 1,
+        schema: "public",
+        table: "employees",
+        columns: []
+      }
+
+      event = {:handle_event, relation, nil}
+
+      assert {%{"idle-1" => {:publish, :shape_removed}, "idle-2" => {:publish, :shape_removed}},
+              %{"running" => ^running}} =
+               ConsumerRegistry.publish(
+                 %{"idle-1" => event, "idle-2" => event, "running" => event},
+                 ctx.registry_state
+               )
+
+      assert_receive {:broadcast, "running", ^event}
+      assert_receive {:remove_shapes, handles}
+      assert Enum.sort(handles) == ["idle-1", "idle-2"]
+      refute_received {:start_consumer, _}
+    end
+  end
+
   describe "register_consumer/3" do
     test "adds consumer to table under given handle", ctx do
       handle = "handle-1"

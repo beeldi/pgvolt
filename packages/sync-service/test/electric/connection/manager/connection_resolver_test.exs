@@ -117,6 +117,67 @@ defmodule Electric.Connection.Manager.ConnectionResolverTest do
     assert_obfuscated_password(resolved_db_config)
   end
 
+  for {hostname, socket_options} <- [{"127.0.0.1", []}, {"::1", [:inet6]}],
+      ipv6 <- [true, false] do
+    test "#{hostname} is dialled in its own address family with ipv6: #{ipv6}", ctx do
+      test_pid = self()
+      conn = spawn(fn -> Process.sleep(:infinity) end)
+
+      start_connection_resolver!(
+        ctx,
+        {ErrorConnection, :start_link,
+         [
+           fn conn_opts ->
+             send(test_pid, {:dialled, conn_opts[:socket_options]})
+             {:ok, conn}
+           end
+         ]}
+      )
+
+      db_config =
+        Keyword.merge(ctx.db_config, hostname: unquote(hostname), ipv6: unquote(ipv6))
+
+      assert {:ok, resolved} = ConnectionResolver.validate(ctx.stack_id, db_config)
+      assert_received {:dialled, unquote(socket_options)}
+      assert resolved[:socket_options] == unquote(socket_options)
+    end
+  end
+
+  test "a directory as the host is dialled as a Unix socket, without TLS or TCP options", ctx do
+    test_pid = self()
+    conn = spawn(fn -> Process.sleep(:infinity) end)
+
+    start_supervised!(
+      {ConnectionResolver,
+       stack_id: ctx.stack_id,
+       tcp_opts: [keepalive_idle: 5_000],
+       connection_mod:
+         {ErrorConnection, :start_link,
+          [
+            fn conn_opts ->
+              send(test_pid, {:dialled, conn_opts})
+              {:ok, conn}
+            end
+          ]}}
+    )
+
+    db_config =
+      Keyword.merge(ctx.db_config,
+        hostname: "/var/run/postgresql",
+        ipv6: true,
+        sslmode: :require
+      )
+
+    assert {:ok, resolved} = ConnectionResolver.validate(ctx.stack_id, db_config)
+    assert_received {:dialled, dialled}
+
+    for opts <- [dialled, resolved] do
+      assert opts[:socket_dir] == "/var/run/postgresql"
+      assert opts[:ssl] == false
+      assert opts[:socket_options] == []
+    end
+  end
+
   @tag :public_dns
   test "fallback to ipv4 works", ctx do
     start_connection_resolver!(ctx)

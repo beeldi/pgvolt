@@ -159,6 +159,75 @@ defmodule Electric.Shapes.PartitionsTest do
       Partitions.handle_txn_fragment(partitions, insert)
   end
 
+  describe "a partition of a partition" do
+    @nested_inspector StubInspector.new(
+                        for {table, parent, children} <- [
+                              {"nested", nil, ["nested_1", "nested_1_1"]},
+                              {"nested_1", "nested", ["nested_1_1"]},
+                              {"nested_1_1", "nested_1", nil}
+                            ],
+                            into: %{} do
+                          {{"public", table},
+                           %{
+                             relation: %{
+                               parent: parent && {"public", parent},
+                               children: children && Enum.map(children, &{"public", &1})
+                             },
+                             columns: [%{name: "id", type: "int8", pk_position: 0}]
+                           }}
+                        end
+                      )
+
+    @relation %Relation{
+      schema: "public",
+      table: "nested_1_1",
+      id: :erlang.phash2({"public", "nested_1_1"})
+    }
+
+    # The relation message comes once per connection: before the shapes for a table already written
+    # to, after them otherwise.
+    for {order, tables} <- [
+          {"the root", ["nested"]},
+          {"the root, then the partition between", ["nested", "nested_1"]},
+          {"the partition between, then the root", ["nested_1", "nested"]}
+        ],
+        message <- [:before, :after, :never] do
+      test "sends its changes once to #{order}, with its relation message #{message}" do
+        relation = fn partitions, at ->
+          if unquote(message) == at do
+            {:ok, partitions} = Partitions.handle_relation(partitions, @relation)
+            partitions
+          else
+            partitions
+          end
+        end
+
+        partitions =
+          Enum.reduce(
+            unquote(tables),
+            relation.(Partitions.new(inspector: @nested_inspector), :before),
+            fn table, partitions ->
+              shape = Shape.new!(table, inspector: @nested_inspector)
+              {:ok, partitions} = Partitions.add_shape(partitions, table, shape)
+              partitions
+            end
+          )
+          |> relation.(:after)
+
+        change = %NewRecord{relation: {"public", "nested_1_1"}, record: %{"id" => "2"}}
+
+        assert {_, %TransactionFragment{changes: [^change | expanded]}} =
+                 Partitions.handle_txn_fragment(partitions, %TransactionFragment{
+                   changes: [change]
+                 })
+
+        sent_to = for %{relation: {"public", table}} <- expanded, do: table
+        assert sent_to == Enum.uniq(sent_to)
+        assert unquote(tables) -- sent_to == []
+      end
+    end
+  end
+
   test "remove_shape/2 cleans up partition information" do
     empty = Partitions.new(inspector: @inspector)
 

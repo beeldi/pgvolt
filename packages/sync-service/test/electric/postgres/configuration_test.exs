@@ -2,8 +2,9 @@ defmodule Electric.Postgres.ConfigurationTest do
   use ExUnit.Case, async: true
   use Repatch.ExUnit
 
+  import ExUnit.CaptureLog
   import Support.DbSetup
-  import Support.TestUtils, only: [wait_until: 1]
+  import Support.TestUtils, only: [wait_until: 1, in_wait_for_open_transactions?: 1]
 
   alias Electric.Postgres.Configuration
   alias Electric.Utils
@@ -771,6 +772,183 @@ defmodule Electric.Postgres.ConfigurationTest do
   end
 
   @empty_set MapSet.new()
+  describe "wait_for_open_transactions/4" do
+    setup %{pool: conn} do
+      %{items: {get_table_oid(conn, {"public", "items"}), {"public", "items"}}}
+    end
+
+    @tag connection_opt_overrides: [pool_size: 3]
+    test "waits for the writers open when it starts, not for one opened since", ctx do
+      first = hold_lock(ctx.pool, "items", "ROW EXCLUSIVE")
+
+      wait =
+        Task.async(fn ->
+          Configuration.wait_for_open_transactions(ctx.pool, ctx.items, [:share])
+        end)
+
+      assert wait_until(fn -> in_wait_for_open_transactions?(wait.pid) end)
+
+      second = hold_lock(ctx.pool, "items", "ROW EXCLUSIVE")
+      assert in_wait_for_open_transactions?(wait.pid)
+
+      release_lock(first)
+      assert :ok = Task.await(wait)
+      release_lock(second)
+    end
+
+    @tag connection_opt_overrides: [pool_size: 2]
+    test "gives up on a writer that outlasts the timeout", ctx do
+      writer = hold_lock(ctx.pool, "items", "ROW EXCLUSIVE")
+
+      assert {:error, %Electric.DbConfigurationError{type: :table_lock_timeout}} =
+               Configuration.wait_for_open_transactions(ctx.pool, ctx.items, [:share], 50)
+
+      release_lock(writer)
+    end
+
+    # A read conflicts with the lock of a replica identity change only.
+    @tag connection_opt_overrides: [pool_size: 2]
+    test "waits for a reader before an ACCESS EXCLUSIVE lock and not before a SHARE one", ctx do
+      reader = hold_lock(ctx.pool, "items", "ACCESS SHARE")
+
+      assert :ok = Configuration.wait_for_open_transactions(ctx.pool, ctx.items, [:share], 50)
+
+      for locks <- [[:access_exclusive], [:share, :access_exclusive]] do
+        assert {:error, %Electric.DbConfigurationError{type: :table_lock_timeout}} =
+                 Configuration.wait_for_open_transactions(ctx.pool, ctx.items, locks, 50)
+      end
+
+      release_lock(reader)
+
+      assert :ok =
+               Configuration.wait_for_open_transactions(
+                 ctx.pool,
+                 ctx.items,
+                 [:access_exclusive],
+                 50
+               )
+    end
+
+    # `LOCK TABLE` locks the partitions too, at any depth, and a replica identity change does not.
+    @tag connection_opt_overrides: [pool_size: 2]
+    test "waits for a writer of a partition before a SHARE lock only", ctx do
+      for statement <- [
+            "CREATE TABLE employees (firm_id INT, division_id INT) PARTITION BY LIST (firm_id)",
+            "CREATE TABLE employees_1 PARTITION OF employees FOR VALUES IN (1) PARTITION BY LIST (division_id)",
+            "CREATE TABLE employees_1_1 PARTITION OF employees_1 FOR VALUES IN (1)"
+          ],
+          do: Postgrex.query!(ctx.pool, statement, [])
+
+      relation = {"public", "employees"}
+      employees = {get_table_oid(ctx.pool, relation), relation}
+      writer = hold_lock(ctx.pool, "employees_1_1", "ROW EXCLUSIVE")
+
+      assert {:error, %Electric.DbConfigurationError{type: :table_lock_timeout}} =
+               Configuration.wait_for_open_transactions(ctx.pool, employees, [:share], 50)
+
+      assert :ok =
+               Configuration.wait_for_open_transactions(
+                 ctx.pool,
+                 employees,
+                 [:access_exclusive],
+                 50
+               )
+
+      release_lock(writer)
+    end
+
+    # A serializable transaction keeps predicate locks, which conflict with no lock.
+    @tag connection_opt_overrides: [pool_size: 2]
+    test "does not wait for a serializable reader before a SHARE lock", ctx do
+      reader =
+        hold_transaction(ctx.pool, [
+          "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+          "SELECT FROM items"
+        ])
+
+      assert %{num_rows: 1} =
+               Postgrex.query!(
+                 ctx.pool,
+                 "SELECT FROM pg_locks WHERE relation = $1 AND mode = 'SIReadLock'",
+                 [elem(ctx.items, 0)]
+               )
+
+      assert :ok = Configuration.wait_for_open_transactions(ctx.pool, ctx.items, [:share], 50)
+
+      release_lock(reader)
+    end
+
+    # An operator who bounds the locks of Electric's role bounds what stands for one.
+    for {setting, value} <- [{"lock_timeout", "50ms"}, {"statement_timeout", "1s"}] do
+      @tag connection_opt_overrides: [pool_size: 2]
+      test "waits no longer than the connection's own #{setting}", ctx do
+        writer = hold_lock(ctx.pool, "items", "ROW EXCLUSIVE")
+
+        Postgrex.transaction(ctx.pool, fn conn ->
+          Postgrex.query!(conn, "SET LOCAL #{unquote(setting)} = '#{unquote(value)}'", [])
+
+          wait =
+            Task.async(fn ->
+              Configuration.wait_for_open_transactions(conn, ctx.items, [:share], 60_000)
+            end)
+
+          assert {:error, %Electric.DbConfigurationError{type: :table_lock_timeout}} =
+                   Task.await(wait)
+        end)
+
+        release_lock(writer)
+      end
+    end
+
+    # The wait spares the table's other users, and the lock is right without it.
+    test "leaves it to the lock when the role may not see other transactions", ctx do
+      log =
+        capture_log(fn ->
+          Postgrex.transaction(ctx.pool, fn conn ->
+            Postgrex.query!(conn, "REVOKE SELECT ON pg_stat_activity FROM PUBLIC", [])
+            Postgrex.query!(conn, "SET LOCAL ROLE pg_monitor", [])
+
+            assert :ok = Configuration.wait_for_open_transactions(conn, ctx.items, [:share])
+          end)
+        end)
+
+      assert log =~ "Cannot see the transactions open on public.items"
+    end
+
+    # `MAINTAIN`, which came with PostgreSQL 17, is enough for `LOCK TABLE`.
+    @tag connection_opt_overrides: [pool_size: 2]
+    test "waits for a role that may lock the table by MAINTAIN alone", ctx do
+      if Support.TestUtils.fetch_pg_version(ctx.pool) >= 170_000 do
+        writer = hold_lock(ctx.pool, "items", "ROW EXCLUSIVE")
+
+        Postgrex.transaction(ctx.pool, fn conn ->
+          Postgrex.query!(conn, "GRANT MAINTAIN ON items TO pg_monitor", [])
+          Postgrex.query!(conn, "SET LOCAL ROLE pg_monitor", [])
+
+          assert {:error, %Electric.DbConfigurationError{type: :table_lock_timeout}} =
+                   Configuration.wait_for_open_transactions(conn, ctx.items, [:share], 50)
+        end)
+
+        release_lock(writer)
+      end
+    end
+
+    # `LOCK TABLE` refuses such a role at once, and its answer is not kept waiting.
+    @tag connection_opt_overrides: [pool_size: 2]
+    test "does not wait for a role that may not lock the table", ctx do
+      writer = hold_lock(ctx.pool, "items", "ROW EXCLUSIVE")
+
+      Postgrex.transaction(ctx.pool, fn conn ->
+        # A role Postgres comes with, which has no privilege on the table.
+        Postgrex.query!(conn, "SET LOCAL ROLE pg_monitor", [])
+
+        assert :ok = Configuration.wait_for_open_transactions(conn, ctx.items, [:share], 50)
+      end)
+
+      release_lock(writer)
+    end
+  end
+
   describe "determine_publication_relation_actions!/3" do
     setup %{db_conn: conn} do
       Postgrex.query!(
@@ -1048,6 +1226,32 @@ defmodule Electric.Postgres.ConfigurationTest do
       )
 
     ident
+  end
+
+  # A transaction that holds a lock on the table until `release_lock/1`.
+  defp hold_lock(conn, table, mode),
+    do: hold_transaction(conn, ["LOCK TABLE #{table} IN #{mode} MODE"])
+
+  defp hold_transaction(conn, statements) do
+    test_pid = self()
+
+    holder =
+      Task.async(fn ->
+        Postgrex.transaction(conn, fn conn ->
+          Enum.each(statements, &Postgrex.query!(conn, &1, []))
+          send(test_pid, {:holding, self()})
+          receive(do: (:release -> :ok))
+        end)
+      end)
+
+    holder_pid = holder.pid
+    assert_receive {:holding, ^holder_pid}
+    holder
+  end
+
+  defp release_lock(holder) do
+    send(holder.pid, :release)
+    assert {:ok, :ok} = Task.await(holder)
   end
 
   # A transaction that has written to `items` and waits for `:commit`.

@@ -486,6 +486,17 @@ defmodule Electric.Shapes.Consumer.Materializer do
     {value, original_string}
   end
 
+  # A stored update in the default replica mode holds the primary key and the changed columns only.
+  defp fill_unchanged_columns(record, columns, original_strings)
+       when is_tuple(original_strings) do
+    columns
+    |> Enum.zip(Tuple.to_list(original_strings))
+    |> Map.new()
+    |> Map.merge(record)
+  end
+
+  defp fill_unchanged_columns(record, _columns, _original_string), do: record
+
   defp apply_and_accumulate_events(changes, xid, full_xid, state) do
     {state, events, txids, txids8} =
       Enum.reduce(changes, {state, %{}, xid_set(xid), xid_set(full_xid)}, fn
@@ -683,6 +694,7 @@ defmodule Electric.Shapes.Consumer.Materializer do
                 |> add_row_to_tag_indices(stored_key, new_tags)
 
               if columns_present do
+                record = fill_unchanged_columns(record, state.columns, old_entry.original_string)
                 {value, original_string} = cast!(record, state)
                 value = copy_retained(value)
                 original_string = copy_retained(original_string)

@@ -51,7 +51,9 @@ The `userspec` section of the connection string specifies the database user that
 
 For a secure connection, set the `sslmode` query parameter to `require`.
 
-Only `sslmode` is read from the query. Any other key is ignored, and each ignored key is named in a warning at startup, without its value.
+This fork also connects over a Unix socket: leave the host out and give the socket's directory in the `host` query parameter, as in `postgresql://user:password@/electric?host=/var/run/postgresql`. Leave the password out where Postgres asks for none, as with `peer` authentication. A port goes before the path (`@:5433/electric`) and only selects the socket file. `sslmode`, `ELECTRIC_DATABASE_CA_CERTIFICATE_FILE` and the TCP options do not apply to such a connection.
+
+Only `sslmode`, and the `host` of a URL that has no other host, are read from the query. Any other key is ignored, and each ignored key is named in a warning at startup, without its value.
 
 This fork also accepts `verify-ca` and `verify-full`. Both verify the server's certificate chain against `ELECTRIC_DATABASE_CA_CERTIFICATE_FILE`, or against the system's trusted roots when no file is set. `verify-full` also checks that the certificate matches the hostname. A CA file turns verification on for the other modes too, as it does for `psql`. A failed SSL connection falls back to an unencrypted one only when `sslmode` is unset, `allow` or `prefer` and no CA file is set, and that fallback is always logged.
 
@@ -74,7 +76,7 @@ This should point to the same instance as the main database URL, as Electric rel
 
 For a secure connection, set the `sslmode` query parameter to `require`.
 
-Only `sslmode` is read from the query. Any other key is ignored, and each ignored key is named in a warning at startup, without its value.
+Only `sslmode`, and the `host` of a URL that has no other host, are read from the query. Any other key is ignored, and each ignored key is named in a warning at startup, without its value.
 
 This used to be called `ELECTRIC_QUERY_DATABASE_URL`, but that name is deprecated and will be removed in a future release.
 
@@ -212,6 +214,21 @@ When used with [`CLEANUP_REPLICATION_SLOTS_ON_SHUTDOWN=true`](#cleanup_replicati
 Electric drops its generated publication on clean shutdown. After an abrupt stop, a generated publication can remain and can be removed manually once the instance has stopped. Electric creates the publication before the slot, so an absent slot alone cannot identify an abandoned publication.
 
 Has no effect unless `CLEANUP_REPLICATION_SLOTS_ON_SHUTDOWN` is also set to `true`.
+
+</EnvVarConfig>
+
+### ELECTRIC_REPLICATION_SLOT_FAILOVER
+
+<EnvVarConfig
+    name="ELECTRIC_REPLICATION_SLOT_FAILOVER"
+    defaultValue="false"
+    example="true">
+
+Default: `false`. Makes the replication slot a [failover slot](https://www.postgresql.org/docs/current/logicaldecoding-explanation.html#LOGICALDECODING-REPLICATION-SLOTS-SYNCHRONIZATION), which PostgreSQL copies to its standbys. After a promotion, Electric then goes on from its slot on the new primary. Without one the slot is lost with the old primary, and Electric creates a new slot and purges every shape. A slot that already exists becomes a failover slot at the next connection and keeps its position.
+
+The standby has to copy the slots: it needs `sync_replication_slots = on`, `hot_standby_feedback = on`, a `primary_slot_name`, and a `dbname` in its `primary_conninfo`. Name that `primary_slot_name` in the primary's `synchronized_standby_slots` for PostgreSQL to send Electric only the changes the standby already has; changes then wait while the standby is away. To keep the shapes as well, set [`ELECTRIC_KEEP_SHAPES_ON_PROMOTION`](#electric_keep_shapes_on_promotion).
+
+PostgreSQL has failover slots from version 17 on, and a [temporary slot](#cleanup_replication_slots_on_shutdown) cannot be one. In both cases Electric logs a warning and creates its slot as it does without this option.
 
 </EnvVarConfig>
 
@@ -361,6 +378,17 @@ Name of the electric service. Used as a resource name in OTEL traces and metrics
 
 </EnvVarConfig>
 
+### ELECTRIC_LISTEN_ADDRESS
+
+<EnvVarConfig
+    name="ELECTRIC_LISTEN_ADDRESS"
+    optional="true"
+    example="10.0.0.5">
+
+Added by this fork. The IP address the HTTP API listens on, IPv4 or IPv6. By default it listens on every interface. The address decides the protocol, so `ELECTRIC_LISTEN_ON_IPV6` no longer applies to the HTTP API once it is set. The metrics endpoint of `ELECTRIC_PROMETHEUS_PORT` keeps listening on every interface. A value that is not an IP address stops the service from starting.
+
+</EnvVarConfig>
+
 ### ELECTRIC_LISTEN_ON_IPV6
 
 <EnvVarConfig
@@ -399,6 +427,17 @@ This environment variable increases this timeout.
 Socket read timeout, which doubles as the HTTP keep-alive idle timeout: Electric closes a connection that has been waiting this long for its next request. Defaults to 60 seconds.
 
 When Electric runs behind a connection-pooling reverse proxy or load balancer (AWS ALB, nginx, etc.), set this **above** the proxy's idle timeout. If the proxy's timeout is longer, the proxy can reuse a pooled connection at the same moment Electric closes it, and the resulting TCP reset surfaces to clients as an intermittent `502 Bad Gateway`. For example, behind an AWS ALB with the default 60-second idle timeout, set `ELECTRIC_TCP_READ_TIMEOUT=120s`.
+
+</EnvVarConfig>
+
+### ELECTRIC_SSE_TIMEOUT
+
+<EnvVarConfig
+    name="ELECTRIC_SSE_TIMEOUT"
+    defaultValue="60s"
+    example="5min">
+
+Added by this fork. How long a live SSE response stays open before Electric ends it and the client opens the next one. The response ends on purpose: it is served with a `max-age` one second shorter than this time, so a CDN can answer the clients that connect meanwhile from one request to Electric, and a client that reconnects gets a new response. A longer time means fewer reconnections. The shortest is 2 seconds. Defaults to 60 seconds.
 
 </EnvVarConfig>
 

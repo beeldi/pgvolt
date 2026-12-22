@@ -50,6 +50,14 @@ defmodule Electric.TestUtils.ConnectionManagerPing do
 
     state = schedule_ping(state)
     {:noreply, state}
+  rescue
+    error in ArgumentError ->
+      # Electric has stopped and taken its process registry with it, so there is no manager left
+      # to ping. A crash here would restart the IEx shell this process is linked to, and the
+      # shell would lose the input the test has just typed.
+      if Exception.message(error) =~ "unknown registry",
+        do: {:stop, :normal, state},
+        else: reraise(error, __STACKTRACE__)
   end
 
   defp schedule_ping(state) do
