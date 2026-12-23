@@ -11,7 +11,7 @@
 #
 # This module depends on Postgrex.Protocol internals (handle_copy_recv,
 # handle_copy_send, activate, buffer state). Review compatibility when
-# upgrading Postgrex beyond 0.22.x.
+# upgrading Postgrex beyond 0.23.x.
 
 defmodule Electric.Postgres.ReplicationConnection do
   @moduledoc """
