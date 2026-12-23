@@ -4407,17 +4407,51 @@ defmodule Electric.Plug.RouterTest do
                "headers" => %{"operation" => "insert", "tags" => [_tag]}
              } = data
 
-      for stmt <- [
-            # Move-in
-            "UPDATE parent SET value = 1 WHERE id = 2",
-            # Move-out
-            "UPDATE parent SET value = 2 WHERE id = 2",
-            # Move-in
-            "UPDATE parent SET value = 1 WHERE id = 2 OR id = 3",
-            # Move-out
-            "UPDATE parent SET value = 2 WHERE id = 2"
-          ],
-          do: Postgrex.query!(ctx.db_conn, stmt)
+      settings =
+        ctx.db_config |> Electric.Utils.deobfuscate_password() |> Keyword.put(:pool_size, 1)
+
+      lock_conn = start_supervised!({Postgrex, settings}, id: :child_lock)
+      consumer = Electric.Shapes.Consumer.name(ctx.stack_id, req.handle)
+
+      # The lock holds the first move-in query, which has its snapshot by then,
+      # until the changes after it are in the queue.
+      assert {:ok, _} =
+               Postgrex.transaction(lock_conn, fn tx ->
+                 Postgrex.query!(tx, "LOCK TABLE child IN ACCESS EXCLUSIVE MODE", [])
+
+                 # Move-in
+                 Postgrex.query!(ctx.db_conn, "UPDATE parent SET value = 1 WHERE id = 2", [])
+
+                 assert Support.TestUtils.wait_until(fn ->
+                          match?(
+                            %{active_move: %{snapshot: {_, _, _}}},
+                            :sys.get_state(consumer).event_handler
+                          )
+                        end)
+
+                 for stmt <- [
+                       # Move-out
+                       "UPDATE parent SET value = 2 WHERE id = 2",
+                       # Move-in
+                       "UPDATE parent SET value = 1 WHERE id = 2 OR id = 3",
+                       # Move-out
+                       "UPDATE parent SET value = 2 WHERE id = 2"
+                     ],
+                     do: Postgrex.query!(ctx.db_conn, stmt, [])
+
+                 # Row 2 leaves and row 3 enters only once the last update is in.
+                 assert Support.TestUtils.wait_until(fn ->
+                          match?(
+                            %{
+                              queue: %{
+                                move_out: %{0 => {[{2, _}], _, _}},
+                                move_in: %{0 => {[{3, _}], _, _}}
+                              }
+                            },
+                            :sys.get_state(consumer).event_handler
+                          )
+                        end)
+               end)
 
       # Both move-ins have been served once the log carries two snapshot-ends.
       assert Support.TestUtils.wait_until(fn ->
@@ -4434,53 +4468,28 @@ defmodule Electric.Plug.RouterTest do
       # The reduced move queue keeps the first move-in/move-out pair for
       # dependency row 2, then drops the later move-in/move-out oscillation
       # before dependency row 3 moves in.
-      assert {_req, 200, [%{"headers" => %{"event" => "move-in"}} | rest]} =
-               shape_req(req, ctx.opts)
-
-      {sent, rest} = Enum.split_while(rest, &match?(%{"headers" => %{"operation" => _}}, &1))
-
-      assert [
-               %{"headers" => %{"control" => "snapshot-end"} = snapshot},
-               %{
-                 "headers" => %{
-                   "event" => "move-out",
-                   "patterns" => [%{"pos" => 0, "value" => ^tag2}],
-                   "txids" => out_txids
-                 }
-               },
-               %{"headers" => %{"event" => "move-in"}},
-               %{
-                 "headers" => %{"operation" => "insert", "is_move_in" => true, "tags" => [^tag3]},
-                 "value" => %{"id" => "3", "value" => "30"}
-               },
-               %{"headers" => %{"control" => "snapshot-end"}},
-               up_to_date_ctl()
-             ] = rest
-
-      # The first move-in's snapshot sends the child of dependency row 2, which
-      # the move-out then takes back, unless the snapshot sees every transaction
-      # the move-out names: Postgres no longer selected the child then. The
-      # queue nets the first removal with the re-add and the second removal, so
-      # a query that ran between them still sends the child, as upstream does,
-      # and the move-out deletes it after.
-      pg_snapshot =
-        {String.to_integer(snapshot["xmin"]), String.to_integer(snapshot["xmax"]),
-         Enum.map(snapshot["xip_list"], &String.to_integer/1)}
-
-      if Enum.all?(out_txids, &Changes.Transaction.visible_in_snapshot?(&1, pg_snapshot)) do
-        assert sent == []
-      else
-        assert [
-                 %{
-                   "headers" => %{
-                     "operation" => "insert",
-                     "is_move_in" => true,
-                     "tags" => [^tag2]
-                   },
-                   "value" => %{"id" => "2", "value" => "20"}
-                 }
-               ] = sent
-      end
+      assert {_req, 200,
+              [
+                %{"headers" => %{"event" => "move-in"}},
+                %{
+                  "headers" => %{"operation" => "insert", "is_move_in" => true, "tags" => [^tag2]},
+                  "value" => %{"id" => "2", "value" => "20"}
+                },
+                %{"headers" => %{"control" => "snapshot-end"}},
+                %{
+                  "headers" => %{
+                    "event" => "move-out",
+                    "patterns" => [%{"pos" => 0, "value" => ^tag2}]
+                  }
+                },
+                %{"headers" => %{"event" => "move-in"}},
+                %{
+                  "headers" => %{"operation" => "insert", "is_move_in" => true, "tags" => [^tag3]},
+                  "value" => %{"id" => "3", "value" => "30"}
+                },
+                %{"headers" => %{"control" => "snapshot-end"}},
+                up_to_date_ctl()
+              ]} = shape_req(req, ctx.opts)
     end
 
     @tag with_sql: [
