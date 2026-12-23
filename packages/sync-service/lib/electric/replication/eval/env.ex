@@ -82,7 +82,8 @@ defmodule Electric.Replication.Eval.Env do
     allow_enums: false,
     validate_live?: true,
     collations: %{},
-    default_collation_byte_order?: false
+    default_collation_byte_order?: false,
+    nondeterministic_collations: MapSet.new()
   ]
 
   defstruct @default_struct_fields
@@ -96,7 +97,8 @@ defmodule Electric.Replication.Eval.Env do
           allow_enums: boolean(),
           validate_live?: boolean(),
           collations: %{optional([String.t()]) => boolean() | nil},
-          default_collation_byte_order?: boolean()
+          default_collation_byte_order?: boolean(),
+          nondeterministic_collations: MapSet.t([String.t()])
         }
 
   @struct_keys [:funcs, :explicit_casts, :implicit_casts, :known_basic_types, :operators]

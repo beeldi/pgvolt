@@ -6,6 +6,23 @@ defmodule Electric.StatusMonitorTest do
 
   setup {Support.ComponentSetup, :with_stack_id_from_test}
 
+  test "a checkpoint stays pending until its own connection passes the timeline check", %{
+    stack_id: id
+  } do
+    monitor = start_link_supervised!({StatusMonitor, stack_id: id})
+    :ok = StatusMonitor.prepare_journal_serving(id, true, true)
+    :ok = StatusMonitor.confirm_journal_checkpoint(id, monitor)
+    assert StatusMonitor.journal_replay(id) == :pending
+
+    :ok = StatusMonitor.confirm_journal_checkpoint(id, self())
+    assert StatusMonitor.journal_replay(id) == :settled
+
+    :ok = StatusMonitor.prepare_journal_serving(id, true, true)
+    :ok = StatusMonitor.hold_shape_serving_for_journal_replay(id)
+    :ok = StatusMonitor.confirm_journal_checkpoint(id, self())
+    assert StatusMonitor.journal_replay(id) == :pending
+  end
+
   describe "service_status/1" do
     test "returns :starting before any conditions are met", %{stack_id: stack_id} do
       start_link_supervised!({StatusMonitor, stack_id: stack_id})

@@ -104,6 +104,51 @@ defmodule Electric.ShapeCache.PureFileStorage.PayloadArenaTest do
                [{:ref, ref}] |> PayloadArena.resolve_refs(tmp_dir) |> Enum.to_list()
     end
 
+    test "unexamined bytes leave out a recorded generation only while its size is unchanged",
+         %{tmp_dir: tmp_dir} do
+      recorded = PayloadArena.open_writer!(tmp_dir, 1)
+      {recorded, _ref} = PayloadArena.append!(recorded, "k", ~S|{"v":1}|)
+      recorded = PayloadArena.sync!(recorded)
+
+      other = PayloadArena.open_writer!(tmp_dir, 2)
+      {other, _ref} = PayloadArena.append!(other, "k2", ~S|{"v":2}|)
+      PayloadArena.sync!(other)
+
+      assert :ok = PayloadArena.record_referenced(tmp_dir, MapSet.new([recorded.gen]))
+
+      assert PayloadArena.unexamined_bytes(tmp_dir) ==
+               PayloadArena.stored_bytes(tmp_dir, [other.gen])
+
+      {recorded, _ref} = PayloadArena.append!(recorded, "k3", ~S|{"v":3}|)
+      PayloadArena.sync!(recorded)
+      assert PayloadArena.unexamined_bytes(tmp_dir) == PayloadArena.stored_bytes(tmp_dir)
+    end
+
+    test "an unreadable record leaves every generation unexamined", %{tmp_dir: tmp_dir} do
+      writer = PayloadArena.open_writer!(tmp_dir, 1)
+      {writer, _ref} = PayloadArena.append!(writer, "k", ~S|{"v":1}|)
+      PayloadArena.sync!(writer)
+      record = Path.join([tmp_dir, "payload-arena", "referenced.etf"])
+
+      for bytes <- [<<>>, "not a term", :erlang.term_to_binary(%{writer.gen => 1})] do
+        File.write!(record, bytes)
+        assert PayloadArena.unexamined_bytes(tmp_dir) == PayloadArena.stored_bytes(tmp_dir)
+      end
+    end
+
+    test "a record that cannot be written is removed", %{tmp_dir: tmp_dir} do
+      writer = PayloadArena.open_writer!(tmp_dir, 1)
+      {writer, _ref} = PayloadArena.append!(writer, "k", ~S|{"v":1}|)
+      PayloadArena.sync!(writer)
+      record = Path.join([tmp_dir, "payload-arena", "referenced.etf"])
+      assert :ok = PayloadArena.record_referenced(tmp_dir, MapSet.new([writer.gen]))
+
+      File.mkdir!(record <> ".tmp")
+      assert {:error, _} = PayloadArena.record_referenced(tmp_dir, MapSet.new([writer.gen]))
+      refute File.exists?(record)
+      assert PayloadArena.unexamined_bytes(tmp_dir) == PayloadArena.stored_bytes(tmp_dir)
+    end
+
     test "reclaim on a stack that never enabled the arena does nothing", %{tmp_dir: tmp_dir} do
       assert :ok = PayloadArena.reclaim_generations!(tmp_dir, MapSet.new())
 

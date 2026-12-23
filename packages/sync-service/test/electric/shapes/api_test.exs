@@ -598,6 +598,53 @@ defmodule Electric.Shapes.ApiTest do
     Enum.into(body, []) |> List.flatten()
   end
 
+  describe "rows the storage has joined" do
+    setup [:ready_stack, :configure_request]
+
+    for {encoder, params, joined?} <- [
+          {Electric.Shapes.Api.Encoder.JSON, %{}, true},
+          {Electric.Shapes.Api.Encoder.JSON, %{live: true, live_sse: true}, false},
+          {Electric.Shapes.Api.Encoder.Term, %{}, false}
+        ] do
+      @tag api_encoder: encoder
+      test "are asked for: #{joined?}, with #{inspect(encoder)} and #{inspect(params)}", ctx do
+        test_pid = self()
+        row = Jason.encode!(%{key: "log1", value: "foo", headers: %{}})
+
+        patch_shape_cache(
+          resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+            {@test_shape_handle, @test_offset}
+          end
+        )
+
+        patch_calls(Electric.Shapes,
+          get_chunk_end_log_offset: fn _stack_id, @test_shape_handle, _offset, _opts -> nil end,
+          get_merged_log_stream: fn _stack_id, @test_shape_handle, opts ->
+            send(test_pid, {:join_rows?, opts[:join_rows?]})
+
+            {:ok,
+             if(opts[:join_rows?], do: [{:joined_rows, [row, ",", row], 2}], else: [row, row])}
+          end
+        )
+
+        params =
+          Map.merge(
+            %{table: "public.users", offset: "#{@start_offset_50}", handle: @test_shape_handle},
+            unquote(Macro.escape(params))
+          )
+
+        assert {:ok, request} = Api.validate(ctx.api, params)
+        response = Api.serve_shape_response(request)
+        assert_received {:join_rows?, unquote(joined?)}
+
+        if unquote(joined?) do
+          assert [%{"key" => "log1"}, %{"key" => "log1"}, %{"headers" => _}] =
+                   response.body |> Enum.to_list() |> IO.iodata_to_binary() |> Jason.decode!()
+        end
+      end
+    end
+  end
+
   describe "serve/1" do
     setup [:ready_stack, :configure_request]
 

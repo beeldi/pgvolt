@@ -44,6 +44,18 @@ defmodule Electric.Plug.PostShapeRequestsTest do
     }
   end
 
+  test "a body shape request can ask for a head with the same snapshot", %{opts_on: opts} do
+    conn =
+      post_shape(opts, %{table: "items", offset: "-1"},
+        headers: [{"electric-request-log-head", "true"}]
+      )
+
+    assert conn.status == 200
+    assert ["0_inf"] = Plug.Conn.get_resp_header(conn, "electric-log-head")
+    assert ["no-store"] = Plug.Conn.get_resp_header(conn, "cache-control")
+    assert [%{"headers" => %{"control" => "snapshot-end"}}] = Jason.decode!(conn.resp_body)
+  end
+
   defp post_shape(opts, body, extra_opts \\ []) do
     path = Keyword.get(extra_opts, :path, "/v1/shape")
     content_type = Keyword.get(extra_opts, :content_type, "application/json")

@@ -302,23 +302,25 @@ defmodule Electric.Replication.ShapeLogCollector.AffectedColumnsTest do
     end
 
     # None of these shows in a relation message.
-    test "names the columns whose key position or collation changed" do
+    test "names the columns whose key position, collation or generation changed" do
       known = [
         %{name: "id", type_id: {23, -1}, pk_position: 0},
         %{name: "code", type_id: {23, -1}, pk_position: nil},
         %{name: "name", type_id: {25, -1}, deterministic_collation: true},
-        %{name: "note", type_id: {25, -1}, collation_byte_order: true}
+        %{name: "note", type_id: {25, -1}, collation_byte_order: true},
+        %{name: "label_fr", type_id: {25, -1}, generated_from: ["label"]}
       ]
 
       changes = %{
         "code" => %{pk_position: 1},
         "name" => %{deterministic_collation: false},
-        "note" => %{collation_byte_order: false}
+        "note" => %{collation_byte_order: false},
+        "label_fr" => %{generated_from: ["other"]}
       }
 
       now = Enum.map(known, &Map.merge(&1, Map.get(changes, &1.name, %{})))
 
-      assert ["code", "name", "note"] =
+      assert ["code", "label_fr", "name", "note"] =
                Enum.sort(AffectedColumns.changed_columns(known, now))
     end
 

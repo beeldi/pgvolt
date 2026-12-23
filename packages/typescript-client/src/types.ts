@@ -89,6 +89,8 @@ export type SerializedOrderByClause = {
   column: string
   direction?: `asc` | `desc` // omitted means 'asc'
   nulls?: `first` | `last`
+  /** Name of a Postgres collation to sort by, e.g. `de-x-icu` or `C` */
+  collate?: string
 }
 
 export type SubsetParams = {

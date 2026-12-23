@@ -13,9 +13,11 @@ defmodule Electric.ShapeCache.PureFileStorageTest do
   alias Electric.ShapeCache.PureFileStorage.ChunkIndex
   alias Electric.ShapeCache.PureFileStorage.FileInfo
   alias Electric.ShapeCache.PureFileStorage.LogFile
+  alias Electric.ShapeCache.PureFileStorage.PayloadArena
   alias Electric.ShapeCache.PureFileStorage.Snapshot
   alias Electric.ShapeCache.PureFileStorage.WriteLoop
   alias Electric.Shapes.Shape
+  alias Electric.Shapes.Api.Encoder
 
   require Repatch
   require WriteLoop
@@ -110,6 +112,36 @@ defmodule Electric.ShapeCache.PureFileStorageTest do
                  storage_dir: "/tmp/compaction-period-default-test"
                )
     end
+  end
+
+  defp run_traced(trace_specs, fun) do
+    task = Task.async(fn -> receive do: (:go -> fun.()) end)
+    Support.Trace.trace_calls(trace_specs, pid: task.pid)
+    send(task.pid, :go)
+    {Task.await(task), Support.Trace.collect_traced_calls()}
+  end
+
+  defp read_joined(opts, min_offset, max_offset) do
+    {_, opts} = Storage.join_rows({PureFileStorage, opts})
+    min_offset |> PureFileStorage.get_log_stream(max_offset, opts) |> Enum.to_list()
+  end
+
+  # Joined, the rows are those of a plain read, in fewer elements.
+  defp assert_joined_read(opts, rows, min_offset \\ LogOffset.before_all()) do
+    max_offset =
+      if min_offset == LogOffset.before_all(), do: LogOffset.new(0, 0), else: LogOffset.last()
+
+    assert min_offset |> PureFileStorage.get_log_stream(max_offset, opts) |> Enum.to_list() ==
+             rows
+
+    joined = read_joined(opts, min_offset, max_offset)
+    assert length(joined) < length(rows)
+    assert Enum.sum_by(joined, fn {:joined_rows, _run, count} -> count end) == length(rows)
+
+    assert Enum.map_join(joined, ",", fn {:joined_rows, run, _count} ->
+             IO.iodata_to_binary(run)
+           end) ==
+             Enum.join(rows, ",")
   end
 
   defp start_storage(ctx) do
@@ -233,6 +265,53 @@ defmodule Electric.ShapeCache.PureFileStorageTest do
       Task.Supervisor.children(supervisor) == [] -> :ok
       attempts == 0 -> flunk("compaction cleanup never finished")
       true -> Process.sleep(20) && await_compaction_cleanup(stack_id, attempts - 1)
+    end
+  end
+
+  # Rows past the arena ref, so that two compactions cut beyond it.
+  defp seed_arena_ref_log(ctx) do
+    json = ~s|{"key":"in-arena","value":{"id":"in-arena"},"headers":{"operation":"insert"}}|
+    arena = PayloadArena.open_writer!(ctx.base_opts.base_path, 1)
+    {arena, ref} = PayloadArena.append!(arena, "in-arena", json)
+    arena |> PayloadArena.sync!() |> PayloadArena.close_writer!()
+    inline = ~s|{"key":"inline","value":{"id":"inline"},"headers":{"operation":"insert"}}|
+
+    writer =
+      seed_lines_open(ctx.opts, [
+        {LogOffset.new(10, 0), "inline", :insert, inline},
+        {LogOffset.new(11, 0), "in-arena", :insert, json, ref}
+        | rows("row", 100) ++ rows("row", 200)
+      ])
+
+    %{
+      writer: writer,
+      latest: PureFileStorage.latest_name(ctx.opts),
+      gen_path: Path.join([ctx.base_opts.base_path, PayloadArena.dir_name(), "#{arena.gen}.bin"])
+    }
+  end
+
+  defp read_through_ref(opts),
+    do: PureFileStorage.get_log_stream(LogOffset.new(9, 0), LogOffset.new(11, 0), opts)
+
+  defp compact_and_switch(writer, ctx, keep_complete_chunks) do
+    :ok = PureFileStorage.compact(ctx.opts, keep_complete_chunks)
+    assert_receive {Storage, {PureFileStorage, :handle_compaction_finished, _} = message}, 5000
+    writer = apply_storage_message(writer, message)
+    await_compaction_cleanup(ctx.stack_id)
+    writer
+  end
+
+  defp suspend_after_first(stream) do
+    {:suspended, [_first], cont} =
+      Enumerable.reduce(stream, {:cont, []}, fn element, acc -> {:suspend, [element | acc]} end)
+
+    cont
+  end
+
+  defp drain(cont) do
+    case cont.({:cont, []}) do
+      {:suspended, _acc, cont} -> drain(cont)
+      {:done, acc} -> acc
     end
   end
 
@@ -760,6 +839,157 @@ defmodule Electric.ShapeCache.PureFileStorageTest do
       PureFileStorage.terminate(writer)
     end
 
+    test "splits each block of a finalized snapshot chunk once, whatever the row size",
+         %{opts: opts} do
+      writer = PureFileStorage.init_writer!(opts, @shape)
+      PureFileStorage.set_pg_snapshot(%{xmin: 100}, opts)
+      PureFileStorage.mark_snapshot_as_started(opts)
+      large = ~S|{"v": "| <> String.duplicate("a", 4 * 1024 * 1024) <> ~S|"}|
+      rows = [~S|{"test": 0}|, large, ~S|{"test": 2}|]
+      :ok = PureFileStorage.make_new_snapshot!(rows, opts)
+      assert PureFileStorage.snapshot_chunk_final?(opts, 0)
+
+      {result, splits} =
+        run_traced([{:binary, :split, 3}], fn ->
+          PureFileStorage.get_log_stream(LogOffset.before_all(), LogOffset.new(0, 0), opts)
+          |> Enum.to_list()
+        end)
+
+      assert result == rows
+
+      split_bytes =
+        for {:binary, :split, [data | _]} <- splits,
+            reduce: 0,
+            do: (acc -> acc + byte_size(data))
+
+      assert split_bytes < 2 * byte_size(large)
+
+      PureFileStorage.terminate(writer)
+    end
+
+    test "joins the rows of a snapshot for a reader that asks for it, finalized or being written",
+         %{opts: opts} do
+      writer = PureFileStorage.init_writer!(opts, @shape)
+      PureFileStorage.set_pg_snapshot(%{xmin: 100}, opts)
+      PureFileStorage.mark_snapshot_as_started(opts)
+      # The first row ends with a 64 KiB block, the second one byte past the next: then a row of
+      # several blocks, and many to a block.
+      sizes = [65_525, 65_526, 200_000, 0] ++ Enum.to_list(1..400)
+      rows = for size <- sizes, do: ~s|{"v": "#{String.duplicate("a", size)}"}|
+      path = Snapshot.chunk_file_path(opts, 0)
+
+      File.write!(path, Enum.map(rows, &[&1, ",\n"]) ++ [<<4>>])
+      refute PureFileStorage.snapshot_chunk_final?(opts, 0)
+      assert_joined_read(opts, rows)
+
+      File.rm!(path)
+      :ok = PureFileStorage.make_new_snapshot!(rows, opts)
+      assert PureFileStorage.snapshot_chunk_final?(opts, 0)
+      assert_joined_read(opts, rows)
+
+      PureFileStorage.terminate(writer)
+    end
+
+    # The comma that ends a line is the one between two rows only when the row is whole. A column
+    # named "id\n" cuts its row, and the comma left out kept "id" from being named twice.
+    test "joins no lines that a line break inside a row has cut", %{opts: opts} do
+      writer = PureFileStorage.init_writer!(opts, @shape)
+      PureFileStorage.set_pg_snapshot(%{xmin: 100}, opts)
+      PureFileStorage.mark_snapshot_as_started(opts)
+      rows = [~s|{"id":"1","id\n":"2"}|, ~s|{"id":"3","id\n\n":"4"}|]
+      path = Snapshot.chunk_file_path(opts, 0)
+
+      body = fn stream ->
+        stream |> Encoder.JSON.log() |> Enum.to_list() |> IO.iodata_to_binary()
+      end
+
+      assert_same_body = fn ->
+        plain =
+          PureFileStorage.get_log_stream(LogOffset.before_all(), LogOffset.new(0, 0), opts)
+
+        assert body.(read_joined(opts, LogOffset.before_all(), LogOffset.new(0, 0))) ==
+                 body.(plain)
+      end
+
+      File.write!(path, Enum.map(rows, &[&1, ",\n"]) ++ [<<4>>])
+      assert_same_body.()
+
+      File.rm!(path)
+      :ok = PureFileStorage.make_new_snapshot!(rows, opts)
+      assert PureFileStorage.snapshot_chunk_final?(opts, 0)
+      assert_same_body.()
+
+      PureFileStorage.terminate(writer)
+    end
+
+    test "gives a response the rows written so far before it waits for more", %{opts: opts} do
+      writer = PureFileStorage.init_writer!(opts, @shape)
+      PureFileStorage.set_pg_snapshot(%{xmin: 100}, opts)
+      PureFileStorage.mark_snapshot_as_started(opts)
+      rows = for n <- 1..405, do: ~s|{"test": #{n}}|
+      File.write!(Snapshot.chunk_file_path(opts, 0), Enum.map(rows, &[&1, ",\n"]))
+      parent = self()
+
+      Repatch.patch(PureFileStorage, :snapshot_chunk_final?, fn _opts, 0 ->
+        send(parent, :caught_up)
+        true
+      end)
+
+      {_, joined} = Storage.join_rows({PureFileStorage, opts})
+
+      [element] =
+        LogOffset.before_all()
+        |> PureFileStorage.get_log_stream(LogOffset.new(0, 0), joined)
+        |> Encoder.JSON.log()
+        |> Enum.take(1)
+
+      assert IO.iodata_to_binary(element) == "[" <> Enum.join(rows, ",")
+      refute_received :caught_up
+      PureFileStorage.terminate(writer)
+    end
+
+    test "joins no rows of an empty snapshot", %{opts: opts} do
+      writer = PureFileStorage.init_writer!(opts, @shape)
+      PureFileStorage.set_pg_snapshot(%{xmin: 100}, opts)
+      PureFileStorage.mark_snapshot_as_started(opts)
+      File.write!(Snapshot.chunk_file_path(opts, 0), <<4>>)
+      assert read_joined(opts, LogOffset.before_all(), LogOffset.new(0, 0)) == []
+      File.rm!(Snapshot.chunk_file_path(opts, 0))
+      :ok = PureFileStorage.make_new_snapshot!([], opts)
+      assert read_joined(opts, LogOffset.before_all(), LogOffset.new(0, 0)) == []
+      PureFileStorage.terminate(writer)
+    end
+
+    test "follows a snapshot being written, whatever part of a row each write ends on",
+         %{opts: opts} do
+      writer = PureFileStorage.init_writer!(opts, @shape)
+      PureFileStorage.set_pg_snapshot(%{xmin: 100}, opts)
+      PureFileStorage.mark_snapshot_as_started(opts)
+      rows = for n <- 1..4, do: ~s|{"test": #{n}}|
+      path = Snapshot.chunk_file_path(opts, 0)
+      content = IO.iodata_to_binary(Enum.map(rows, &[&1, ",\n"]) ++ [<<4>>])
+      File.write!(path, "")
+      parent = self()
+
+      # The next bytes come once the reader has read all there is, so it meets every cut.
+      Repatch.patch(PureFileStorage, :snapshot_chunk_final?, fn _opts, 0 ->
+        written = File.stat!(path).size
+
+        if written < byte_size(content),
+          do: File.write!(path, binary_part(content, written, 1), [:append])
+
+        send(parent, :caught_up)
+        false
+      end)
+
+      assert Enum.to_list(
+               PureFileStorage.get_log_stream(LogOffset.before_all(), LogOffset.new(0, 0), opts)
+             ) == rows
+
+      assert_received :caught_up
+      PureFileStorage.terminate(writer)
+    end
+
     # A read whose chunk is on disk needs no end: one that opened the end's record first failed on
     # an error opening it, though the chunk was there to stream.
     test "streams a written chunk of a snapshot in progress without opening its end's record",
@@ -827,6 +1057,74 @@ defmodule Electric.ShapeCache.PureFileStorageTest do
 
       assert PureFileStorage.get_log_stream(LogOffset.new(0, 0), LogOffset.last(), opts)
              |> Enum.to_list() == [~S|{"test": 1}|, ~S|{"test": 2}|]
+    end
+
+    test "joins the rows of the log for a reader that asks for it", %{opts: opts} do
+      writer = PureFileStorage.init_writer!(opts, @shape)
+      PureFileStorage.set_pg_snapshot(%{xmin: 100}, opts)
+      PureFileStorage.mark_snapshot_as_started(opts)
+      PureFileStorage.make_new_snapshot!([], opts)
+      rows = for n <- 1..2_000, do: ~s|{"test": #{n}, "pad": "#{String.duplicate("a", 100)}"}|
+
+      rows
+      |> Enum.with_index(fn row, n -> {LogOffset.new(10, n), "test_key", :insert, row} end)
+      |> PureFileStorage.append_to_log!(writer)
+      |> PureFileStorage.terminate()
+
+      assert_joined_read(opts, rows, LogOffset.last_before_real_offsets())
+    end
+
+    # Each commit stored again the lines of every transaction since the last flush, so the cost of
+    # a transaction grew with the number of them.
+    @tag flush_period: 60_000
+    test "stores each line for live readers once, however many transactions a flush covers",
+         %{opts: opts} do
+      rows = for n <- 1..50, do: ~s|{"test": #{n}}|
+
+      {read, inserts} =
+        run_traced([{:ets, :insert, 2}], fn ->
+          writer = PureFileStorage.init_writer!(opts, @shape)
+          PureFileStorage.set_pg_snapshot(%{xmin: 100}, opts)
+          PureFileStorage.mark_snapshot_as_started(opts)
+          PureFileStorage.make_new_snapshot!([], opts)
+
+          writer =
+            rows
+            |> Enum.with_index(10)
+            |> Enum.reduce(writer, fn {row, xid}, writer ->
+              item = {LogOffset.new(xid, 0), "test_key", :insert, row}
+              PureFileStorage.append_to_log!([item], writer)
+            end)
+
+          read =
+            LogOffset.last_before_real_offsets()
+            |> PureFileStorage.get_log_stream(LogOffset.last(), opts)
+            |> Enum.to_list()
+
+          PureFileStorage.terminate(writer)
+          read
+        end)
+
+      assert read == rows
+
+      stored = for {:ets, :insert, [_, [_ | _] = lines]} <- inserts, {_, line} <- lines, do: line
+      assert stored == rows
+    end
+
+    test "an end marker before the rows of a completed chunk does not stand for the missing one",
+         %{opts: opts} do
+      writer = PureFileStorage.init_writer!(opts, @shape)
+      PureFileStorage.set_pg_snapshot(%{xmin: 100}, opts)
+      PureFileStorage.mark_snapshot_as_started(opts)
+      PureFileStorage.make_new_snapshot!([~S|{"test": 1}|], opts)
+      PureFileStorage.terminate(writer)
+      File.write!(Snapshot.chunk_file_path(opts, 0), [<<4>>, ~S|{"test": 1}|, ",\n"])
+
+      assert_raise Storage.Error, ~r/lost durable data/, fn ->
+        LogOffset.before_all()
+        |> PureFileStorage.get_log_stream(LogOffset.new(0, 0), opts)
+        |> Enum.to_list()
+      end
     end
 
     # The 90s wait in the snapshot reader is for a reader that has caught up with a writer still
@@ -2674,6 +2972,41 @@ defmodule Electric.ShapeCache.PureFileStorageTest do
       assert ["row-19", "row-20"] == log_keys(ctx.opts, LogOffset.new(18, 0))
       assert for(i <- 1..20, do: "row-#{i}") == log_keys(ctx.opts, LogOffset.first())
       PureFileStorage.terminate(writer)
+    end
+
+    @tag chunk_size: 1000
+    test "a read held across two compactions fails without discarding the shape when its arena generation is reclaimed",
+         ctx do
+      seeded = seed_arena_ref_log(ctx)
+      read = suspend_after_first(read_through_ref(ctx.opts))
+
+      writer = compact_and_switch(seeded.writer, ctx, 2)
+      writer = compact_and_switch(writer, ctx, 0)
+      refute File.exists?(log_path(ctx.opts, seeded.latest, "jsonfile"))
+
+      keep = PureFileStorage.referenced_arena_generations(ctx.base_opts.base_path)
+      :ok = PayloadArena.reclaim_generations!(ctx.base_opts.base_path, keep)
+      refute File.exists?(seeded.gen_path)
+      discards_reported_to_this_process(ctx.stack_id)
+
+      assert %Storage.Error{kind: :transient} = catch_error(drain(read))
+      refute_received {:discarded, _}
+      assert ["inline", "in-arena" | _] = log_keys(ctx.opts, LogOffset.new(9, 0))
+      PureFileStorage.terminate(writer)
+    end
+
+    @tag chunk_size: 1000
+    test "a read of the current log that finds its arena generation gone discards the shape",
+         ctx do
+      seeded = seed_arena_ref_log(ctx)
+      File.rm!(seeded.gen_path)
+      discards_reported_to_this_process(ctx.stack_id)
+
+      assert %Storage.Error{kind: :data_loss} =
+               catch_error(Enum.to_list(read_through_ref(ctx.opts)))
+
+      assert_received {:discarded, @shape_handle}
+      PureFileStorage.terminate(seeded.writer)
     end
 
     # After a compaction the writer went on from a blank state, with no open chunk and no cached

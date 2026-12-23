@@ -75,7 +75,24 @@ defmodule Electric.Replication.Eval.ColumnPredicateOracleTest do
     ~S|"firmId" = 'F0' AND "divisionId" IN ('D0','D1')|,
     ~S|"firmId" = 'F0' OR "deletedAt" IS NOT NULL|,
     # Lexicographic range predicate pinned to the collation both evaluators share.
-    ~S|"slug" >= 'm' COLLATE "C" AND "slug" < 'n' COLLATE "C"|
+    ~S|"slug" >= 'm' COLLATE "C" AND "slug" < 'n' COLLATE "C"|,
+    # Rows, with nulls in the first and in the later positions.
+    ~S|("firmId", "divisionId") = ('F0', 'D1')|,
+    ~S|("firmId", "divisionId") <> ('F0', 'D1')|,
+    ~S|("firmId", "divisionId", "authorId") IN (('F0', 'D0', 'u1'), ('F1', 'D2', 'u9'))|,
+    ~S|("firmId", "divisionId") NOT IN (('F0', 'D0'), ('F1', 'D2'))|,
+    ~S|("firmId" COLLATE "C", "divisionId" COLLATE "C") < ('F0', 'D1')|,
+    ~S|("firmId" COLLATE "C", "divisionId" COLLATE "C") <= ('F0', 'D1')|,
+    ~S|("firmId" COLLATE "C", "divisionId" COLLATE "C") > ('F0', 'D1')|,
+    ~S|("firmId" COLLATE "C", "divisionId" COLLATE "C") >= ('F0', 'D1')|,
+    ~S|("firmId" COLLATE "C", "teamId" COLLATE "C", "slug" COLLATE "C") > ('F0', 'rg1', 'm')|,
+    ~S|("teamId" COLLATE "C", "slug" COLLATE "C") > ('rg1', 'm')|,
+    ~S|("firmId" COLLATE "C", "deletedAt") < ('F00', '2026-01-01 00:00:00+00')|,
+    ~S|NOT (("teamId" COLLATE "C", "slug" COLLATE "C") > ('rg1', 'm'))|,
+    ~S|("firmId" COLLATE "C", "divisionId" COLLATE "C") BETWEEN ('F0', 'D1') AND ('F1', 'D1')|,
+    ~S|("teamId", "roleId") IS NULL|,
+    ~S|("teamId", "roleId") IS NOT NULL|,
+    ~S|NOT (("teamId", "roleId") IS NULL)|
   ]
 
   # Edge values for each type: SQL NULL vs JSON null, empty array vs `'{}'`, accents and case for

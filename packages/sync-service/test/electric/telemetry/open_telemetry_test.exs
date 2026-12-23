@@ -300,6 +300,40 @@ defmodule Electric.Telemetry.OpenTelemetryTest do
     end
   end
 
+  describe "stop_and_save_intervals/1" do
+    setup do
+      test_pid = self()
+
+      Repatch.patch(:otel_span, :set_attributes, fn ctx, attrs ->
+        send(test_pid, {:set_attributes, Map.new(attrs)})
+        Repatch.real(:otel_span, :set_attributes, [ctx, attrs])
+      end)
+
+      :ok
+    end
+
+    test "records the intervals and their total on the current span" do
+      OpenTelemetry.with_span("intervals_test", %{}, @stack_id, fn ->
+        OpenTelemetry.start_interval(:first)
+        OpenTelemetry.start_interval(:second)
+        OpenTelemetry.stop_and_save_intervals(total_attribute: :total)
+      end)
+
+      assert_received {:set_attributes, %{first: _, second: _, total: _}}
+    end
+
+    test "only wipes the timer under a span that is not recording" do
+      :otel_tracer.set_current_span(:otel_tracer.from_remote_span(1, 1, 0))
+      OpenTelemetry.start_interval(:first)
+      timer = Process.get(:electric_otel_interval_timer)
+      assert OpenTelemetry.stop_and_save_intervals(total_attribute: :total) == false
+
+      refute_received {:set_attributes, _}
+      assert timer
+      refute Process.get(:electric_otel_interval_timer)
+    end
+  end
+
   describe "recording_span?/0 and unobserved span fast path" do
     test "recording_span?/0 reflects active recording span state" do
       refute OpenTelemetry.recording_span?()

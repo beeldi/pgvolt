@@ -11,6 +11,7 @@ defmodule Electric.Replication.ShapeLogCollectorArenaReclaimTest do
 
   alias Electric.Replication.LogOffset
   alias Electric.Replication.ShapeLogCollector
+  alias Electric.Replication.ShapeLogCollector.FlushTracker
   alias Electric.ShapeCache.PureFileStorage
   alias Electric.ShapeCache.PureFileStorage.LogFile
   alias Electric.ShapeCache.PureFileStorage.PayloadArena
@@ -199,6 +200,69 @@ defmodule Electric.Replication.ShapeLogCollectorArenaReclaimTest do
     assert File.exists?(Path.join(arena_dir, "#{active_gen}.bin"))
   end
 
+  test "an online pass that finds its generations referenced runs again only once a rescan is due",
+       ctx do
+    with_lsn_tracker(ctx)
+    {_dir, referenced_path} = write_ref_shape(ctx, "ref-shape-handle", 3)
+    referenced = referenced_path |> Path.basename(".bin") |> String.to_integer()
+
+    Repatch.patch(
+      Electric.Shapes.ConsumerRegistry,
+      :publish,
+      [mode: :shared],
+      fn events, _state -> {%{}, Map.new(events, fn {h, _} -> {h, self()} end)} end
+    )
+
+    Support.TestUtils.activate_mocks_for_descendant_procs(ShapeLogCollector)
+    boot_collector(ctx, payload_arena_reclaim_min_bytes: 1, payload_arena_roll_bytes: 16)
+    collector = GenServer.whereis(ShapeLogCollector.name(ctx.stack_id))
+    rolled = roll_and_flush_one_generation(ctx, collector)
+
+    :sys.replace_state(collector, fn state ->
+      %{state | closed_arena_gens: [{referenced, 100} | state.closed_arena_gens]}
+    end)
+
+    assert stall_check(collector) == :scanned
+    refute File.exists?(Path.join(arena_dir(ctx), "#{rolled}.bin"))
+    assert File.exists?(referenced_path)
+
+    assert stall_check(collector) == :not_scanned
+    assert stall_check(collector) == :not_scanned
+
+    :sys.replace_state(collector, fn state ->
+      %{state | arena_scanned_at: state.arena_scanned_at - :timer.hours(1)}
+    end)
+
+    assert stall_check(collector) == :scanned
+    assert File.exists?(referenced_path)
+  end
+
+  test "a boot scans again only for generations the last scan did not find referenced", ctx do
+    {_dir, gen_path} = write_ref_shape(ctx, "ref-shape-handle", 3)
+    count_arena_scans(&Repatch.real(PureFileStorage.referenced_arena_generations(&1)))
+    Support.TestUtils.activate_mocks_for_descendant_procs(ShapeLogCollector)
+
+    boot_collector(ctx, payload_arena_reclaim_min_bytes: 1)
+    assert_receive :arena_scan
+    refute File.exists?(ctx.unreferenced)
+    assert File.exists?(gen_path)
+
+    stop_supervised!(ShapeLogCollector.Supervisor)
+    boot_collector(ctx, payload_arena_reclaim_min_bytes: 1)
+    refute_received :arena_scan
+    assert File.exists?(gen_path)
+
+    writer = PayloadArena.open_writer!(base_path(ctx), 5)
+    {writer, _ref} = PayloadArena.append!(writer, "orphan", ~S|{"n":5}|)
+    PayloadArena.sync!(writer)
+
+    stop_supervised!(ShapeLogCollector.Supervisor)
+    boot_collector(ctx, payload_arena_reclaim_min_bytes: 1)
+    assert_receive :arena_scan
+    refute File.exists?(Path.join(arena_dir(ctx), "#{writer.gen}.bin"))
+    assert File.exists?(gen_path)
+  end
+
   test "PayloadArena.resolve_refs reads consecutive same-generation refs in one vectored :file.pread/2 call",
        ctx do
     {PureFileStorage, %{base_path: base_path}} = ctx.storage
@@ -272,6 +336,83 @@ defmodule Electric.Replication.ShapeLogCollectorArenaReclaimTest do
 
     # answered only once the collector's init is over
     _ = :sys.get_state(ShapeLogCollector.name(ctx.stack_id))
+  end
+
+  defp count_arena_scans(scan) do
+    test_pid = self()
+
+    Repatch.patch(PureFileStorage, :referenced_arena_generations, [mode: :shared], fn base_path ->
+      send(test_pid, :arena_scan)
+      scan.(base_path)
+    end)
+  end
+
+  defp base_path(%{storage: {PureFileStorage, %{base_path: base_path}}}), do: base_path
+
+  defp arena_dir(ctx), do: Path.join(base_path(ctx), "payload-arena")
+
+  # The stored shape the collector restores takes the change too, so every tracked shape flushes it.
+  defp roll_and_flush_one_generation(ctx, collector) do
+    shape1 = Shape.new!("items", inspector: @inspector, where: "id = 1")
+    shape2 = Shape.new!("items", inspector: @inspector, where: "id = 1 OR id = 2")
+    :ok = ShapeLogCollector.add_shape(ctx.stack_id, "h-online-1", shape1, :create)
+    :ok = ShapeLogCollector.add_shape(ctx.stack_id, "h-online-2", shape2, :create)
+    :ok = ShapeLogCollector.mark_as_ready(ctx.stack_id)
+    lsn = Electric.Postgres.Lsn.from_integer(100)
+
+    change = %Electric.Replication.Changes.NewRecord{
+      relation: {"public", "items"},
+      record: %{"id" => "1", "value" => String.duplicate("v", 64)},
+      log_offset: LogOffset.new(lsn, 0)
+    }
+
+    :ok =
+      ShapeLogCollector.handle_event(
+        Support.TestUtils.complete_txn_fragment(10, lsn, [change]),
+        ctx.stack_id
+      )
+
+    [{gen, 100}] = :sys.get_state(collector).closed_arena_gens
+
+    :ok = ShapeLogCollector.remove_shape(ctx.stack_id, "h-online-1")
+    :ok = ShapeLogCollector.remove_shape(ctx.stack_id, "h-online-2")
+
+    for handle <- Map.keys(:sys.get_state(collector).flush_tracker.last_flushed) do
+      ShapeLogCollector.notify_flushed(ctx.stack_id, handle, LogOffset.new(lsn, 0))
+    end
+
+    assert Support.TestUtils.wait_until(fn ->
+             FlushTracker.consumer_durable_boundary(:sys.get_state(collector).flush_tracker) >=
+               100
+           end)
+
+    gen
+  end
+
+  # A pass is the one process a stall check spawns.
+  defp stall_check(collector) do
+    :erlang.trace(collector, true, [:procs, {:tracer, self()}])
+    send(collector, :check_stalled_flushes)
+    _ = :sys.get_state(collector)
+    :erlang.trace(collector, false, [:procs])
+    trace_ref = :erlang.trace_delivered(collector)
+    assert_receive {:trace_delivered, ^collector, ^trace_ref}
+
+    assert Support.TestUtils.wait_until(fn ->
+             is_nil(:sys.get_state(collector).arena_reclaim_task)
+           end)
+
+    if spawns_traced(collector) > 0, do: :scanned, else: :not_scanned
+  end
+
+  defp spawns_traced(collector, count \\ 0) do
+    receive do
+      {:trace, ^collector, :spawn, _pid, _mfa} -> spawns_traced(collector, count + 1)
+      {:trace, ^collector, _event, _detail} -> spawns_traced(collector, count)
+      {:trace, ^collector, _event, _detail, _extra} -> spawns_traced(collector, count)
+    after
+      0 -> count
+    end
   end
 
   # One stored shape for the collector to restore.

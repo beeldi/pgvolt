@@ -1,0 +1,82 @@
+[doc A clean journal checkpoint preserves a shape and its resume offset across a restart]
+
+[include _macros.luxinc]
+[global pg_container_name=clean-journal-restart__pg]
+[global flags=ELECTRIC_ACK_AFTER_JOURNAL=true ELECTRIC_CLEAN_RESTART=true DO_NOT_START_CONN_MAN_PING=1]
+
+[invoke setup_pg]
+[invoke start_psql]
+[shell psql]
+  !CREATE TABLE items (id INT PRIMARY KEY, val TEXT);
+  ??CREATE TABLE
+
+[invoke setup_electric_with_env "$flags"]
+[shell electric]
+  ??[notice] Starting replication from postgres
+
+[shell client]
+  [invoke shape_get_snapshot items]
+  ??HTTP/1.1 200 OK
+  ?electric-handle: ([\d-]+)
+  [global handle=$1]
+  ?electric-offset: ([\w\d_]+)
+  [global offset=$1]
+  ??"control":"snapshot-end"
+
+# A live response can read buffered rows. Observe the consumer flush for this write.
+[shell electric]
+  !client = GenServer.whereis(Electric.Postgres.ReplicationClient.name("single_stack"))
+  !1 = :erlang.trace(client, true, [:receive]); IO.puts("tracking #{inspect(client)}")
+  ??tracking #PID<
+
+[shell psql]
+  !INSERT INTO items VALUES (1, 'before-stop');
+  ??INSERT 0 1
+
+[shell client]
+  [invoke shape_get_live items $handle $offset]
+  ??HTTP/1.1 200 OK
+  ??electric-handle: $handle
+  ?electric-offset: ([0-9]+)_0
+  [global last_lsn=$1]
+  [global next_offset=${last_lsn}_0]
+  ??"val":"before-stop"
+
+[shell electric]
+  !receive do \
+    {:trace, ^client, :receive, {:journal_consumer_boundary, lsn}} when lsn >= $last_lsn -> IO.puts("durable through #{lsn}") \
+    after 5000 -> raise "missing consumer flush" end
+  ?durable through [0-9]+
+  !1 = :erlang.trace(client, false, [:receive])
+  !alias Electric.Replication.TxnJournal
+  !base = Electric.ShapeCache.Storage.opt_for_stack("single_stack", :base_path)
+  !:ok = Application.stop(:electric)
+  !wal = TxnJournal.coverage_record(base).reclaimed
+  !true = is_integer(wal) and wal >= $last_lsn and TxnJournal.checkpoint?(base, TxnJournal.list_generations(base), wal); \
+    IO.puts("verified checkpoint #{wal}")
+  ?verified checkpoint [0-9]+
+
+[invoke stop_electric]
+[invoke setup_electric_with_env "$flags"]
+[shell electric]
+  ??[notice] Starting replication from postgres
+
+[shell client]
+  [invoke shape_get items $handle $offset]
+  ??HTTP/1.1 200 OK
+  ??electric-handle: $handle
+  ??electric-offset: $next_offset
+  ??"val":"before-stop"
+
+[shell psql]
+  !INSERT INTO items VALUES (2, 'after-start');
+  ??INSERT 0 1
+
+[shell client]
+  [invoke shape_get_live items $handle $next_offset]
+  ??HTTP/1.1 200 OK
+  ??electric-handle: $handle
+  ??"val":"after-start"
+
+[cleanup]
+  [invoke teardown]

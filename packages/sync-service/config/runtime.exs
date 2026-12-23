@@ -306,6 +306,15 @@ config :electric,
   worker_prepare: env!("ELECTRIC_WORKER_PREPARE", :boolean, nil),
   shared_fragment_blocks: env!("ELECTRIC_SHARED_FRAGMENT_BLOCKS", :boolean, nil),
   ack_after_journal: env!("ELECTRIC_ACK_AFTER_JOURNAL", :boolean, nil),
+  journal_backlog_max_bytes:
+    env!("ELECTRIC_JOURNAL_BACKLOG_MAX_BYTES", &Electric.Config.parse_non_negative_limit!/1, nil),
+  multiplex_deadline_batch_size:
+    env!(
+      "ELECTRIC_MULTIPLEX_DEADLINE_BATCH_SIZE",
+      &Electric.Config.parse_non_negative_limit!/1,
+      nil
+    ),
+  clean_restart: env!("ELECTRIC_CLEAN_RESTART", :boolean, nil),
   keep_shapes_on_promotion: env!("ELECTRIC_KEEP_SHAPES_ON_PROMOTION", :boolean, nil),
   ingest_priority_high: env!("ELECTRIC_INGEST_PRIORITY_HIGH", :boolean, nil),
   filter_routing_memo: env!("ELECTRIC_FILTER_ROUTING_MEMO", :boolean, nil),
@@ -344,6 +353,12 @@ config :electric,
     env!("ELECTRIC_SUBQUERY_BUFFER_MAX_TRANSACTIONS", :integer, nil),
   subset_max_rows:
     env!("ELECTRIC_SUBSET_MAX_ROWS", &Electric.Config.parse_subset_max_rows!/1, nil),
+  subset_stream_hold_ms:
+    env!(
+      "ELECTRIC_SUBSET_STREAM_HOLD_TIME",
+      &Electric.Config.parse_subset_stream_hold_time!/1,
+      nil
+    ),
   max_shape_request_body_bytes:
     env!(
       "ELECTRIC_MAX_SHAPE_REQUEST_BODY_BYTES",
@@ -351,6 +366,10 @@ config :electric,
       nil
     ),
   txn_buffer_max_changes: env!("ELECTRIC_TXN_BUFFER_MAX_CHANGES", :integer, nil),
+  shape_log_max_bytes:
+    env!("ELECTRIC_SHAPE_LOG_MAX_BYTES", &Electric.Config.parse_shape_log_max_bytes!/1, nil),
+  shape_log_bound_mode:
+    env!("ELECTRIC_SHAPE_LOG_BOUND_MODE", &Electric.Config.parse_shape_log_bound_mode!/1, nil),
   shape_hibernate_after: shape_hibernate_after,
   shape_enable_suspend?: shape_enable_suspend?,
   shape_suspend_after: shape_suspend_after,
@@ -523,6 +542,11 @@ if Electric.telemetry_enabled?() do
     #
     # We don't want any of that unless OpenTelemetry export is explicitly enabled.
     config :opentelemetry, processors: []
+
+    # Without a processor the SDK still samples and records every span, with all its attributes,
+    # and then drops it. Disabled, it still reads and passes on the trace context of a request.
+    # The test suite reads recorded spans back.
+    if config_env() != :test, do: config(:opentelemetry, sdk_disabled: true)
   end
 end
 

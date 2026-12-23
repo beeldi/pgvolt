@@ -82,9 +82,9 @@ The name in brackets is the one a changeset uses. Before editing `packages/sync-
 ## Security
 
 - Until its fix is released, a vulnerability is described only in a private security advisory, never in
-  a public issue, PR, changeset or comment. Reports follow `SECURITY.md`: a flaw in stock upstream
-  behaviour is reported upstream too, as soon as it reaches us, and its fix here does not wait for
-  upstream's answer or embargo.
+  a public issue, PR, changeset or comment. Reports follow `SECURITY.md`: the fix for a flaw in stock
+  upstream behaviour does not wait for upstream, and an agent reports nothing upstream unless the
+  maintainer asks.
 - Secrets never enter code, fixtures, logs or PR bodies. The `.env.dev` and `.env.test` files hold local
   development values only.
 - Workflows run on `GITHUB_TOKEN` alone and pin third-party actions by commit SHA. A workflow that needs

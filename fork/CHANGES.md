@@ -19,12 +19,12 @@ additions and performance switches are opt-in and off by default.
 | Category                            |                               Count | Summary                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ----------------------------------- | ----------------------------------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Security & hardening**            |                25+ fixes & defaults | Authentication and config validation, TLS `verify-ca`/`verify-full`, strict request-parameter and cache-key isolation, credential redaction, SHA-256 handle digests, query/response/memory bounds, compaction isolation, and least-privilege container/network defaults (see [Before you switch](#before-you-switch), [Access and exposure](#access-and-exposure), and [SECURITY.md](../SECURITY.md)).                                                                                                    |
-| **Fixes & improvements**            |                                 159 | Itemized under [Fixes and improvements](#fixes-and-improvements): `24` where-clause and subquery parity, `26` storage and compaction durability, `33` replication and restart recovery, `14` shape catalog, `15` change routing, `8` HTTP API, `5` logging/telemetry, `2` release image, `24` TypeScript client, `8` Elixir client.                                                                                                                                                                       |
+| **Fixes & improvements**            |                                 174 | Itemized under [Fixes and improvements](#fixes-and-improvements): `28` where-clause and subquery parity, `28` storage and compaction durability, `37` replication and restart recovery, `14` shape catalog, `16` change routing, `11` HTTP API, `5` logging/telemetry, `2` release image, `25` TypeScript client, `8` Elixir client.                                                                                                                                                                      |
 | **Default behaviour differences**   |                                  47 | Always-on changes documented under [Default behaviour that differs from upstream](#default-behaviour-that-differs-from-upstream), plus `17` migration notes (`12` upstream-to-fork, `5` fork-to-upstream) under [Before you switch](#before-you-switch).                                                                                                                                                                                                                                                  |
-| **Performance & scale**             |             Always-on + 10 switches | Always-on speedups preventing WAL stalls, boot OOMs, and deploy hangs (`23.3 ms` to `6.0 µs` multi-tenant filter routing, `4.2 s` to `17 ms` wide fan-out, `489.3 MB` to `2.9 MB` boot fold RAM, `4x` smaller compressed catalog, `>10x` cold-cache open, `>3x` parallel restore, `14 min` to `1.1 s` graceful shutdown), plus `10` opt-in high-scale and failover switches (`6-8x` faster write-storm WAL catch-up, zero-resync replica promotion; see [Performance and scale](#performance-and-scale)). |
-| **New configuration options**       |                                  31 | New `ELECTRIC_*` options added in `runtime.exs` and documented in [fork/docs/sync/api/config.md](docs/sync/api/config.md) (`10` opt-in switches, `1` arena-reclaim threshold, and `20` operational, resilience, and security options), alongside newly documented `ELECTRIC_LIVE_DASHBOARD_PORT` and changed default `RELEASE_DISTRIBUTION=none`.                                                                                                                                                         |
-| **Experimental HTTP API additions** |                                   8 | Opt-in endpoints and parameters documented in [packages/sync-service/README.md](../packages/sync-service/README.md): subset snapshot row cap, full transaction provenance, live-request multiplexing, locale-projected columns, covered LSN wait, shape generation reclaim, read-only health probes (`/v1/health?require=read_only`), and stateless request-body shape requests (`POST /v1/shape` behind `post_shape_requests`).                                                                          |
-| **Verification added**              | 172 test files, formal verification | `160` test files (plus `1` fixture module) in `sync-service`, `8` in `typescript-client`, `2` in `elixir-client`, `1` in `electric-telemetry`, `1` Lux suite in `integration-tests`, plus TLC-checked TLA+ formal verification (`ReplicationFlush.tla`, `SubqueryMoves.tla`) under [fork/tla](tla/README.md).                                                                                                                                                                                             |
+| **Performance & scale**             |             Always-on + 13 switches | Always-on speedups preventing WAL stalls, boot OOMs, and deploy hangs (`23.3 ms` to `6.0 µs` multi-tenant filter routing, `4.2 s` to `17 ms` wide fan-out, `489.3 MB` to `2.9 MB` boot fold RAM, `4x` smaller compressed catalog, `>10x` cold-cache open, `>3x` parallel restore, `14 min` to `1.1 s` graceful shutdown), plus `13` opt-in high-scale and failover switches (`6-8x` faster write-storm WAL catch-up, zero-resync replica promotion; see [Performance and scale](#performance-and-scale)). |
+| **New configuration options**       |                                  37 | New `ELECTRIC_*` options added in `runtime.exs` and documented in [fork/docs/sync/api/config.md](docs/sync/api/config.md) (`13` opt-in switches, `1` arena-reclaim threshold, and `23` operational, resilience, and security options), alongside newly documented `ELECTRIC_LIVE_DASHBOARD_PORT` and changed default `RELEASE_DISTRIBUTION=none`.                                                                                                                                                         |
+| **Experimental HTTP API additions** |                                   9 | Opt-in endpoints and parameters documented in [packages/sync-service/README.md](../packages/sync-service/README.md): subset snapshot row cap, full transaction provenance, live-request multiplexing, locale-projected columns, covered LSN wait, shape generation reclaim, read-only health probes (`/v1/health?require=read_only`), initial snapshot log heads, and stateless request-body shape requests (`POST /v1/shape` behind `post_shape_requests`).                                              |
+| **Verification added**              | 175 test files, formal verification | `162` test files (plus `1` fixture module) in `sync-service`, `8` in `typescript-client`, `2` in `elixir-client`, `1` in `electric-telemetry`, `2` Lux suites in `integration-tests`, plus TLC-checked TLA+ formal verification (`ReplicationFlush.tla`, `SubqueryMoves.tla`) under [fork/tla](tla/README.md).                                                                                                                                                                                            |
 
 ## Performance and scale
 
@@ -78,10 +78,16 @@ Always-on improvements require no configuration; opt-in switches are off by defa
   generations once (`114x` to `1,367x` faster across `50` to `1,600` generations); and graceful
   shutdown answers parked long-polls and SSE streams immediately instead of waiting out acceptor
   timeouts.
+- **Less CPU per request and per transaction:** Rows go from storage to a JSON response in the runs
+  the files already hold, a snapshot still being written included, instead of one step per row; a
+  log line is stored for live readers once instead of again at every commit until the next flush;
+  and without `ELECTRIC_OTLP_ENDPOINT` the tracing SDK is off, so spans nothing exports are no
+  longer recorded. On synthetic data, an up-to-date poll, a 10 MB snapshot page and eight clients
+  loading a new 96 MB shape each take 35% to 45% less CPU.
 
 ### Opt-in performance & failover switches
 
-All `10` switches default to off and are exercised off and on in CI:
+All `13` switches default to off and are exercised off and on in CI:
 
 - **Shared fan-out pipeline:** `ELECTRIC_SHARED_CONVERSION` (convert inserts/deletes once per
   fan-out class), `ELECTRIC_SHARED_PAYLOAD_ARENA` (write shared payloads once to a checksummed
@@ -97,6 +103,11 @@ All `10` switches default to off and are exercised off and on in CI:
   generations across Postgres replica promotions and failovers).
   `ELECTRIC_REPLICATION_SLOT_FAILOVER` makes the replication slot one that PostgreSQL 17 and
   later copies to its standbys, so it is still there after the promotion.
+- **Journal pressure and recovery:** `ELECTRIC_JOURNAL_BACKLOG_MAX_BYTES` pauses intake
+  when queued frames reach the byte threshold. `ELECTRIC_CLEAN_RESTART` lets a drained
+  journal record a durable boundary for the next boot. Both require journal mode.
+- **Multiplexing:** `ELECTRIC_MULTIPLEX_DEADLINE_BATCH_SIZE` limits how many watch timeouts
+  one WebSocket callback handles before checking for other messages.
 
 ## Before you switch
 
@@ -162,20 +173,34 @@ From this fork back to upstream:
 - The secret is compared in constant time, is accepted in an `authorization: Bearer <secret>`
   header on `/v1/shape` and its subpaths (taking precedence over `?secret=` and `?api_secret=`),
   and also guards the fork's `/v1/shape/multiplex`.
+- Each route of `Electric.Plug.Router` declares whether it is public, a shape route or an admin
+  route, and the secret check reads that instead of the matched path. The check holds when
+  another `Plug.Router` forwards to the router under a prefix, and a route that declares nothing
+  needs the secret.
 - The database connection accepts `sslmode=verify-ca` and `verify-full`, and logs every fallback
   to an unencrypted connection.
+- The client address that traces and telemetry record is read from the `Forwarded`,
+  `X-Forwarded-For`, `X-Client-IP` and `X-Real-IP` headers only when there are at most 8 of them
+  holding at most 1 KB together. Otherwise it stays the address of the connection's peer.
 - Responses carry
   `Vary: origin, authorization, cookie, x-api-key, x-auth-token, x-electric-secret, electric-secret`,
   so a shared cache keeps apart the responses of principals that authenticate in a header.
 - Traces export only allowlisted request headers and query parameters, with credentials
   redacted. Error reports and process labels scrub credentials from the request URL.
+- Sentry error reports carry only listed logger metadata keys instead of all of them, and redact
+  credentials in the request's query string, parameters and URL headers. The router options hold
+  the API secret as a function that returns it.
 - A shape handle is validated against a SHA-256 digest of the shape's definition instead of a
   27-bit hash.
 - A where clause with more than 1,000 expression positions is refused, and the limit on
   disjuncts is checked while they are built rather than after.
-- A where clause nested more than 100 levels deep is refused.
+- A where clause nested more than 100 levels deep is refused. A where clause, or a subset
+  `order_by`, whose tokens could nest far deeper is refused before the SQL parser reads it,
+  so the parser never recurses past what a scheduler thread's default stack holds.
 - `@>`, `<@` and `&&` against an array of more than 256 elements are evaluated per shape
   instead of indexed, whereas indexing them would cost quadratic time.
+- A where clause is refused when its evaluation tree would hold more than 150,000 terms, counting
+  again each operand that `IN`, `BETWEEN SYMMETRIC` and `IS DISTINCT FROM` repeat.
 
 ### Where clauses
 
@@ -187,6 +212,11 @@ From this fork back to upstream:
   among them, are refused with an explicit error.
 - Text ordering in new shape filters requires a byte-order collation. Add `COLLATE "C"` to a
   column that uses locale ordering.
+- Text equality, `IN` lists, `LIKE`, array containment and `IN (SELECT ...)` in new shape
+  filters are refused over a column with a nondeterministic collation, on either side of a
+  subquery. Postgres compares such values under the collation and Electric compares bytes, so a
+  case variant of an excluded or removed value reached or stayed with the client. Add
+  `COLLATE "C"` to the column to compare bytes.
 - A cast with a type modifier, such as `varchar(2)`, `timestamp(0)` or `interval '...' day`, is
   refused. Electric would compare the value before Postgres rounds or cuts it. A precision of 6
   on a time or a timestamp changes no value and is accepted.
@@ -194,17 +224,24 @@ From this fork back to upstream:
   `.5`, `1.`, digit separators and radix prefixes. Integers are typed int4, int8 or numeric as
   Postgres types them. Upstream answered some of these with a 500.
 - New shape filters return HTTP 400 for numeric literals with more than 15 significant digits and
-  implicit conversions of bigint literals outside the exact float64 integer range (±2^53). In the
-  normal double range, a `numeric` row value with up to 15 significant digits compares exactly
-  against an accepted numeric literal. Longer row values round to the nearest double as upstream
-  does, so they can compare equal to a literal that differs past the 15th digit. Numeric arithmetic
-  still uses binary floating point and can differ from Postgres decimal arithmetic.
+  for bigint constants outside the exact float64 integer range (±2^53) that reach a numeric or
+  floating point comparison, whether written as a literal, as arithmetic on literals or with a
+  cast. In the normal double range, a `numeric` row value with up to 15 significant digits
+  compares exactly against an accepted numeric literal. Longer row values round to the nearest
+  double as upstream does, so they can compare equal to a literal that differs past the 15th
+  digit. Numeric arithmetic still uses binary floating point and can differ from Postgres decimal
+  arithmetic.
 - More literal forms are accepted with their Postgres meaning: boolean spellings such as `'yes'`
   and `'1'`, numbers padded with whitespace, `'12:30'::time`, day-time intervals such as
   `'04:05:06'`, `ago`, and `<` and `>` between intervals.
 - The connections that run snapshots and move-in queries set `standard_conforming_strings = on`,
   and generated SQL writes a string constant that holds a backslash as `E'...'`. Neither depends
   on the database's setting any more.
+- A `LIKE` or `ILIKE` pattern part that has to be retried at a great many offsets of the text
+  stops after a step budget of the text's size plus one million. Such a part mixes literals with
+  `_`, or for `ILIKE` holds a non-ASCII letter. The row then counts as one Electric cannot
+  evaluate, and a where clause that compares two constants this way is refused. Postgres matches
+  it, in time proportional to the text times the pattern.
 
 ### HTTP API
 
@@ -228,6 +265,12 @@ From this fork back to upstream:
 - A shape response whose client accepts no data for `ELECTRIC_STALLED_SERVE_TIMEOUT` (60 seconds)
   is terminated, and the client resumes from its last offset. Upstream keeps it open for as long
   as the connection lives.
+- A snapshot writes `inet` columns and columns of a domain type as logical replication sends
+  them: a host address without its `/32` or `/128` mask, a domain over `boolean` as `t`/`f`, and a
+  domain over `char(n)` with its padding. Upstream's snapshot used their text cast, so such a
+  column in the primary key, or any such column in a table without one, gave a row one key in the
+  snapshot and another in later changes, and a deleted or moved-out row stayed in the shape.
+  Shapes created before this release keep their keys until they are recreated.
 
 ### Storage and shapes
 
@@ -348,7 +391,13 @@ dropped from one that includes it.
   unquoted element holding a `"` is refused as Postgres refuses it.
 - An array with fewer subscripts than dimensions returns NULL.
 - `'12:30 PM'::time` is 12:30, not 00:30, and `'12:30 AM'` is 00:30.
+- `^` computes in double precision, as Postgres does for integer and floating point operands. A
+  power past the double range is an error, and an integer power a double holds stays exact.
+  Upstream kept an integer power exact at any size.
 - Intervals compare by their total span, so `'1 day' = '24 hours'`.
+- Interval text is read with whitespace runs collapsed, so a long run costs linear time, and text
+  longer than 1024 bytes once collapsed is refused, as Postgres refuses any interval past 256 bytes
+  of fields.
 - An array's element type no longer depends on the order of its elements.
 - `bool::text` gives `true` and `false`, and `upper` and `lower` map case per code point.
 - An array whose lower bounds are not 1, which Postgres writes as `[0:1]={...}` after an
@@ -391,6 +440,12 @@ dropped from one that includes it.
   the subquery's stored log is read back, after a nested move-in or at startup. The stored update
   holds only the primary key and the changed columns, so the read raised, and the subquery's shape
   and every shape depending on it were removed and their clients refetched.
+- Rows of one length are compared as Postgres compares them: `("firmId", id) > ($1, $2)`, and the
+  same with `=`, `<>`, `<`, `<=`, `>=`, `IN` and `BETWEEN`. Such a where clause was refused, and failed
+  with `500` when it held a literal.
+- `(a, b) IS NULL` is true when every field is null, and `IS NOT NULL` when none is. A live change
+  never matched the first and always matched the second. A shape created before this change keeps
+  the old answer until it is recreated.
 
 ### Routing changes to shapes
 
@@ -403,6 +458,8 @@ dropped from one that includes it.
   nodes of copies is not made. Splits made one inside another, as each term of a long `AND`
   chain ending in an `IN` list makes, count only their own copies. Deciding on a split analyses
   each part of the clause once, however it nests.
+- `col && C` with a multidimensional constant `C` routes a change whose array shares any one
+  element of `C`, as Postgres admits it, instead of only arrays holding every element of a row.
 - Index keys have one canonical form: numbers compare by value, and timestamps by a fixed
   precision.
 - `@>` routes rows whose matching elements sit in nested arrays.
@@ -433,7 +490,8 @@ dropped from one that includes it.
 - A changed column starts the shapes over whether or not the stream had described the table before,
   and on a partitioned table too. Upstream compares a table with its previous relation message only:
   a change made before the first one goes unnoticed, and a partitioned table never gets one. A new
-  collation or place in the primary key counts as a change too, though no relation message shows it.
+  collation, place in the primary key or source of a generated column counts as a change too, though
+  no relation message shows it.
 - A shape on a table whose partitions are partitioned in turn receives the changes written to them.
   Upstream maps a partition to its direct parent only, so such a shape keeps its initial rows.
 
@@ -446,9 +504,19 @@ dropped from one that includes it.
   alongside the log before advancing the durable claim, uses raw buffered and delayed-write I/O
   with 64 KiB tail reads during compaction, and reads finalized snapshot chunks in 64 KiB blocks
   instead of line by line.
+- `ELECTRIC_SHAPE_LOG_MAX_BYTES` bounds the bytes of log a shape holds. Past it the shape is
+  reported, and removed with `ELECTRIC_SHAPE_LOG_BOUND_MODE=enforce`, so its clients load a fresh
+  snapshot instead of replaying the whole log. Upstream lets a shape's log grow without a limit.
+- Reading one large row costs time linear in its size: the snapshot reader splits each block it
+  reads once, and the log readers size the next read to reach the end of the entry, its key
+  included.
 - With `ELECTRIC_SHARED_PAYLOAD_ARENA` on, the payload arena rolls generations at 64 MiB, reclaims
   closed unreferenced generations online once consumers advance past them, and resolves consecutive
-  same-generation references with vectored `:file.pread/2` calls.
+  same-generation references with vectored `:file.pread/2` calls. A scan of the shape logs runs
+  once generations it has not yet found referenced reach `ELECTRIC_PAYLOAD_ARENA_RECLAIM_MIN_BYTES`,
+  at boot too, and rescans the ones it found referenced at most once an hour. A response still
+  reading a log that compaction has since replaced fails, and the client retries, instead of
+  discarding the shape when the generation it needs has been reclaimed.
 - A read error while streaming a log raises instead of ending the stream early, so indexes and
   compactions are no longer built from a truncated log.
 - Damage found while serving a read, a log shorter than its index, and a snapshot chunk that
@@ -537,6 +605,10 @@ dropped from one that includes it.
 - The database URL can name a Unix socket: `postgresql://user@/db?host=/var/run/postgresql`.
 - Database options shared by the replication connection and the pools are tried once at start-up.
 - While an open transaction holds up the creation of the replication slot, the log names it.
+- A connection closed during snapshot setup can retry. Once the snapshot starts publishing,
+  a disconnect fails that attempt so a retry cannot append a second copy to the same writer.
+- When a snapshot writer exits unexpectedly, the consumer releases waiting readers and
+  discards the incomplete snapshot.
 - With `ELECTRIC_ACK_AFTER_JOURNAL` on, consecutive commits delivered in one replication copy
   batch share a single journal write, `datasync`, and slot acknowledgement without rolling past
   trailing uncommitted frames. Sealed journal generations write a checksummed `.meta` sidecar so
@@ -564,7 +636,9 @@ dropped from one that includes it.
 - A recreated replication slot purges old shapes even if the stack restarts before it can record
   the purge in the timeline. Opening an existing slot leaves no new purge intent. Instances
   waiting for the lock can serve stored shapes read-only during a provisional slot creation.
-  A timeline record that cannot be read also triggers a purge.
+  A timeline record that cannot be read also triggers a purge. The instance that recreates the
+  slot stops serving the old shapes as it records their purge, instead of serving them read-only
+  until its snapshot pool connects.
 - A stack asked to drop its replication slot on stop waits for the replication backend to end
   first, on PostgreSQL 14 and later. Postgres refuses to drop a slot that is still in use, so the
   slot could stay behind and hold back WAL removal.
@@ -635,12 +709,17 @@ dropped from one that includes it.
 - A `Begin` inside an open transaction is refused, and unsupported messages are skipped.
 - A shape counts as caught up once its flush reaches the change sent to it, which ended false
   stall removals.
+- The position confirmed to Postgres waits until every shape a transaction reached has flushed it.
+  A flush from a later commit, delivered ahead of an earlier one by another router shard, or the
+  first half of a key change ending a transaction, no longer moves it past rows not yet on disk.
 - The replication client logs an error every five minutes while it has been paused longer than
   its retry budget, a state Postgres cannot detect because keepalives continue.
 - While the log collector is down, the retry log leaves out the transaction's rows and is
   written at most once a second.
 - A snapshot or move-in query that dies in any way reports the failure to its shape, which used
   to wait until it timed out.
+- A move-in query that cannot get a snapshot connection in time is retried with backoff, up to
+  ten attempts, instead of removing its shape and every shape built on it.
 - Requests that reach a shape before it has started are answered once it starts.
 - A status wait always answers, even when the status monitor is not running or stops.
 - Waiters answered by the relation tracker are no longer kept in memory.
@@ -649,6 +728,9 @@ dropped from one that includes it.
 
 - A where clause holding `%{...}` in a quoted identifier, and `params` given as an object or
   array, get `400` instead of `500`.
+- A subset response streams from its snapshot transaction for at most
+  `ELECTRIC_SUBSET_STREAM_HOLD_TIME`, 5 seconds by default. A client still reading after that gets
+  the rest from memory, and the connection returns to the snapshot pool.
 - A request with two `Origin` headers gets `*` instead of crashing.
 - The `columns` parameter is split in linear time.
 - Opt-in `ELECTRIC_LISTEN_ADDRESS` binds the API to one IP address.
@@ -656,10 +738,15 @@ dropped from one that includes it.
 - With a long-poll timeout under one second, the live cursor still moves past the client's.
 - A live request that reads nothing after its offset, though the shape has a later one, wakes on the
   next change. A wake that brings the client nothing does not start the long-poll timeout again.
+- A held `wait_for_lsn` request wakes only for a position that covers it, so held requests no
+  longer add work to the fan-out of every commit.
 - Encoded `electric-schema` JSON headers are cached in `EtsInspector` with generation-based
   invalidation, SSE responses batch writes and clean up lifecycle timers, subset responses stream,
   admission control sheds overload faster, and HTTP/1 trace context does not leak across reused
   connections.
+- A subset's `order_by` accepts a collation, as in `name COLLATE "de-x-icu" DESC`. One that
+  Postgres refuses gets a `400`, and so does a schema before its name, other than `pg_catalog`. In
+  a where clause, `COLLATE` on a type without collations is a `400` too.
 
 ### Logging and telemetry
 
@@ -681,7 +768,8 @@ dropped from one that includes it.
   runner) are pinned by digest, targeting Erlang/OTP 29.2 and Elixir 1.20.5 without `curl`,
   `apt`, `dpkg`, or `perl`.
 - Scheduler threads get a 32 MB stack (`+sss 4096` in `rel/vm.args.eex`), which the SQL parser
-  needs for the most deeply nested where clause its input limit admits.
+  would need for the most deeply nested where clause its input limit admits. Such a clause is
+  refused before it is parsed; the larger stack stays as a margin.
 
 ### TypeScript client
 
@@ -724,6 +812,7 @@ dropped from one that includes it.
 - In a browser, `url` can be relative, such as `/api/shape`. It is resolved once, against the
   address of the page or worker, so a later navigation does not move the stream.
 - An editor completes the names of the built-in Postgres types in the `parser` option.
+- A subset's `orderByExpr` takes a `collate` for each column.
 
 ### Elixir client
 

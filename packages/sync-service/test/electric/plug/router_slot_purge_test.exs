@@ -98,6 +98,42 @@ defmodule Electric.Plug.RouterSlotPurgeTest do
     assert Jason.decode!(health) == %{"status" => "starting"}
   end
 
+  test "stops serving the stored snapshot as the lock holder creates a new slot",
+       %{db_conn: db, stack_id: stack_id, router_opts: opts} = ctx do
+    Postgrex.query!(db, "SELECT pg_drop_replication_slot($1)", [ctx.slot_name])
+    take_lock(ctx)
+    parent = self()
+
+    Repatch.patch(StatusMonitor, :owe_new_slot_purge, [mode: :shared], fn id, owed? ->
+      if owed? and Process.put(:slot_purge_held, true) == nil do
+        send(parent, {:slot_purge_held, self()})
+
+        receive do
+          :release -> :ok
+        end
+      end
+
+      Repatch.real(StatusMonitor.owe_new_slot_purge(id, owed?))
+    end)
+
+    start_waiting_stack(ctx)
+    Repatch.allow(parent, Electric.Connection.Manager.name(stack_id))
+    assert true == scalar(db, "SELECT pg_advisory_unlock(hashtext($1))", [ctx.slot_name])
+    assert_receive {:slot_purge_held, manager}
+
+    assert %{status: 503} = Router.call(conn("GET", @snapshot_path), opts)
+
+    assert %{status: 202} = Router.call(conn("GET", "/v1/health?require=read_only"), opts)
+
+    send(manager, :release)
+    :ok = wait_until_active(stack_id)
+
+    [handle] = Plug.Conn.get_resp_header(ctx.snapshot, "electric-handle")
+    [offset] = Plug.Conn.get_resp_header(ctx.snapshot, "electric-offset")
+    path = "/v1/shape?table=items&handle=#{handle}&offset=#{offset}"
+    assert Router.call(conn("GET", path), opts).status == 409
+  end
+
   # The check reads the status the monitor last stored, which can be older than the lock: the
   # monitor handles the cast of the lock after the manager has refreshed the metadata. A close
   # handled after the lock outlasted the reopen of the manager that took it.

@@ -39,7 +39,7 @@ defmodule Electric.StatusMonitor do
 
     :ets.new(ets_table(stack_id), [:named_table, :protected, read_concurrency: true])
 
-    {:ok, %{stack_id: stack_id, waiters: MapSet.new()}}
+    {:ok, %{stack_id: stack_id, waiters: MapSet.new(), checkpoint_owner: nil}}
   end
 
   @doc """
@@ -129,15 +129,20 @@ defmodule Electric.StatusMonitor do
     :exit, {:noproc, _} -> :ok
   end
 
-  def prepare_journal_serving(stack_id, replay_pending?) do
-    GenServer.call(name(stack_id), {:prepare_journal_serving, replay_pending?})
+  def prepare_journal_serving(stack_id, replay_pending?, checkpoint? \\ false) do
+    GenServer.call(name(stack_id), {:prepare_journal_serving, replay_pending?, checkpoint?})
   catch
     :exit, {:noproc, _} -> :ok
   end
 
+  def confirm_journal_checkpoint(stack_id, replication_client) do
+    GenServer.call(name(stack_id), {:confirm_journal_checkpoint, replication_client})
+  end
+
   @doc """
   `:pending` from the moment the slot is about to seed the processed LSN over a journal until its
-  replay has reached the shapes, then `:settled`. `nil` until a connection under the lock first
+  replay has reached the shapes or the manager confirms a clean checkpoint, then `:settled`.
+  `nil` until a connection under the lock first
   prepares journal serving, which a stack without a journal never does; a leftover journal
   reclaimed with the switch off leaves it `:settled`.
   """
@@ -513,20 +518,29 @@ defmodule Electric.StatusMonitor do
     table = ets_table(state.stack_id)
     :ets.insert(table, {@journal_replay_key, :pending})
     :ets.delete(table, :shape_log_collector_ready)
-    {:reply, :ok, state}
+    {:reply, :ok, %{state | checkpoint_owner: nil}}
   end
 
-  def handle_call({:prepare_journal_serving, replay_pending?}, _from, state) do
+  def handle_call({:prepare_journal_serving, replay_pending?, checkpoint?}, {client, _}, state) do
     table = ets_table(state.stack_id)
 
     # On reconnect the manager can keep a running collector that has already replayed the journal.
     if replay_pending? and not condition_met?(table, :shape_log_collector_ready) do
       :ets.insert(table, {@journal_replay_key, :pending})
+      {:reply, :ok, %{state | checkpoint_owner: if(checkpoint?, do: client)}}
     else
       :ets.insert_new(table, {@journal_replay_key, :settled})
+      {:reply, :ok, %{state | checkpoint_owner: nil}}
     end
+  end
 
-    {:reply, :ok, state}
+  def handle_call({:confirm_journal_checkpoint, client}, _from, state) do
+    if is_pid(client) and client == state.checkpoint_owner do
+      :ets.insert(ets_table(state.stack_id), {@journal_replay_key, :settled})
+      {:reply, :ok, maybe_reply_to_waiters(%{state | checkpoint_owner: nil})}
+    else
+      {:reply, :ok, state}
+    end
   end
 
   def handle_call({:close_shape_metadata, reason}, _from, state) do
@@ -697,5 +711,7 @@ defmodule Electric.StatusMonitor do
     Electric.ProcessRegistry.name(stack_id, __MODULE__)
   end
 
-  defp ets_table(stack_id), do: :"#{inspect(__MODULE__)}:#{stack_id}"
+  @ets_table_prefix "#{inspect(__MODULE__)}:"
+
+  defp ets_table(stack_id), do: :"#{@ets_table_prefix}#{stack_id}"
 end

@@ -24,6 +24,7 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
       :deadline_timer_token,
       :source_opts,
       :status_timer_ref,
+      deadline_batch_size: 0,
       deadlines: :gb_trees.empty(),
       handles: %{},
       refs: %{},
@@ -37,11 +38,13 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
 
   @impl WebSock
   def init(opts) do
+    api = fetch_opt!(opts, :api)
     source = Access.get(opts, :multiplex_source, Source)
 
     state = %State{
-      api: fetch_opt!(opts, :api),
+      api: api,
       availability_guard: Access.get(opts, :availability_guard),
+      deadline_batch_size: resolve_deadline_batch_size(opts, api),
       resolve_shape?:
         Code.ensure_loaded?(source) and function_exported?(source, :resolve_shape, 5),
       source: source,
@@ -89,7 +92,12 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
     }
 
     if available?(state) do
-      {expired, state} = pop_expired(state, monotonic_ms(), [])
+      limit =
+        if state.deadline_batch_size == 0,
+          do: map_size(state.watches),
+          else: state.deadline_batch_size
+
+      {expired, state} = pop_expired(state, monotonic_ms(), limit, [])
 
       frames =
         Enum.map(expired, fn watch ->
@@ -443,7 +451,9 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
     end
   end
 
-  defp pop_expired(state, now, acc) do
+  defp pop_expired(state, _now, 0, acc), do: {Enum.reverse(acc), state}
+
+  defp pop_expired(state, now, remaining, acc) do
     if :gb_trees.is_empty(state.deadlines) do
       {Enum.reverse(acc), state}
     else
@@ -452,7 +462,7 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
       if deadline <= now do
         watch = Map.fetch!(state.watches, id)
         state = remove_watch(state, id)
-        pop_expired(state, now, [watch | acc])
+        pop_expired(state, now, remaining - 1, [watch | acc])
       else
         {Enum.reverse(acc), state}
       end
@@ -486,7 +496,16 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
         cancel_timer(state.deadline_timer_ref)
         token = make_ref()
         delay = max(0, next_deadline - monotonic_ms())
-        timer_ref = Process.send_after(self(), {:multiplex_deadline, token}, delay)
+
+        # Yield to queued changes and cancellations without a timer tick per batch.
+        # If they move the deadline, the token invalidates this continuation.
+        timer_ref =
+          if delay == 0 and state.deadline_batch_size > 0 do
+            send(self(), {:multiplex_deadline, token})
+            nil
+          else
+            Process.send_after(self(), {:multiplex_deadline, token}, delay)
+          end
 
         %{
           state
@@ -496,6 +515,32 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocket do
         }
     end
   end
+
+  defp resolve_deadline_batch_size(opts, api) do
+    case Access.fetch(opts, :multiplex_deadline_batch_size) do
+      {:ok, batch_size} when not is_nil(batch_size) ->
+        normalize_deadline_batch_size(batch_size)
+
+      _ ->
+        lookup_deadline_batch_size(Map.get(api, :stack_id))
+    end
+  end
+
+  defp lookup_deadline_batch_size(nil), do: 0
+
+  defp lookup_deadline_batch_size(stack_id) do
+    stack_id
+    |> Electric.StackConfig.lookup(:multiplex_deadline_batch_size, 0)
+    |> normalize_deadline_batch_size()
+  rescue
+    ArgumentError -> 0
+  end
+
+  defp normalize_deadline_batch_size(batch_size)
+       when is_integer(batch_size) and batch_size > 0,
+       do: batch_size
+
+  defp normalize_deadline_batch_size(_), do: 0
 
   defp schedule_status_check(%State{status_check_interval: interval} = state) do
     ref = Process.send_after(self(), :multiplex_check_availability, interval)

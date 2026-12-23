@@ -127,6 +127,22 @@ defmodule Electric.Replication.ShapeLogCollector.FlushTrackerTest do
       assert FlushTracker.stalled_shapes(tracker, 100_000, 1_000) == []
     end
 
+    test "a flush from a commit not registered yet moves the boundary no further than the last registered commit",
+         %{tracker: tracker} do
+      tracker =
+        tracker
+        |> handle_txn(batch(lsn: 10), ["shape1"])
+        |> FlushTracker.handle_flush_notification("shape1", LogOffset.new(30, 0), 1)
+        |> handle_txn(batch(lsn: 20), ["shape2"], 2)
+        |> handle_txn(batch(lsn: 30), ["shape1"], 3)
+
+      assert FlushTracker.consumer_durable_boundary(tracker) < 20
+
+      _ = FlushTracker.handle_flush_notification(tracker, "shape2", LogOffset.new(20, 0), 4)
+
+      assert flush_confirmations() == [9, 30]
+    end
+
     test "should notify immediately when last shape catches up", %{tracker: tracker} do
       tracker = handle_txn(tracker, batch(lsn: 1, last_offset: 10), ["shape1"])
 
@@ -437,6 +453,14 @@ defmodule Electric.Replication.ShapeLogCollector.FlushTrackerTest do
   # all affected shapes (the common case for single-fragment transactions).
   defp handle_txn(tracker, fragment, affected_shapes, now \\ 0) do
     FlushTracker.handle_txn_fragment(tracker, fragment, affected_shapes, now)
+  end
+
+  defp flush_confirmations(lsns \\ []) do
+    receive do
+      {:flush_confirmed, lsn} -> flush_confirmations([lsn | lsns])
+    after
+      0 -> Enum.reverse(lsns)
+    end
   end
 
   defp batch(opts) do

@@ -149,6 +149,65 @@ defmodule Electric.Postgres.SnapshotQueryTest do
       assert %{"value" => %{"id" => "600"}} = rows |> List.last() |> hd() |> Jason.decode!()
     end
 
+    test "a reader that stops past the hold time no longer holds the connection", %{
+      stack_id: stack_id,
+      shape: shape,
+      subset: subset,
+      pool: pool,
+      utility_pool: utility_pool,
+      db_config: db_config
+    } do
+      api = %Electric.Shapes.Api{stack_id: stack_id, subset_stream_hold_ms: 50}
+
+      assert {:ok, {_metadata, data_stream}} =
+               SnapshotQuery.execute_for_subset("handle-1", shape, subset, api)
+
+      assert Support.TestUtils.wait_until(fn ->
+               open_transactions(utility_pool, db_config) == 0
+             end)
+
+      assert %{rows: [[600]]} = Postgrex.query!(pool, "SELECT count(*) FROM items", [])
+
+      ids =
+        data_stream
+        |> Enum.map(fn [json] -> Jason.decode!(json)["value"]["id"] end)
+
+      assert ids == Enum.map(1..600, &Integer.to_string/1)
+
+      assert {:ok, {_metadata, halted_stream}} =
+               SnapshotQuery.execute_for_subset("handle-1", shape, subset, api)
+
+      assert Support.TestUtils.wait_until(fn ->
+               open_transactions(utility_pool, db_config) == 0
+             end)
+
+      assert length(Enum.take(halted_stream, 550)) == 550
+      assert %{rows: [[600]]} = Postgrex.query!(pool, "SELECT count(*) FROM items", [])
+    end
+
+    test "the longest hold time keeps the transaction open until the reader is done", %{
+      stack_id: stack_id,
+      shape: shape,
+      subset: subset,
+      utility_pool: utility_pool,
+      db_config: db_config
+    } do
+      api = %Electric.Shapes.Api{stack_id: stack_id, subset_stream_hold_ms: 4_294_967_295}
+
+      assert {:ok, {_metadata, data_stream}} =
+               SnapshotQuery.execute_for_subset("handle-1", shape, subset, api)
+
+      assert open_transactions(utility_pool, db_config) == 1
+
+      ids = Enum.map(data_stream, fn [json] -> Jason.decode!(json)["value"]["id"] end)
+
+      assert ids == Enum.map(1..600, &Integer.to_string/1)
+
+      assert Support.TestUtils.wait_until(fn ->
+               open_transactions(utility_pool, db_config) == 0
+             end)
+    end
+
     test "still enforces subset_max_rows probe_limit before returning ok", %{
       stack_id: stack_id,
       shape: shape,
@@ -199,5 +258,81 @@ defmodule Electric.Postgres.SnapshotQueryTest do
                  :recovered
                end
              )
+  end
+
+  # A connection closed under the query ran the whole transaction again: the caller was handed a
+  # second snapshot after it had published the first, and the rows read under it, again.
+  test "does not run the callbacks again when the connection closes after they ran", ctx do
+    test_pid = self()
+
+    assert_raise DBConnection.ConnectionError, "tcp recv: closed", fn ->
+      SnapshotQuery.execute_for_shape(ctx.pool, "handle", @shape,
+        stack_id: "stack",
+        snapshot_info_fn: fn _, _, _ -> send(test_pid, :snapshot_info) end,
+        query_fn: fn _conn, _pg_snapshot, _lsn ->
+          send(test_pid, :query)
+          raise DBConnection.ConnectionError, message: "tcp recv: closed", reason: :closed
+        end
+      )
+    end
+
+    assert_received :snapshot_info
+    assert_received :query
+    refute_received :snapshot_info
+    refute_received :query
+  end
+
+  for setup_statement <- ["BEGIN", "SELECT pg_current_snapshot()"] do
+    test "runs the transaction again when the connection closes on #{setup_statement}", ctx do
+      test_pid = self()
+
+      close_once = fn statement ->
+        send(test_pid, {:statement, statement})
+
+        if String.starts_with?(statement, unquote(setup_statement)) and
+             not Process.get(:closed_once?, false) do
+          Process.put(:closed_once?, true)
+          raise DBConnection.ConnectionError, message: "tcp send: closed", reason: :closed
+        end
+      end
+
+      Repatch.patch(Postgrex, :query!, fn conn, statement, params ->
+        close_once.(statement)
+        Repatch.real(Postgrex.query!(conn, statement, params))
+      end)
+
+      Repatch.patch(Postgrex, :query!, fn conn, statement, params, opts ->
+        close_once.(statement)
+        Repatch.real(Postgrex.query!(conn, statement, params, opts))
+      end)
+
+      assert {:ok, :done} =
+               SnapshotQuery.execute_for_shape(ctx.pool, "handle", @shape,
+                 stack_id: "stack",
+                 snapshot_info_fn: fn _, _, _ -> send(test_pid, :snapshot_info) end,
+                 query_fn: fn _conn, _pg_snapshot, _lsn ->
+                   send(test_pid, :query)
+                   :done
+                 end
+               )
+
+      assert_received {:statement, "BEGIN" <> _}
+      assert_received {:statement, "BEGIN" <> _}
+      assert_received :snapshot_info
+      assert_received :query
+      refute_received :snapshot_info
+      refute_received :query
+    end
+  end
+
+  defp open_transactions(utility_pool, db_config) do
+    %{rows: [[count]]} =
+      Postgrex.query!(
+        utility_pool,
+        "SELECT count(*)::int FROM pg_stat_activity WHERE datname = $1 AND xact_start IS NOT NULL",
+        [Keyword.fetch!(db_config, :database)]
+      )
+
+    count
   end
 end

@@ -193,7 +193,10 @@ defmodule Electric.Application do
         process_spawn_opts: get_env(opts, :process_spawn_opts),
         consumer_gc_heap_threshold: get_env(opts, :consumer_gc_heap_threshold),
         txn_buffer_max_changes: get_env(opts, :txn_buffer_max_changes),
-        stalled_serve_timeout: get_env(opts, :stalled_serve_timeout)
+        shape_log_max_bytes: get_env(opts, :shape_log_max_bytes),
+        shape_log_bound_mode: get_env(opts, :shape_log_bound_mode),
+        stalled_serve_timeout: get_env(opts, :stalled_serve_timeout),
+        multiplex_deadline_batch_size: get_env(opts, :multiplex_deadline_batch_size)
       ],
       manual_table_publishing?: manual_table_publishing?,
       shape_db_opts: [
@@ -224,11 +227,15 @@ defmodule Electric.Application do
       send_cache_headers?: get_env(opts, :send_cache_headers?),
       max_concurrent_requests: get_env(opts, :max_concurrent_requests),
       subset_max_rows: get_env(opts, :subset_max_rows),
+      subset_stream_hold_ms: get_env(opts, :subset_stream_hold_ms),
       max_shape_request_body_bytes: get_env(opts, :max_shape_request_body_bytes),
-      secret: Application.get_env(:electric, :secret)
+      secret: hide_secret(Application.get_env(:electric, :secret))
     )
     |> Keyword.merge(Keyword.take(opts, [:encoder, :inspector]))
   end
+
+  defp hide_secret(nil), do: nil
+  defp hide_secret(secret), do: fn -> secret end
 
   defp core_configuration(opts) do
     # We have "instance id" identifier as the node ID, however that's generated every runtime,

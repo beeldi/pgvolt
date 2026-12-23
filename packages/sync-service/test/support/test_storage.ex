@@ -207,4 +207,9 @@ defmodule Support.TestStorage do
     storage = Storage.hibernate(storage)
     {parent, shape_handle, data, storage}
   end
+
+  @impl Electric.ShapeCache.Storage
+  def log_bytes({_parent, _shape_handle, _data, storage}) do
+    Storage.log_bytes(storage)
+  end
 end

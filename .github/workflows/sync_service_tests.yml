@@ -152,6 +152,9 @@ jobs:
       ELECTRIC_INGEST_PRIORITY_HIGH: 'true'
       ELECTRIC_FILTER_ROUTING_MEMO: 'true'
       ELECTRIC_ACK_AFTER_JOURNAL: 'true'
+      ELECTRIC_JOURNAL_BACKLOG_MAX_BYTES: '33554432'
+      ELECTRIC_MULTIPLEX_DEADLINE_BATCH_SIZE: '128'
+      ELECTRIC_CLEAN_RESTART: 'true'
       ELECTRIC_REPLICATION_PIPELINE_WINDOW: '4'
       # ELECTRIC_SHARED_CONVERSION has to stay set for the three above it to do anything: they
       # only decide how a shared conversion is packaged, and without one they turn themselves
@@ -259,6 +262,9 @@ jobs:
       ELECTRIC_INGEST_PRIORITY_HIGH: ${{ matrix.perf_flags == 'on' && 'true' || 'false' }}
       ELECTRIC_FILTER_ROUTING_MEMO: ${{ matrix.perf_flags == 'on' && 'true' || 'false' }}
       ELECTRIC_ACK_AFTER_JOURNAL: ${{ matrix.perf_flags == 'on' && 'true' || 'false' }}
+      ELECTRIC_JOURNAL_BACKLOG_MAX_BYTES: ${{ matrix.perf_flags == 'on' && '33554432' || '0' }}
+      ELECTRIC_MULTIPLEX_DEADLINE_BATCH_SIZE: ${{ matrix.perf_flags == 'on' && '128' || '0' }}
+      ELECTRIC_CLEAN_RESTART: ${{ matrix.perf_flags == 'on' && 'true' || 'false' }}
       ELECTRIC_REPLICATION_PIPELINE_WINDOW: ${{ matrix.perf_flags == 'on' && '4' || '1' }}
     services:
       postgres:
@@ -310,6 +316,9 @@ jobs:
       ELECTRIC_INGEST_PRIORITY_HIGH: ${{ matrix.perf_flags == 'on' && 'true' || 'false' }}
       ELECTRIC_FILTER_ROUTING_MEMO: ${{ matrix.perf_flags == 'on' && 'true' || 'false' }}
       ELECTRIC_ACK_AFTER_JOURNAL: ${{ matrix.perf_flags == 'on' && 'true' || 'false' }}
+      ELECTRIC_JOURNAL_BACKLOG_MAX_BYTES: ${{ matrix.perf_flags == 'on' && '33554432' || '0' }}
+      ELECTRIC_MULTIPLEX_DEADLINE_BATCH_SIZE: ${{ matrix.perf_flags == 'on' && '128' || '0' }}
+      ELECTRIC_CLEAN_RESTART: ${{ matrix.perf_flags == 'on' && 'true' || 'false' }}
       ELECTRIC_REPLICATION_PIPELINE_WINDOW: ${{ matrix.perf_flags == 'on' && '4' || '1' }}
     services:
       postgres:

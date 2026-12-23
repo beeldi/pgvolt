@@ -65,6 +65,11 @@ defmodule Electric.Shapes.Consumer.Snapshotter do
                         stack_id: stack_id,
                         storage: storage
                       })
+
+                      # The snapshot's task reports its start. This process reports the end of
+                      # the attempt, as it reports every other end, so that the consumer can tell
+                      # an exit that ends the attempt from one that cuts it short.
+                      GenServer.cast(consumer, {:snapshot_written, shape_handle})
                     else
                       # Let the shape cache know that the snapshot is available. When the
                       # shape cache starts and restores the shapes from disk, it doesn't
@@ -96,11 +101,7 @@ defmodule Electric.Shapes.Consumer.Snapshotter do
                     {:snapshot_failed, shape_handle, SnapshotError.table_lock_timeout()}
                   )
 
-                # Everything else reaching here is an explicit exit from the wait below — a task that
-                # went down for a reason that was not an exception is the ordinary one. The
-                # consumer reads no failure from this process's exit, so letting the exit through
-                # told it nothing at all: it kept the shape pending a snapshot that would never
-                # arrive, and every waiter sat there until its own call timed out.
+                # Preserve the task's exit reason for readers waiting on this snapshot.
                 :exit, reason ->
                   release_name(state)
 
@@ -173,9 +174,12 @@ defmodule Electric.Shapes.Consumer.Snapshotter do
     #
     # Once we have the first message, we set a timeout to wait for the task to send us a message when it sees any data.
     # If the task doesn't send us a message within the timeout, we consider the query "bad" and exit the task.
+    #
+    # Link the writer so it cannot outlive a killed snapshotter. Return ordinary
+    # failures as values so the snapshotter can still classify them for readers.
 
     task =
-      Task.Supervisor.async_nolink(supervisor, fn ->
+      Task.Supervisor.async(supervisor, fn ->
         OpenTelemetry.set_current_context(trace_context)
 
         snapshot_fun =
@@ -196,6 +200,9 @@ defmodule Electric.Shapes.Consumer.Snapshotter do
         rescue
           error ->
             {:error, error, __STACKTRACE__}
+        catch
+          :exit, reason -> {:exit, reason}
+          :throw, value -> {:exit, {{:nocatch, value}, __STACKTRACE__}}
         end
       end)
 
@@ -213,6 +220,7 @@ defmodule Electric.Shapes.Consumer.Snapshotter do
         receive do
           {:stream_timeout, task_pid} ->
             Process.demonitor(ref, [:flush])
+            Process.unlink(task.pid)
             Task.Supervisor.terminate_child(supervisor, task_pid)
 
             raise SnapshotError.slow_snapshot_query(snapshot_timeout_to_first_data)
@@ -245,6 +253,7 @@ defmodule Electric.Shapes.Consumer.Snapshotter do
 
   defp handle_task_exit({:ok, result}), do: result
   defp handle_task_exit({:error, error, stacktrace}), do: reraise(error, stacktrace)
+  defp handle_task_exit({:exit, reason}), do: exit(reason)
   defp handle_task_exit(reason), do: exit(reason)
 
   def stream_snapshot_from_db(

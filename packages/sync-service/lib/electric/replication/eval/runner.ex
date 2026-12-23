@@ -151,6 +151,14 @@ defmodule Electric.Replication.Eval.Runner do
     execute_coalesce(elements, ctx)
   end
 
+  # Postgres stops at the pair that decides, so a value this environment cannot read in a pair
+  # after it does not matter.
+  defp execute_node(%Func{name: "row_order", args: [equal, first, rest]}, ctx) do
+    with {:ok, equal?} <- execute_node(equal, ctx) do
+      execute_node(if(equal?, do: rest, else: first), ctx)
+    end
+  end
+
   defp execute_node(
          %Func{name: "sublink_membership_check"} = func,
          %{subquery_member?: subquery_member?} = ctx

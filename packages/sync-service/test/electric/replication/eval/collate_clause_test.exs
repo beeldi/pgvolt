@@ -88,6 +88,39 @@ defmodule Electric.Replication.Eval.CollateClauseTest do
   # This evaluator only ever produces the byte-order answer, so a shape that means byte order needs
   # to be able to say so -- otherwise Postgres builds the snapshot with one ordering and the live
   # tail is filtered with another.
+  describe "comparison under a nondeterministic collation in a new shape" do
+    @nondeterministic [
+      refs: %{["x"] => :text, ["y"] => :text},
+      nondeterministic_collations: [["x"]]
+    ]
+
+    for query <- [
+          "x = 'North'",
+          "x <> 'North'",
+          "x IN ('north', 'south')",
+          "x NOT IN ('north')",
+          "x = ANY(ARRAY['north'])",
+          "x LIKE 'n%'",
+          "lower(x) = 'north'",
+          "ARRAY[x] @> ARRAY['north']",
+          "(y, x) = ('a', 'north')",
+          "(y, x) IN (('a', 'north'))"
+        ] do
+      test "is refused for #{query}" do
+        assert {:error, message} =
+                 Parser.parse_and_validate_expression(unquote(query), @nondeterministic)
+
+        assert message =~ ~s|needs a deterministic collation|
+      end
+    end
+
+    test "is accepted pinned to byte order, or on another column" do
+      for query <- [~s|x COLLATE "C" = 'North'|, ~s|x COLLATE "POSIX" IN ('north')|, "y = 'a'"] do
+        assert {:ok, _} = Parser.parse_and_validate_expression(query, @nondeterministic)
+      end
+    end
+  end
+
   describe "COLLATE \"C\"" do
     test "parses and evaluates as byte order, matching Postgres under COLLATE \"C\"" do
       assert {:ok, false} = matches?(~s|"x" COLLATE "C" >= 'a'|, %{"x" => "B"})
@@ -104,6 +137,23 @@ defmodule Electric.Replication.Eval.CollateClauseTest do
 
       assert {:ok, false} =
                matches?(~s|"x" COLLATE "C" >= 'a' AND "x" COLLATE "C" < 'c'|, %{"x" => "B"})
+    end
+  end
+
+  describe "a type that has no collation" do
+    test "is refused, as Postgres refuses it" do
+      for {type, name} <- [
+            {:int4, "int4"},
+            {{:array, :int4}, "int4[]"},
+            {{:enum, "mood"}, "enum mood"}
+          ] do
+        assert {:error, message} =
+                 Parser.parse_and_validate_expression(~s|"x" COLLATE "C" IS NULL|,
+                   refs: %{["x"] => type}
+                 )
+
+        assert message =~ "collations are not supported by type #{name}"
+      end
     end
   end
 

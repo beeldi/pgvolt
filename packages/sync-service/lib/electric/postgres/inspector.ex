@@ -21,7 +21,8 @@ defmodule Electric.Postgres.Inspector do
           array_type: String.t(),
           array_element_kind: type_kind() | nil,
           collation_byte_order: boolean() | nil,
-          default_collation_byte_order: boolean()
+          default_collation_byte_order: boolean(),
+          generated_from: [String.t()] | nil
         }
 
   @type relation_info :: %{

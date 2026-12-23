@@ -225,13 +225,18 @@ defmodule Electric.LsnTracker do
 
       if Process.whereis(registry) do
         Registry.dispatch(registry, @global_lsn_updates_topic, fn entries ->
-          for {pid, _} <- entries, do: send(pid, {:global_last_seen_lsn, lsn})
+          for {pid, value} <- entries,
+              wakes?(value, lsn),
+              do: send(pid, {:global_last_seen_lsn, lsn})
         end)
       end
     end
 
     :ok
   end
+
+  defp wakes?({:wait_for_lsn, target}, lsn), do: lsn - 1 >= target
+  defp wakes?(_value, _lsn), do: true
 
   # Atomically raises the stored broadcast LSN, returning false when the stored value
   # is already at or past `lsn`. A missing table (some setups never initialize one)
@@ -339,6 +344,9 @@ defmodule Electric.LsnTracker do
   message is sent to the calling process (`self()`) before returning. Callers are
   expected to handle that message in their `handle_info/2` just like subsequent
   broadcasts.
+
+  A process registered with `{:wait_for_lsn, lsn}` as `value` is sent only the broadcast
+  positions above `lsn`, which cover every transaction at or below it.
   """
   @spec subscribe_to_global_lsn_updates(stack_ref(), term()) :: {:ok, pid()} | {:error, term()}
   def subscribe_to_global_lsn_updates(stack_ref, value \\ []) do
@@ -354,7 +362,7 @@ defmodule Electric.LsnTracker do
            ) do
       last_lsn = get_last_broadcast_lsn(stack_ref)
 
-      if last_lsn > 0 do
+      if last_lsn > 0 and wakes?(value, last_lsn) do
         send(self(), {:global_last_seen_lsn, last_lsn})
       end
 
@@ -376,6 +384,8 @@ defmodule Electric.LsnTracker do
   @spec stack_ref(Electric.stack_id()) :: atom()
   def stack_ref(stack_id) when is_stack_id(stack_id), do: table(stack_id)
 
-  defp table(stack_ref) when is_stack_id(stack_ref), do: :"#{inspect(__MODULE__)}:#{stack_ref}"
+  @table_prefix "#{inspect(__MODULE__)}:"
+
+  defp table(stack_ref) when is_stack_id(stack_ref), do: :"#{@table_prefix}#{stack_ref}"
   defp table(stack_ref) when is_atom(stack_ref), do: stack_ref
 end

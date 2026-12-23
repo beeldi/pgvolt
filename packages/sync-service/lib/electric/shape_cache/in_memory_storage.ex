@@ -443,4 +443,8 @@ defmodule Electric.ShapeCache.InMemoryStorage do
 
   @impl Electric.ShapeCache.Storage
   def hibernate(opts), do: opts
+
+  @impl Electric.ShapeCache.Storage
+  def log_bytes(%MS{} = opts),
+    do: :ets.info(opts.log_table, :memory) * :erlang.system_info(:wordsize)
 end

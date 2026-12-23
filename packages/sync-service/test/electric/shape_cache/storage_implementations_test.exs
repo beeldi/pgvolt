@@ -110,6 +110,41 @@ defmodule Electric.ShapeCache.StorageImplimentationsTest do
       end
     end
 
+    describe "#{module_name}.log_bytes/1" do
+      setup :start_storage
+
+      test "grows with each append to the log", %{storage: opts, writer: writer} do
+        Storage.mark_snapshot_as_started(opts)
+        Storage.make_new_snapshot!(@data_stream, opts)
+        empty = Storage.log_bytes(writer)
+
+        writer =
+          %Changes.NewRecord{
+            relation: {"public", "test_table"},
+            record: %{"id" => "123", "name" => "Test"},
+            log_offset: LogOffset.new(1000, 0)
+          }
+          |> List.wrap()
+          |> changes_to_log_items()
+          |> Storage.append_to_log!(writer)
+
+        one = Storage.log_bytes(writer)
+
+        writer =
+          %Changes.NewRecord{
+            relation: {"public", "test_table"},
+            record: %{"id" => "124", "name" => "Test"},
+            log_offset: LogOffset.new(1001, 0)
+          }
+          |> List.wrap()
+          |> changes_to_log_items()
+          |> Storage.append_to_log!(writer)
+
+        assert empty < one
+        assert one < Storage.log_bytes(writer)
+      end
+    end
+
     describe "#{module_name}.fetch_pg_snapshot/1" do
       setup :start_storage
 
@@ -930,6 +965,33 @@ defmodule Electric.ShapeCache.StorageImplimentationsTest do
 
     # FS is occasionally slow so we set a high timeout for compaction
     @default_compaction_timeout ExUnit.configuration()[:assert_receive_timeout]
+
+    describe "#{module_name}.log_bytes/1 after a reopen" do
+      setup :start_storage
+
+      test "counts the log the shape wrote before the reopen", %{storage: opts, writer: writer} do
+        Storage.mark_snapshot_as_started(opts)
+        Storage.make_new_snapshot!([], opts)
+        Storage.set_pg_snapshot(%{xmin: 1, xmax: 10}, opts)
+
+        writer =
+          for i <- 1..3 do
+            %Changes.NewRecord{
+              relation: {"public", "test_table"},
+              record: %{"id" => "#{i}", "name" => "Test"},
+              log_offset: LogOffset.new(i, 0)
+            }
+          end
+          |> changes_to_log_items()
+          |> Storage.append_to_log!(writer)
+
+        written = Storage.log_bytes(writer)
+        Storage.terminate(writer)
+
+        assert written > 0
+        assert Storage.log_bytes(Storage.init_writer!(opts, @shape)) == written
+      end
+    end
 
     describe "#{module_name}.compact/1" do
       setup :start_storage

@@ -34,6 +34,39 @@ defmodule Electric.Replication.TxnJournalTest do
 
   defp journal_dir(tmp_dir), do: Path.join(tmp_dir, "txn-journal")
 
+  test "a clean handoff leaves exactly one idle frame at the durable boundary", %{tmp_dir: dir} do
+    writer =
+      TxnJournal.open_writer!(dir)
+      |> TxnJournal.append_event!(fragment(10))
+      |> TxnJournal.sync!(10)
+
+    refute TxnJournal.checkpoint!(writer, 9)
+    assert [fragment(10)] == Enum.to_list(TxnJournal.stream_events!(dir, [writer.gen]))
+    assert TxnJournal.checkpoint!(writer, 10)
+    assert [gen] = gens = TxnJournal.list_generations(dir)
+    assert gen != writer.gen
+    assert [{:idle_slot_boundary, 10}] == Enum.to_list(TxnJournal.stream_events!(dir, gens))
+    assert TxnJournal.checkpoint?(dir, gens, 10)
+    refute TxnJournal.checkpoint?(dir, gens, 11)
+    refute TxnJournal.checkpoint?(dir, gens, 9)
+    refute TxnJournal.checkpoint?(dir, [gen, gen + 1], 10)
+
+    File.write!(Path.join(journal_dir(dir), "#{gen}.bin"), <<0>>, [:append])
+    refute TxnJournal.checkpoint?(dir, gens, 10)
+  end
+
+  test "a trailing relation or unsynced transaction prevents a checkpoint", %{tmp_dir: dir} do
+    writer =
+      TxnJournal.open_writer!(dir)
+      |> TxnJournal.append_event!(fragment(10))
+      |> TxnJournal.sync!(10)
+      |> TxnJournal.append_event!(relation())
+
+    refute TxnJournal.checkpoint!(writer, 10)
+    refute TxnJournal.checkpoint!(TxnJournal.sync!(writer), 10)
+    assert TxnJournal.list_generations(dir) == [writer.gen]
+  end
+
   test "round-trips appended events in order", %{tmp_dir: tmp_dir} do
     events = [fragment(10), relation(), fragment(20)]
 

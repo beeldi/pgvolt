@@ -56,6 +56,7 @@ defmodule Electric.ShapeCache.PureFileStorage.WriteLoop do
   def cached_chunk_boundaries(writer_acc(cached_chunk_boundaries: res)), do: res
   def has_flushed_since?(writer_acc(times_flushed: res), previous_ref), do: res != previous_ref
   def times_flushed(writer_acc(times_flushed: res)), do: res
+  def write_position(writer_acc(write_position: res)), do: res
 
   # A compaction moves the log's tail to the start of a new file, so the positions the writer holds
   # move with it and nothing else does. This built a fresh record instead, which dropped the open
@@ -494,7 +495,9 @@ defmodule Electric.ShapeCache.PureFileStorage.WriteLoop do
     # Framed blocks contribute their line list as one element; flatten preserves tuples.
     :ets.insert(ets, List.flatten(buffer))
 
-    acc
+    # The table keeps the lines until the next flush. Kept in the buffer as well, every commit
+    # stored again the lines of all the transactions since that flush.
+    writer_acc(acc, ets_line_buffer: [])
   end
 
   defp trim_ets(writer_acc() = acc, writer_state(ets: ets)) do

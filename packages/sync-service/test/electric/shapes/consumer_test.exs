@@ -674,6 +674,17 @@ defmodule Electric.Shapes.ConsumerTest do
     end)
   end
 
+  # Starts a request waiting on the consumer's snapshot, and returns once the consumer holds it.
+  defp await_snapshot_start_async(consumer_pid, stack_id, shape_handle) do
+    waiter = Task.async(fn -> Consumer.await_snapshot_start(stack_id, shape_handle) end)
+
+    assert wait_until(fn ->
+             :sys.get_state(consumer_pid).initial_snapshot_state.awaiting_snapshot_start != []
+           end)
+
+    waiter
+  end
+
   # Starts a consumer whose snapshotter fails to register the shape with the publication, as it
   # does while the publication or connection subsystem restarts, and returns a monitor on it.
   defp start_consumer_failing_to_register(ctx, snapshot_started?: snapshot_started?) do
@@ -704,6 +715,34 @@ defmodule Electric.Shapes.ConsumerTest do
     ref = Process.monitor(consumer)
     Shapes.Consumer.initialize_shape(consumer, @shape3, %{action: :create})
     ref
+  end
+
+  defp attach_log_bound_handler do
+    test_pid = self()
+    handler_id = {:log_bound_reached, make_ref()}
+
+    :telemetry.attach(
+      handler_id,
+      [:electric, :shape, :log_bound_reached],
+      fn _event, measurements, metadata, _ ->
+        send(test_pid, {:log_bound_reached, measurements, metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+  end
+
+  defp insert_txn(xid, lsn_int, id) do
+    lsn = Lsn.from_integer(lsn_int)
+
+    complete_txn_fragment(xid, lsn, [
+      %Changes.NewRecord{
+        relation: {"public", "test_table"},
+        record: %{"id" => id},
+        log_offset: LogOffset.new(lsn, 0)
+      }
+    ])
   end
 
   describe "transaction handling with real storage" do
@@ -1937,6 +1976,41 @@ defmodule Electric.Shapes.ConsumerTest do
       assert_receive {:flush_boundary_updated, 10}
     end
 
+    test "acks a transaction ending in a key change once its insert half is durable", ctx do
+      register_as_replication_client(ctx.stack_id)
+      shape = Shape.new!("public.test_table", inspector: @base_inspector, replica: :full)
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(shape, ctx.stack_id)
+      :started = ShapeCache.await_snapshot_start(shape_handle, ctx.stack_id)
+      large = String.duplicate("x", 80_000)
+
+      insert =
+        complete_txn_fragment(20, Lsn.from_integer(300), [
+          %Changes.NewRecord{
+            relation: {"public", "test_table"},
+            record: %{"id" => "2", "value" => large},
+            log_offset: LogOffset.new(300, 0)
+          }
+        ])
+
+      key_change =
+        complete_txn_fragment(21, Lsn.from_integer(400), [
+          %Changes.UpdatedRecord{
+            relation: {"public", "test_table"},
+            old_record: %{"id" => "2", "value" => large},
+            record: %{"id" => "3", "value" => "moved"},
+            changed_columns: MapSet.new(["id", "value"]),
+            log_offset: LogOffset.new(400, 0)
+          }
+        ])
+
+      assert :ok = ShapeLogCollector.handle_event(insert, ctx.stack_id)
+      assert_receive {:flush_boundary_updated, 300}
+
+      assert :ok = ShapeLogCollector.handle_event(key_change, ctx.stack_id)
+      refute_receive {:flush_boundary_updated, 400}
+      assert_receive {:flush_boundary_updated, 400}
+    end
+
     @tag pg_snapshot: {10, 15, [12]}
     test "should notify txns skipped because of xmin/xip as flushed", ctx do
       register_as_replication_client(ctx.stack_id)
@@ -2669,6 +2743,193 @@ defmodule Electric.Shapes.ConsumerTest do
       assert_receive {:DOWN, ^snapshotter_ref, :process, ^snapshotter, :normal}
     end
 
+    # A snapshotter killed while the publication took the shape reported nothing, and the consumer
+    # read its exit as the end of the attempt: the requests waiting on the snapshot waited for a
+    # snapshotter that was gone, and so did every request after them.
+    test "a snapshotter killed while the publication takes a new shape fails the attempt", ctx do
+      register_as_replication_client(ctx.stack_id)
+      test_pid = self()
+
+      Repatch.patch(
+        Electric.Replication.PublicationManager,
+        :add_shape,
+        [mode: :shared],
+        fn _stack_id, _shape_handle, _shape ->
+          send(test_pid, {:add_shape, self()})
+          receive(do: (:admit -> :ok))
+        end
+      )
+
+      Support.TestUtils.activate_mocks_for_descendant_procs(Electric.Shapes.Consumer.Snapshotter)
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape1, ctx.stack_id)
+      assert_receive {:add_shape, snapshotter}
+      consumer_pid = Consumer.whereis(ctx.stack_id, shape_handle)
+      ref = Process.monitor(consumer_pid)
+      waiter = await_snapshot_start_async(consumer_pid, ctx.stack_id, shape_handle)
+
+      Process.exit(snapshotter, :kill)
+
+      assert {:error, %Electric.SnapshotError{type: :shutdown}} = Task.await(waiter)
+      assert_receive {:DOWN, ^ref, :process, ^consumer_pid, {:shutdown, :cleanup}}
+      assert_receive {Electric.ShapeCache.ShapeCleaner, :cleanup, ^shape_handle}
+    end
+
+    # The snapshot of a restored shape is complete on disk, so an admission its snapshotter did not
+    # live to report is retried, as one it reports failed is.
+    @tag hibernate_after: 10, shape_suspend_after: 10
+    @tag suspend: true
+    test "a snapshotter killed while the publication takes a restored shape is retried", ctx do
+      register_as_replication_client(ctx.stack_id)
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape1, ctx.stack_id)
+      consumer_pid = Consumer.whereis(ctx.stack_id, shape_handle)
+      ref = Process.monitor(consumer_pid)
+      assert_receive {:snapshot, ^shape_handle, snapshotter}
+      snapshotter_ref = Process.monitor(snapshotter)
+      :started = ShapeCache.await_snapshot_start(shape_handle, ctx.stack_id)
+
+      assert_receive {:DOWN, ^snapshotter_ref, :process, ^snapshotter, reason}
+                     when reason in [:normal, :noproc]
+
+      assert_receive {:DOWN, ^ref, :process, ^consumer_pid, {:shutdown, :suspend}}
+      test_pid = self()
+
+      Repatch.patch(
+        Electric.Replication.PublicationManager,
+        :add_shape,
+        [mode: :shared],
+        fn _stack_id, ^shape_handle, _shape ->
+          send(test_pid, {:add_shape, self()})
+          receive(do: (:admit -> :ok))
+        end
+      )
+
+      Support.TestUtils.activate_mocks_for_descendant_procs(Electric.Shapes.Consumer.Snapshotter)
+      {:ok, consumer_pid} = ShapeCache.start_consumer_for_handle(shape_handle, ctx.stack_id)
+      ref = Process.monitor(consumer_pid)
+      assert_receive {:add_shape, snapshotter}
+      waiter = await_snapshot_start_async(consumer_pid, ctx.stack_id, shape_handle)
+
+      Process.exit(snapshotter, :kill)
+
+      assert {:error, %Electric.SnapshotError{type: :shutdown}} = Task.await(waiter)
+      assert_receive {:add_shape, retried_snapshotter}
+      waiter = await_snapshot_start_async(consumer_pid, ctx.stack_id, shape_handle)
+      send(retried_snapshotter, :admit)
+      assert :started = Task.await(waiter)
+      assert_receive {:DOWN, ^ref, :process, ^consumer_pid, {:shutdown, :suspend}}
+      refute_received {Electric.ShapeCache.ShapeCleaner, :cleanup, ^shape_handle}
+    end
+
+    # The task that writes the snapshot was not linked to its snapshotter, and wrote on after the
+    # snapshotter was killed, while the consumer kept the shape as started.
+    test "a snapshotter killed while its task writes the snapshot takes the task down", ctx do
+      test_pid = self()
+
+      Repatch.restore(Shapes.Consumer.Snapshotter, :start_streaming_snapshot_from_db, 4,
+        mode: :shared
+      )
+
+      write_snapshot = fn _snapshotter, consumer, shape_handle, _shape, _ctx ->
+        GenServer.cast(consumer, {:pg_snapshot_known, shape_handle, {10, 11, [10]}})
+        GenServer.cast(consumer, {:snapshot_started, shape_handle})
+        send(test_pid, {:writing_snapshot, self()})
+        receive(do: (:finish -> :ok))
+      end
+
+      Electric.StackConfig.put(ctx.stack_id, :create_snapshot_fn, write_snapshot)
+
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape1, ctx.stack_id)
+      consumer_pid = Consumer.whereis(ctx.stack_id, shape_handle)
+      ref = Process.monitor(consumer_pid)
+      assert_receive {:writing_snapshot, task}
+      task_ref = Process.monitor(task)
+      assert :started = Consumer.await_snapshot_start(ctx.stack_id, shape_handle)
+
+      ctx.stack_id
+      |> Shapes.Consumer.Snapshotter.name(shape_handle)
+      |> GenServer.whereis()
+      |> Process.exit(:kill)
+
+      assert_receive {:DOWN, ^task_ref, :process, ^task, :killed}
+      assert_receive {:DOWN, ^ref, :process, ^consumer_pid, {:shutdown, :cleanup}}
+      assert_receive {Electric.ShapeCache.ShapeCleaner, :cleanup, ^shape_handle}
+    end
+
+    # The start of the snapshot comes from its task, and may reach the consumer after the exit of
+    # the snapshotter that waited for the task: that exit ends an attempt, it does not fail one.
+    test "a snapshotter that exits before its task's report has not failed the attempt", ctx do
+      test_pid = self()
+
+      Repatch.patch(
+        Shapes.Consumer.Snapshotter,
+        :start_streaming_snapshot_from_db,
+        [mode: :shared, force: true],
+        fn consumer, shape_handle, _shape, _ctx ->
+          reporter =
+            spawn(fn ->
+              receive(do: (:report -> :ok))
+              GenServer.cast(consumer, {:pg_snapshot_known, shape_handle, {10, 11, [10]}})
+              GenServer.cast(consumer, {:snapshot_started, shape_handle})
+            end)
+
+          send(test_pid, {:writing_snapshot, self(), reporter})
+          receive(do: (:written -> :ok))
+        end
+      )
+
+      Support.TestUtils.activate_mocks_for_descendant_procs(Electric.Shapes.Consumer.Snapshotter)
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape1, ctx.stack_id)
+      consumer_pid = Consumer.whereis(ctx.stack_id, shape_handle)
+      assert_receive {:writing_snapshot, snapshotter, reporter}
+      waiter = await_snapshot_start_async(consumer_pid, ctx.stack_id, shape_handle)
+
+      send(snapshotter, :written)
+      assert wait_until(fn -> is_nil(:sys.get_state(consumer_pid).snapshotter) end)
+
+      send(reporter, :report)
+      assert :started = Task.await(waiter)
+    end
+
+    # A snapshotter killed after it reported a held admission has not cut its attempt short: the
+    # admission is retried once, and the new shape is not removed for the kill.
+    test "a snapshotter killed after its report does not fail the attempt again", ctx do
+      test_pid = self()
+      held = :atomics.new(1, [])
+      exits = :atomics.new(1, [])
+
+      Repatch.patch(
+        Electric.Replication.PublicationManager,
+        :add_shape,
+        [mode: :shared],
+        fn _stack_id, _shape_handle, _shape ->
+          if :atomics.compare_exchange(held, 1, 0, 1) == :ok,
+            do: {:error, Electric.SnapshotError.publication_admission_pending()},
+            else: :ok
+        end
+      )
+
+      Repatch.patch(Shapes.Consumer.Snapshotter, :terminate, [mode: :shared], fn _reason, _ ->
+        if :atomics.add_get(exits, 1, 1) == 1 do
+          send(test_pid, {:snapshotter_exiting, self()})
+          receive(do: (:exit -> :ok))
+        end
+
+        :ok
+      end)
+
+      Support.TestUtils.activate_mocks_for_descendant_procs(Electric.Shapes.Consumer.Snapshotter)
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape1, ctx.stack_id)
+      consumer_pid = Consumer.whereis(ctx.stack_id, shape_handle)
+      ref = Process.monitor(consumer_pid)
+      assert_receive {:snapshotter_exiting, snapshotter}
+      assert wait_until(fn -> :sys.get_state(consumer_pid).snapshotter_reported? end)
+
+      Process.exit(snapshotter, :kill)
+
+      assert :started = Consumer.await_snapshot_start(ctx.stack_id, shape_handle)
+      refute_received {:DOWN, ^ref, :process, ^consumer_pid, _}
+    end
+
     @tag hibernate_after: 10, shape_suspend_after: 20
     @tag with_pure_file_storage_opts: [flush_period: 1]
     @tag suspend: true
@@ -3276,6 +3537,100 @@ defmodule Electric.Shapes.ConsumerTest do
 
       assert_receive {Electric.ShapeCache.ShapeCleaner, :cleanup, ^shape_handle}
       assert_receive {:DOWN, ^monitor, :process, ^consumer_pid, _}
+    end
+
+    test "a shape whose log goes over the bound is removed in enforce mode", ctx do
+      attach_log_bound_handler()
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape1, ctx.stack_id)
+      :started = ShapeCache.await_snapshot_start(shape_handle, ctx.stack_id)
+
+      consumer_pid = Consumer.whereis(ctx.stack_id, shape_handle)
+
+      :sys.replace_state(
+        consumer_pid,
+        &%{&1 | shape_log_max_bytes: 1, shape_log_bound_mode: :enforce}
+      )
+
+      monitor = Process.monitor(consumer_pid)
+
+      assert :ok = ShapeLogCollector.handle_event(insert_txn(11, 10, "1"), ctx.stack_id)
+
+      assert_receive {:log_bound_reached, %{count: 1, bytes: bytes}, %{action: :remove}}
+      assert bytes > 1
+      assert_receive {Electric.ShapeCache.ShapeCleaner, :cleanup, ^shape_handle}
+      assert_receive {:DOWN, ^monitor, :process, ^consumer_pid, _}
+    end
+
+    test "a shape whose log stays within the bound keeps its handle", ctx do
+      attach_log_bound_handler()
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape1, ctx.stack_id)
+      :started = ShapeCache.await_snapshot_start(shape_handle, ctx.stack_id)
+
+      consumer_pid = Consumer.whereis(ctx.stack_id, shape_handle)
+
+      :sys.replace_state(
+        consumer_pid,
+        &%{&1 | shape_log_max_bytes: 1_000_000, shape_log_bound_mode: :enforce}
+      )
+
+      assert :ok = ShapeLogCollector.handle_event(insert_txn(11, 10, "1"), ctx.stack_id)
+
+      assert %{terminating?: false, log_bound_reached?: false} = :sys.get_state(consumer_pid)
+      refute_received {:log_bound_reached, _, _}
+      refute_received {Electric.ShapeCache.ShapeCleaner, :cleanup, ^shape_handle}
+    end
+
+    test "report mode keeps a shape over the bound and reports it once", ctx do
+      attach_log_bound_handler()
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape1, ctx.stack_id)
+      :started = ShapeCache.await_snapshot_start(shape_handle, ctx.stack_id)
+
+      consumer_pid = Consumer.whereis(ctx.stack_id, shape_handle)
+
+      :sys.replace_state(
+        consumer_pid,
+        &%{&1 | shape_log_max_bytes: 1, shape_log_bound_mode: :report}
+      )
+
+      assert :ok = ShapeLogCollector.handle_event(insert_txn(11, 10, "1"), ctx.stack_id)
+      assert :ok = ShapeLogCollector.handle_event(insert_txn(12, 20, "2"), ctx.stack_id)
+
+      assert %{terminating?: false, log_bound_reached?: true} = :sys.get_state(consumer_pid)
+      assert_received {:log_bound_reached, %{count: 1}, %{action: :report}}
+      refute_received {:log_bound_reached, _, _}
+      refute_received {Electric.ShapeCache.ShapeCleaner, :cleanup, ^shape_handle}
+    end
+
+    test "an inner shape over the bound is only reported in enforce mode", ctx do
+      attach_log_bound_handler()
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape1, ctx.stack_id)
+      :started = ShapeCache.await_snapshot_start(shape_handle, ctx.stack_id)
+
+      materializer_opts = %{stack_id: ctx.stack_id, shape_handle: shape_handle}
+
+      start_link_supervised!(
+        {Materializer,
+         Map.merge(materializer_opts, %{
+           storage: ctx.storage,
+           columns: ["id"],
+           materialized_type: {:array, :int8}
+         })}
+      )
+
+      assert :ok = Materializer.wait_until_ready(materializer_opts)
+
+      consumer_pid = Consumer.whereis(ctx.stack_id, shape_handle)
+
+      :sys.replace_state(
+        consumer_pid,
+        &%{&1 | shape_log_max_bytes: 1, shape_log_bound_mode: :enforce}
+      )
+
+      assert :ok = ShapeLogCollector.handle_event(insert_txn(11, 10, "1"), ctx.stack_id)
+
+      assert_receive {:log_bound_reached, %{count: 1}, %{action: :report}}
+      assert %{terminating?: false, log_bound_reached?: true} = :sys.get_state(consumer_pid)
+      refute_received {Electric.ShapeCache.ShapeCleaner, :cleanup, ^shape_handle}
     end
 
     @tag with_pure_file_storage_opts: [flush_period: 1]

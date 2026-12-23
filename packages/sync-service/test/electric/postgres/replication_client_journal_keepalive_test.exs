@@ -175,6 +175,66 @@ defmodule Electric.Postgres.ReplicationClientJournalKeepaliveTest do
       ref
     end
 
+    test "a wide queued commit pauses mid-batch, syncs and resumes only below low water", ctx do
+      state =
+        journal_mode_state(ctx,
+          handle_event: {__MODULE__, :dispatch_stub, [self()]},
+          journal_backlog_max_bytes: 10_000
+        )
+        |> ReplicationClient.handle_data_batch_start()
+
+      assert {:noreply, [], state} = ReplicationClient.handle_data(pg_relation(1), state)
+      assert_receive {:dispatched, relation}
+
+      feed = fn state, lsn ->
+        Enum.reduce(
+          [pg_begin(lsn, lsn), pg_insert(1, String.duplicate("x", 5_500))],
+          state,
+          fn frame, state ->
+            result = ReplicationClient.handle_data(frame, state)
+            elem(result, tuple_size(result) - 1)
+          end
+        )
+        |> then(&ReplicationClient.handle_data(pg_commit(lsn, lsn), &1))
+      end
+
+      assert {:noreply, [], state} = feed.(state, 2_000)
+      assert {:noreply_and_pause, [_], state} = feed.(state, 3_000)
+      assert state.journal_backlog_rows == 2
+      assert state.journal_backlog_bytes >= 11_000
+      assert journal_coverage(ctx.tmp_dir) == 3_000
+      assert {:noreply, _, state} = ReplicationClient.handle_info({relation, :ok}, state)
+      assert state.socket_paused?
+      assert state.journal_backlog_bytes in 5_500..9_999
+      assert_receive {:dispatched, first}
+      assert {:noreply_and_resume, _, state} = ReplicationClient.handle_info({first, :ok}, state)
+      assert %{journal_backlog_rows: 0, journal_backlog_bytes: 0, socket_paused?: false} = state
+    end
+
+    test "relation frames count toward the byte budget even with no rows", ctx do
+      state =
+        journal_mode_state(ctx, journal_backlog_max_bytes: 1)
+        |> with_relation_in_flight()
+
+      assert {:noreply_and_pause, [], state} =
+               ReplicationClient.handle_data(pg_relation(1), state)
+
+      assert state.journal_backlog_rows == 0
+      assert state.journal_backlog_bytes == state.journal.position
+      assert state.journal_backlog_bytes > 1
+
+      name = [:electric, :postgres, :replication, :journal_backlog]
+      ref = :telemetry_test.attach_event_handlers(self(), [name])
+      assert {:noreply, [_], ^state} = ReplicationClient.handle_info(:send_keepalive, state)
+
+      assert_received {^name, ^ref, %{rows: 0, bytes: bytes, oldest_ms: age, paused_ms: paused},
+                       %{stack_id: id}}
+
+      assert bytes == state.journal_backlog_bytes
+      assert id == ctx.stack_id
+      assert age >= paused and paused >= 0
+    end
+
     defp xlog_data(payload), do: <<?w, 0::64, 0::64, 0::64, payload::binary>>
 
     defp pg_relation(rel_id) do

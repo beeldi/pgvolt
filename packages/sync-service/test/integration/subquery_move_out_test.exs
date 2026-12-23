@@ -1597,6 +1597,38 @@ defmodule Electric.Integration.SubqueryMoveOutTest do
     end
   end
 
+  describe "move-in query on a busy snapshot pool" do
+    setup [:with_unique_db, :with_sql_execute]
+    setup :with_complete_stack
+    setup :with_electric_client
+
+    @tag with_sql: [
+           "CREATE TABLE firms (id INT PRIMARY KEY, active BOOLEAN NOT NULL)",
+           ~s|CREATE TABLE employees (id INT PRIMARY KEY, "firmId" INT)|,
+           "INSERT INTO firms VALUES (1, false)",
+           "INSERT INTO employees VALUES (1, 1)"
+         ]
+    test "keeps the shape when the pool drops the move-in query from its queue",
+         %{client: client, db_conn: conn, stack_id: stack_id} do
+      where = ~s|"firmId" IN (SELECT id FROM firms WHERE active)|
+      stream = Client.stream(client, ShapeDefinition.new!("employees", where: where), live: true)
+
+      with_consumer stream do
+        assert %{handle: handle} = assert_up_to_date(consumer)
+        name = Consumer.name(stack_id, handle)
+        pid = GenServer.whereis(name)
+        gate_first_move_query(name, :queue_timeout)
+
+        Postgrex.query!(conn, "UPDATE firms SET active = true WHERE id = 1", [])
+        assert_receive :move_query_dropped, 5_000
+
+        Postgrex.query!(conn, "INSERT INTO employees VALUES (9, 1)", [])
+        assert operations_until_insert(consumer, 9) == [insert: 1, insert: 9]
+        assert GenServer.whereis(name) == pid
+      end
+    end
+  end
+
   defp live_handler(pid) do
     :sys.get_state(pid).event_handler
   catch
@@ -1638,6 +1670,10 @@ defmodule Electric.Integration.SubqueryMoveOutTest do
                   query.(conn, snapshot, lsn)
                 end
               end)
+
+            :queue_timeout ->
+              send(test, :move_query_dropped)
+              raise DBConnection.ConnectionError, message: "dropped", reason: :queue_timeout
           end
         else
           opts

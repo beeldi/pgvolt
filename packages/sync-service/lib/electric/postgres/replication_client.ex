@@ -8,7 +8,6 @@ defmodule Electric.Postgres.ReplicationClient do
   alias Electric.Postgres.Lsn
   alias Electric.Postgres.FullTransactionId
   alias Electric.Postgres.LogicalReplication.Messages.Begin
-  alias Electric.Postgres.LogicalReplication.Messages.Message
   alias Electric.LsnTracker
   alias Electric.Postgres.ReplicationClient.MessageConverter
   alias Electric.Postgres.ReplicationClient.ConnectionSetup
@@ -100,6 +99,8 @@ defmodule Electric.Postgres.ReplicationClient do
       journal_base_path: nil,
       journal_backlog: :queue.new(),
       journal_backlog_rows: 0,
+      journal_backlog_bytes: 0,
+      journal_backlog_max_bytes: 0,
       in_data_batch?: false,
       pending_journal_sync: nil,
       pending_seen_wal: nil,
@@ -170,6 +171,7 @@ defmodule Electric.Postgres.ReplicationClient do
                    max_batch_size: [type: :non_neg_integer, default: 100],
                    pipeline_window: [type: :pos_integer, required: false],
                    ack_after_journal: [type: :boolean, required: false],
+                   journal_backlog_max_bytes: [type: :non_neg_integer],
                    keep_shapes_on_promotion: [type: :boolean, required: false],
                    ingest_priority_high: [type: :boolean, required: false],
                    persistent_kv: [type: :any, default: nil]
@@ -185,6 +187,7 @@ defmodule Electric.Postgres.ReplicationClient do
       {max_batch_size, opts} = Keyword.pop!(opts, :max_batch_size)
       {pipeline_window, opts} = Keyword.pop(opts, :pipeline_window)
       {ack_after_journal, opts} = Keyword.pop(opts, :ack_after_journal)
+      {max_bytes, opts} = Keyword.pop(opts, :journal_backlog_max_bytes)
       {keep_shapes_on_promotion, opts} = Keyword.pop(opts, :keep_shapes_on_promotion)
       {ingest_priority_high, opts} = Keyword.pop(opts, :ingest_priority_high)
 
@@ -214,6 +217,8 @@ defmodule Electric.Postgres.ReplicationClient do
           [
             pipeline_window: pipeline_window,
             ack_after_journal?: ack_after_journal?,
+            journal_backlog_max_bytes:
+              Electric.Config.get_env(:journal_backlog_max_bytes, max_bytes),
             keep_shapes_on_promotion?: keep_shapes_on_promotion?,
             ingest_priority_high?: ingest_priority_high?,
             message_converter:
@@ -567,8 +572,10 @@ defmodule Electric.Postgres.ReplicationClient do
 
   # A quiet database and a stream that stopped reading its socket look the same to the idle
   # check: no transaction for a while. The heartbeat tells them apart. Electric writes a logical
-  # decoding message through its admin pool and reads it back on its own slot, so a stream that
-  # still reads never looks idle, while one that stopped reading still trips the idle timeout.
+  # decoding message through its admin pool, and the walsender, once it has decoded that WAL past
+  # the flush position Electric reported, sends a primary keepalive. So a stream that still reads
+  # never looks idle, while one that stopped reading still trips the idle timeout. The slot does
+  # not request messages, so no message, ours or another login's, is sent to Electric.
   # The write runs in a task: the replication connection cannot run queries while streaming.
   def handle_info(:send_heartbeat, %State{step: :streaming} = state) do
     supervisor = Electric.ProcessRegistry.name(state.stack_id, Electric.StackTaskSupervisor)
@@ -590,6 +597,7 @@ defmodule Electric.Postgres.ReplicationClient do
   # paused. Sending the same LSN without advancement is safe — it only resets
   # PostgreSQL's last_reply_timestamp.
   def handle_info(:send_keepalive, %State{step: :streaming} = state) do
+    if state.ack_after_journal?, do: report_journal_backlog(state)
     {:noreply, [encode_standby_status_update(state)], state}
   end
 
@@ -817,6 +825,19 @@ defmodule Electric.Postgres.ReplicationClient do
     end
   end
 
+  def handle_info({:checkpoint_and_stop, manager}, %State{connection_manager: manager} = state) do
+    if state.step == :streaming and state.ack_after_journal? and state.journal != nil and
+         not state.socket_paused? and not state.in_data_batch? and pipeline_drained?(state) and
+         is_nil(state.pending_provenance) and
+         not MessageConverter.in_transaction?(state.message_converter) and
+         LsnTracker.journal_replay_settled?(state.stack_id) and
+         TxnJournal.checkpoint!(state.journal, state.last_confirmed_flush_lsn) do
+      Logger.notice("Checkpointed the consumer-durable transaction journal")
+    end
+
+    {:disconnect, :shutdown}
+  end
+
   # This callback is invoked when the connection process receives a shutdown signal.
   def handle_info({:EXIT, _pid, :shutdown}, _state) do
     Logger.debug("Replication client #{inspect(self())} received shutdown signal, stopping")
@@ -906,6 +927,11 @@ defmodule Electric.Postgres.ReplicationClient do
     # idle WAL boundaries so flushed_wal/received_wal reflect everything already decoded.
     {pre_acks, state} = flush_pending_journal_sync(state)
 
+    state =
+      if state.replication_heartbeat_interval > 0,
+        do: %{state | last_seen_txn_timestamp: System.monotonic_time()},
+        else: state
+
     in_transaction? = MessageConverter.in_transaction?(state.message_converter)
 
     # Publish the server's latest WAL position to consumers with materializer
@@ -945,9 +971,6 @@ defmodule Electric.Postgres.ReplicationClient do
         %State{} = state
       ) do
     case Decoder.decode(data) do
-      # Logical decoding messages only arrive when heartbeats are on. Any of them, ours or
-      # another producer's, proves the stream is still being read; none carries row changes.
-      %Message{} -> {:noreply, %{state | last_seen_txn_timestamp: System.monotonic_time()}}
       %Begin{} = begin when state.full_xid_source_positions? -> convert_begin(begin, state)
       message -> convert_message(message, state)
     end
@@ -1092,7 +1115,7 @@ defmodule Electric.Postgres.ReplicationClient do
     # A collapse happened while buffered copies were still being delivered after a
     # resume: queue behind the replay so WAL order is preserved, and stay paused. In
     # journal mode the event is journaled (and a commit acked) before it queues.
-    {acks, state} = journal_ingest(event, state)
+    {acks, _bytes, state} = journal_ingest(event, state)
     {flushed_acks, state} = flush_pending_journal_sync(state)
     state = %{state | replay: :queue.in({event, @max_event_retry_time}, replay)}
     {:noreply_and_pause, merge_acks(acks, flushed_acks), pause_socket(state)}
@@ -1104,7 +1127,7 @@ defmodule Electric.Postgres.ReplicationClient do
   # storage cannot host a journal the mode disables itself wholesale: half-journal flow
   # control without journal durability would advance nothing and change semantics.
   defp dispatch_event(event, %State{ack_after_journal?: true} = state) do
-    {acks, state} = journal_ingest(event, state)
+    {acks, bytes, state} = journal_ingest(event, state)
 
     cond do
       :queue.is_empty(state.journal_backlog) and window_open?(state) ->
@@ -1120,7 +1143,12 @@ defmodule Electric.Postgres.ReplicationClient do
       true ->
         state = %{
           state
-          | journal_backlog: :queue.in(event, state.journal_backlog),
+          | journal_backlog:
+              :queue.in(
+                {event, bytes, System.monotonic_time(:millisecond)},
+                state.journal_backlog
+              ),
+            journal_backlog_bytes: state.journal_backlog_bytes + bytes,
             journal_backlog_rows: state.journal_backlog_rows + event_rows(event)
         }
 
@@ -1160,15 +1188,38 @@ defmodule Electric.Postgres.ReplicationClient do
       (state.pipeline_healthy? and state.in_flight_count < state.pipeline_window)
   end
 
-  defp journal_flow_control(acks, %State{journal_backlog_rows: rows} = state)
-       when rows >= @journal_backlog_max_rows do
+  defp report_journal_backlog(state) do
+    now = System.monotonic_time(:millisecond)
+
+    oldest_ms =
+      case :queue.peek(state.journal_backlog) do
+        {:value, {_, _, since}} -> now - since
+        :empty -> 0
+      end
+
+    OpenTelemetry.execute(
+      [:electric, :postgres, :replication, :journal_backlog],
+      %{
+        bytes: state.journal_backlog_bytes,
+        rows: state.journal_backlog_rows,
+        oldest_ms: oldest_ms,
+        paused_ms: if(state.paused_since, do: now - state.paused_since, else: 0)
+      },
+      %{stack_id: state.stack_id}
+    )
+  end
+
+  defp journal_flow_control(acks, %State{} = state)
+       when state.journal_backlog_rows >= @journal_backlog_max_rows or
+              (state.journal_backlog_max_bytes > 0 and
+                 state.journal_backlog_bytes >= state.journal_backlog_max_bytes) do
     {flushed_acks, state} = flush_pending_journal_sync(state)
     {:noreply_and_pause, merge_acks(acks, flushed_acks), pause_socket(state)}
   end
 
   defp journal_flow_control(acks, state), do: {:noreply, acks, state}
 
-  defp journal_ingest(_event, %State{ack_after_journal?: false} = state), do: {[], state}
+  defp journal_ingest(_event, %State{ack_after_journal?: false} = state), do: {[], 0, state}
 
   # Inside a ReplicationConnection copy batch, defer datasync and slot ack until
   # `handle_data_batch_end/1` (or an earlier pause/keepalive boundary) so multiple commits
@@ -1218,12 +1269,15 @@ defmodule Electric.Postgres.ReplicationClient do
           prev
       end
 
-    {pre_acks, %{state | journal: journal, pending_journal_sync: pending}}
+    {pre_acks, journal.position - state.journal.position,
+     %{state | journal: journal, pending_journal_sync: pending}}
   end
 
   defp journal_ingest(event, state) do
     state = ensure_journal(state)
     journal = TxnJournal.append_event!(state.journal, event)
+    # Measure the encoded frame before a sync can roll the writer to a new generation.
+    bytes = journal.position - state.journal.position
 
     case event do
       %TransactionFragment{commit: commit, last_log_offset: last} when commit != nil ->
@@ -1240,14 +1294,14 @@ defmodule Electric.Postgres.ReplicationClient do
             received_wal: max(state.received_wal, last.tx_offset)
         }
 
-        {[encode_standby_status_update(state)], state}
+        {[encode_standby_status_update(state)], bytes, state}
 
       %Relation{} ->
         # Synced so a crash finds it in stream order relative to acked commits.
-        {[], %{state | journal: TxnJournal.sync!(journal)}}
+        {[], bytes, %{state | journal: TxnJournal.sync!(journal)}}
 
       _ ->
-        {[], %{state | journal: journal}}
+        {[], bytes, %{state | journal: journal}}
     end
   end
 
@@ -1302,10 +1356,11 @@ defmodule Electric.Postgres.ReplicationClient do
 
   defp drain_journal_backlog(%State{} = state) do
     with true <- window_open?(state),
-         {{:value, event}, rest} <- :queue.out(state.journal_backlog) do
+         {{:value, {event, bytes, _}}, rest} <- :queue.out(state.journal_backlog) do
       state = %{
         state
         | journal_backlog: rest,
+          journal_backlog_bytes: state.journal_backlog_bytes - bytes,
           journal_backlog_rows: state.journal_backlog_rows - event_rows(event)
       }
 
@@ -1454,7 +1509,9 @@ defmodule Electric.Postgres.ReplicationClient do
     # for replay (its dispatch clause is unreachable while replay != nil).
     journal_backlog =
       :queue.from_list(
-        Enum.map(:queue.to_list(state.journal_backlog), &{&1, @max_event_retry_time})
+        Enum.map(:queue.to_list(state.journal_backlog), fn {event, _, _} ->
+          {event, @max_event_retry_time}
+        end)
       )
 
     replay =
@@ -1468,6 +1525,7 @@ defmodule Electric.Postgres.ReplicationClient do
          pipeline_healthy?: false,
          journal_backlog: :queue.new(),
          journal_backlog_rows: 0,
+         journal_backlog_bytes: 0,
          replay: replay
      }}
   end
@@ -1519,7 +1577,9 @@ defmodule Electric.Postgres.ReplicationClient do
     state = state |> drain_journal_backlog() |> maybe_broadcast_pending_seen_wal()
 
     if state.socket_paused? and state.replay == nil and
-         state.journal_backlog_rows < @journal_backlog_max_rows do
+         state.journal_backlog_rows < @journal_backlog_max_rows and
+         (state.journal_backlog_max_bytes == 0 or
+            state.journal_backlog_bytes <= div(state.journal_backlog_max_bytes, 2)) do
       {:noreply_and_resume, acks, resume_socket(state)}
     else
       {:noreply, acks, state}

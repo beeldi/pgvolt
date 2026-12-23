@@ -14,8 +14,9 @@
 +Q 512000
 
 # The SQL parser (libpg_query) runs on the calling scheduler thread and recurses on its C stack,
-# as deep as the clause nests, before any limit of Electric's can look at the clause. Measured on
-# synthetic input, the deepest where clause its 64 KB input limit admits needs between 12 and 16 MB
-# of stack, more than a scheduler thread has by default; 32 MB per thread leaves twice that. The
-# stack is reserved address space: a thread only touches what its deepest parse used.
+# as deep as the clause nests. Electric refuses a clause too deep for the default stack before
+# parsing it, so this is a margin. Measured on synthetic input, the deepest where clause its 64 KB
+# input limit admits needs between 12 and 16 MB of stack, more than a scheduler thread has by
+# default; 32 MB per thread leaves twice that. The stack is reserved address space: a thread only
+# touches what its deepest parse used.
 +sss 4096

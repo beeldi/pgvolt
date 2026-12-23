@@ -63,8 +63,10 @@ defmodule Electric.Shapes.Shape.Subset do
   defp validate_order_by(nil, _columns), do: {:ok, nil}
 
   defp validate_order_by(order_by, columns) do
-    case Parser.validate_order_by(order_by, columns) do
-      {:ok, normalized} -> {:ok, normalized}
+    with :ok <- Parser.check_order_by_nesting(order_by),
+         {:ok, normalized} <- Parser.validate_order_by(order_by, columns) do
+      {:ok, normalized}
+    else
       {:error, reason} -> {:error, {:order_by, reason}}
     end
   end

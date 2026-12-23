@@ -121,6 +121,10 @@ defmodule Electric.ShapeCache.PureFileStorage.Snapshot do
   of being written, then follows it as it's being written emitting lines as they appear.
 
   If chunk file still doesn't exist, will wait for up to 5 seconds for the file to appear.
+
+  With `join_rows?` set, the lines of each block read from the file are one
+  `t:Electric.ShapeCache.Storage.joined_rows/0` instead: the file already holds the rows joined
+  by commas, so a response can carry them without a step per row.
   """
   def stream_chunk_lines(%ST{} = opts, chunk_num) do
     path = chunk_file_path(opts, chunk_num)
@@ -159,18 +163,13 @@ defmodule Electric.ShapeCache.PureFileStorage.Snapshot do
         {file, incomplete, rechecked_final?} ->
           case :file.read(file, @read_block_bytes) do
             {:ok, chunk} ->
-              data = if incomplete == "", do: chunk, else: incomplete <> chunk
-
-              case split_snapshot_block(data) do
-                {:eot, lines} -> {lines, {:done, file}}
-                {:more, lines, rest} -> {lines, {file, rest, rechecked_final?}}
+              case take_rows(chunk, incomplete, opts) do
+                {:eot, rows} -> {rows, {:done, file}}
+                {:more, rows, incomplete} -> {rows, {file, incomplete, rechecked_final?}}
               end
 
             :eof ->
               cond do
-                match?(<<4, _::binary>>, incomplete) ->
-                  {:halt, {file, "", rechecked_final?}}
-
                 not rechecked_final? and snapshot_chunk_final?(opts, chunk_num) ->
                   {[], {file, incomplete, true}}
 
@@ -195,23 +194,51 @@ defmodule Electric.ShapeCache.PureFileStorage.Snapshot do
     )
   end
 
-  defp split_snapshot_block(data) do
-    parts = :binary.split(data, "\n", [:global])
-    extract_snapshot_lines(parts, [])
+  # The rows a block completes, and what it leaves of a line whose end is in a later block. That
+  # part is joined once the line is whole, so a row of many blocks is not copied for each of them.
+  defp take_rows(chunk, incomplete, opts) do
+    case :binary.split(chunk, "\n", [:global]) do
+      [<<4, _::binary>>] when incomplete == "" ->
+        {:eot, []}
+
+      [_] ->
+        {:more, [], [incomplete, chunk]}
+
+      [first | rest] ->
+        case take_snapshot_lines([join_pending(incomplete, first) | rest], []) do
+          {:eot, lines} -> {:eot, rows(lines, opts)}
+          {:more, lines, tail} -> {:more, rows(lines, opts), tail}
+        end
+    end
   end
 
-  defp extract_snapshot_lines([<<4, _::binary>>], acc), do: {:eot, Enum.reverse(acc)}
-  defp extract_snapshot_lines([rest], acc), do: {:more, Enum.reverse(acc), rest}
+  defp join_pending("", first), do: first
+  defp join_pending(pending, first), do: IO.iodata_to_binary([pending, first])
 
-  defp extract_snapshot_lines([line | rest], acc) do
-    stripped =
-      case byte_size(line) do
-        0 -> ""
-        size -> binary_slice(line, 0, size - 1)
-      end
+  # The lines come back last one first, each with its trailing comma.
+  defp take_snapshot_lines([<<4, _::binary>>], acc), do: {:eot, acc}
+  defp take_snapshot_lines([rest], acc), do: {:more, acc, rest}
+  defp take_snapshot_lines([line | rest], acc), do: take_snapshot_lines(rest, [line | acc])
 
-    extract_snapshot_lines(rest, [stripped | acc])
+  defp rows([], _opts), do: []
+
+  # Lines are joined as they stand, by the comma each ends in. A line break in a column name cuts a
+  # row into lines that do not all end in one: those are streamed as without `join_rows?`.
+  defp rows([last | lines] = all, %ST{join_rows?: true}) do
+    if Enum.all?(lines, &ends_in_comma?/1),
+      do: [{:joined_rows, Enum.reverse(lines, [strip_comma(last)]), length(all)}],
+      else: strip_commas(all)
   end
+
+  defp rows(lines, _opts), do: strip_commas(lines)
+
+  defp strip_commas(lines), do: Enum.reduce(lines, [], &[strip_comma(&1) | &2])
+
+  defp ends_in_comma?(""), do: false
+  defp ends_in_comma?(line), do: :binary.last(line) == ?,
+
+  defp strip_comma(""), do: ""
+  defp strip_comma(line), do: binary_part(line, 0, byte_size(line) - 1)
 
   defp stream_live_chunk_lines(opts, chunk_num, path) do
     Stream.resource(
@@ -219,7 +246,7 @@ defmodule Electric.ShapeCache.PureFileStorage.Snapshot do
         case safely_open_file!(
                opts,
                path,
-               [:raw, :read, :read_ahead],
+               [:raw, :read],
                &wait_and_open(&1, &2, opts.snapshot_file_timeout)
              ) do
           {:ok, file} ->
@@ -233,8 +260,11 @@ defmodule Electric.ShapeCache.PureFileStorage.Snapshot do
         :halt ->
           {:halt, []}
 
-        {file, eof_seen, incomplete_line, final_before_read} ->
-          case IO.binread(file, :line) do
+        {:done, file} ->
+          {:halt, {file, nil, "", false}}
+
+        {file, eof_seen, incomplete, final_before_read} ->
+          case :file.read(file, @read_block_bytes) do
             {:error, reason} ->
               raise Storage.Error,
                 message: "failed to read #{inspect(path)}: #{inspect(reason)}"
@@ -257,11 +287,11 @@ defmodule Electric.ShapeCache.PureFileStorage.Snapshot do
                   )
 
                 snapshot_chunk_final?(opts, chunk_num) ->
-                  {[], {file, eof_seen, incomplete_line, true}}
+                  {[], {file, eof_seen, incomplete, true}}
 
                 is_nil(eof_seen) ->
                   # First time we see eof after any valid lines, we store a timestamp
-                  {[], {file, System.monotonic_time(:millisecond), incomplete_line, false}}
+                  {[], {file, System.monotonic_time(:millisecond), incomplete, false}}
 
                 # If it's been 90s without any new lines, and also we've not seen <<4>>,
                 # then likely something is wrong
@@ -271,30 +301,20 @@ defmodule Electric.ShapeCache.PureFileStorage.Snapshot do
                 true ->
                   # Sleep a little and check for new lines
                   Process.sleep(20)
-                  {[], {file, eof_seen, incomplete_line, false}}
+                  {[], {file, eof_seen, incomplete, false}}
               end
 
             # The 4 byte marker (ASCII "end of transmission") indicates the end of the snapshot file.
-            <<4::utf8>> ->
-              {:halt, {file, nil, "", final_before_read}}
-
-            line ->
-              cond do
-                :binary.last(line) != ?\n ->
-                  # Not a full line
-                  {[], {file, nil, incomplete_line <> line, final_before_read}}
-
-                line == "\n" ->
-                  {[binary_slice(incomplete_line, 0..-2//1)], {file, nil, "", final_before_read}}
-
-                true ->
-                  {[incomplete_line <> binary_slice(line, 0..-3//1)],
-                   {file, nil, "", final_before_read}}
+            {:ok, chunk} ->
+              case take_rows(chunk, incomplete, opts) do
+                {:eot, rows} -> {rows, {:done, file}}
+                {:more, rows, incomplete} -> {rows, {file, nil, incomplete, final_before_read}}
               end
           end
       end,
       fn
         [] -> :ok
+        {:done, file} -> File.close(file)
         {file, _, _, _} -> File.close(file)
       end
     )

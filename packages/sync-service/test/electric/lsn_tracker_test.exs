@@ -149,6 +149,45 @@ defmodule Electric.LsnTrackerTest do
 
       assert_receive {:global_last_seen_lsn, 42}
     end
+
+    test "sends a waiter only the positions that cover its target", ctx do
+      test_pid = self()
+      LsnTracker.subscribe_to_global_lsn_updates(ctx.stack_id)
+
+      {waiter, ref} =
+        spawn_monitor(fn ->
+          LsnTracker.subscribe_to_global_lsn_updates(ctx.stack_id, {:wait_for_lsn, 50})
+          send(test_pid, :registered)
+
+          receive do
+            :report -> send(test_pid, {:waiter_got, collect_lsns([])})
+          end
+        end)
+
+      assert_receive :registered
+
+      for lsn <- [42, 50, 51, 60], do: :ok = LsnTracker.broadcast_last_seen_lsn(ctx.stack_id, lsn)
+
+      for lsn <- [42, 50, 51, 60], do: assert_receive({:global_last_seen_lsn, ^lsn})
+      send(waiter, :report)
+      assert_receive {:waiter_got, [51, 60]}
+      assert_receive {:DOWN, ^ref, :process, ^waiter, :normal}
+    end
+
+    test "replays the last position to a waiter only when it covers the target", ctx do
+      :ok = LsnTracker.broadcast_last_seen_lsn(ctx.stack_id, 42)
+
+      assert {:ok, _} =
+               LsnTracker.subscribe_to_global_lsn_updates(ctx.stack_id, {:wait_for_lsn, 42})
+
+      refute_receive {:global_last_seen_lsn, _}
+      :ok = LsnTracker.unsubscribe_from_global_lsn_updates(ctx.stack_id)
+
+      assert {:ok, _} =
+               LsnTracker.subscribe_to_global_lsn_updates(ctx.stack_id, {:wait_for_lsn, 41})
+
+      assert_receive {:global_last_seen_lsn, 42}
+    end
   end
 
   describe "reset_last_broadcast_lsn/1" do
@@ -345,6 +384,14 @@ defmodule Electric.LsnTrackerTest do
 
       :ok = LsnTracker.request_replay_from_slot(ctx.stack_id)
       assert [{:replay_generation, ^incarnation, 1}] = :ets.lookup(table, :replay_generation)
+    end
+  end
+
+  defp collect_lsns(acc) do
+    receive do
+      {:global_last_seen_lsn, lsn} -> collect_lsns([lsn | acc])
+    after
+      0 -> Enum.reverse(acc)
     end
   end
 end

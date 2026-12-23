@@ -134,8 +134,20 @@ defmodule Electric.Replication.Eval.Env.KnownFunctions do
   defpostgres("*numeric_type* * *numeric_type* -> *numeric_type*", delegate: &Kernel.*/2)
   defpostgres("*integral_type* / *integral_type* -> *integral_type*", delegate: &Kernel.div/2)
   defpostgres("float8 / float8 -> float8", delegate: &Kernel.//2)
-  defpostgres("numeric ^ numeric -> numeric", delegate: &Kernel.**/2)
-  defpostgres("float8 ^ float8 -> float8", delegate: &Kernel.**/2)
+
+  defpostgres "numeric ^ numeric -> numeric" do
+    # In double precision, as Postgres's float8 ^, so a power past a double fails instead of growing.
+    def power(base, exponent) do
+      result = :math.pow(base / 1, exponent / 1)
+
+      if is_integer(base) and is_integer(exponent) and exponent >= 0 and
+           abs(result) <= 9_007_199_254_740_992,
+         do: Integer.pow(base, exponent),
+         else: result
+    end
+  end
+
+  defpostgres("float8 ^ float8 -> float8", delegate: &__MODULE__.power/2)
   defpostgres("|/ float8 -> float8", delegate: &:math.sqrt/1)
   defpostgres("@ *numeric_type* -> *numeric_type*", delegate: &:erlang.abs/1)
   defpostgres("*integral_type* & *integral_type* -> *integral_type*", delegate: &Bitwise.band/2)

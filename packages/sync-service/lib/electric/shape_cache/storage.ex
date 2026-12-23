@@ -48,6 +48,12 @@ defmodule Electric.ShapeCache.Storage do
   @type log :: Enumerable.t(Querying.json_iodata())
 
   @typedoc """
+  A run of rows as they stand in the storage: their JSON, already joined by commas, and how many
+  they are. Only a storage passed through `join_rows/1` streams them, among plain rows.
+  """
+  @type joined_rows :: {:joined_rows, iodata(), pos_integer()}
+
+  @typedoc """
   A move-in snapshot row, represented as a 3-element list `[key, tags, json]`:
 
     * `key` – the row's key
@@ -213,6 +219,12 @@ defmodule Electric.ShapeCache.Storage do
   @callback hibernate(writer_state()) :: writer_state()
 
   @doc """
+  Bytes the shape's writer holds in its log since the log started or was last compacted,
+  not counting the snapshot.
+  """
+  @callback log_bytes(writer_state()) :: non_neg_integer()
+
+  @doc """
   Clean up snapshots/logs for a shape handle by deleting whole directory.
 
   Is expected to be only called once the storage has been stopped.
@@ -262,6 +274,18 @@ defmodule Electric.ShapeCache.Storage do
       do: {mod, Map.put(storage_opts, :read_only?, true)},
       else: {mod, storage_opts}
   end
+
+  @doc """
+  Let the storage stream runs of rows as one element, for a reader that writes them out as a
+  JSON array and has no use for each row.
+
+  A storage that has no such reads keeps streaming one row at a time.
+  """
+  @spec join_rows(shape_storage()) :: shape_storage()
+  def join_rows({mod, %{join_rows?: false} = shape_opts}),
+    do: {mod, %{shape_opts | join_rows?: true}}
+
+  def join_rows(storage), do: storage
 
   def opts_for_stack(stack_id) do
     {_module, opts} = Electric.StackConfig.lookup!(stack_id, Electric.ShapeCache.Storage)
@@ -451,6 +475,11 @@ defmodule Electric.ShapeCache.Storage do
   @impl __MODULE__
   def hibernate({mod, writer_state}) do
     {mod, mod.hibernate(writer_state)}
+  end
+
+  @impl __MODULE__
+  def log_bytes({mod, writer_state}) do
+    mod.log_bytes(writer_state)
   end
 
   @impl __MODULE__

@@ -97,6 +97,29 @@ if Electric.telemetry_enabled?() and Code.ensure_loaded?(Sentry.LoggerHandler) d
       end
     end
 
+    test "keeps the API secret out of the Sentry request context" do
+      conn =
+        Plug.Test.conn(:get, "/?table=items&api_secret=query-credential&secret=query-credential")
+        |> Plug.Conn.put_req_header(
+          "x-original-url",
+          "http://www.example.com/v1/shape?table=items&secret=forwarded-credential"
+        )
+
+      Electric.Plug.Router.call(conn, Electric.Plug.Router.init(stack_id: "test-stack"))
+      context = Sentry.Context.get_all().request
+
+      assert %{
+               url: "http://www.example.com/?table=items&api_secret=[REDACTED]&secret=[REDACTED]",
+               query_string: "table=items&api_secret=[REDACTED]&secret=[REDACTED]",
+               headers: %{
+                 "x-original-url" =>
+                   "http://www.example.com/v1/shape?table=items&secret=[REDACTED]"
+               }
+             } = context
+
+      refute inspect(Logger.metadata(), limit: :infinity) =~ "credential"
+    end
+
     describe "add_logger_handler/2" do
       test "installs Sentry.LoggerHandler with default config", %{handler_id: id} do
         assert :ok = ElectricSentry.add_logger_handler(id)
@@ -104,8 +127,13 @@ if Electric.telemetry_enabled?() and Code.ensure_loaded?(Sentry.LoggerHandler) d
         {:ok, handler} = :logger.get_handler_config(id)
         assert handler.module == Sentry.LoggerHandler
 
-        assert %{metadata: :all, capture_log_messages: true, level: :error} =
+        assert %{metadata: [_ | _] = metadata, capture_log_messages: true, level: :error} =
                  handler_config!(id)
+
+        assert MapSet.disjoint?(
+                 MapSet.new(metadata),
+                 MapSet.new([:conn, :plug, :crash_reason, :__sentry__])
+               )
       end
 
       test "merges caller-supplied options into the handler config",
@@ -117,7 +145,7 @@ if Electric.telemetry_enabled?() and Code.ensure_loaded?(Sentry.LoggerHandler) d
                  )
 
         assert %{
-                 metadata: :all,
+                 metadata: [_ | _],
                  capture_log_messages: true,
                  level: :error,
                  discard_threshold: 2000,
@@ -160,6 +188,30 @@ if Electric.telemetry_enabled?() and Code.ensure_loaded?(Sentry.LoggerHandler) d
         refute inspect(scrubbed) =~ "header-secret-value"
         refute inspect(scrubbed) =~ "query-secret-value"
         assert %{request_id: "request-1"} = scrubbed.extra.logger_metadata
+      end
+
+      test "keeps only the listed logger metadata, so the router options Bandit logs stay out" do
+        router_opts =
+          Electric.Plug.Router.init(stack_id: "test-stack", secret: "plug-secret-value")
+
+        event =
+          Sentry.Event.create_event(
+            message: "** (Bandit.HTTPError) No host header",
+            extra: %{
+              logger_metadata: %{
+                plug: {Electric.Plug.Router, router_opts},
+                request_id: "request-1",
+                stack_id: "test-stack"
+              }
+            }
+          )
+
+        scrubbed = ElectricSentry.scrub_request_credentials(event)
+
+        refute inspect(scrubbed, limit: :infinity) =~ "plug-secret-value"
+
+        assert %{request_id: "request-1", stack_id: "test-stack"} ==
+                 scrubbed.extra.logger_metadata
       end
 
       @tag :request_value_redaction

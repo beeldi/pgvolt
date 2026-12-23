@@ -480,7 +480,7 @@ defmodule Electric.Postgres.ReplicationClient.ConnectionSetup do
     %{rows: [[lsn_str | failover]]} = result
     Logger.debug("Queried existing slot flushed lsn=#{lsn_str}")
     lsn = lsn_str |> Lsn.from_string() |> Lsn.to_integer()
-    {base_path, generations} = prepare_journal_serving(state)
+    {base_path, generations} = prepare_journal_serving(state, lsn - 1)
 
     state =
       if is_nil(state.slot_incarnation) do
@@ -506,14 +506,27 @@ defmodule Electric.Postgres.ReplicationClient.ConnectionSetup do
 
   # The previous lock holder can write generations after this stack loads its metadata.
   # Check under the lock and before the slot position becomes visible to shape requests.
-  defp prepare_journal_serving(%State{stack_id: stack_id, journal_base_path: base_path})
+  defp prepare_journal_serving(state, slot_boundary \\ nil)
+
+  defp prepare_journal_serving(
+         %State{stack_id: stack_id, journal_base_path: base_path} = state,
+         slot_boundary
+       )
        when is_binary(base_path) do
     generations = TxnJournal.list_generations(base_path)
-    if stack_id, do: :ok = StatusMonitor.prepare_journal_serving(stack_id, generations != [])
+
+    checkpoint? =
+      state.ack_after_journal? and is_integer(slot_boundary) and
+        Electric.Config.get_env(:clean_restart) and
+        TxnJournal.checkpoint?(base_path, generations, slot_boundary)
+
+    if stack_id,
+      do: :ok = StatusMonitor.prepare_journal_serving(stack_id, generations != [], checkpoint?)
+
     {base_path, generations}
   end
 
-  defp prepare_journal_serving(%State{stack_id: stack_id}) do
+  defp prepare_journal_serving(%State{stack_id: stack_id}, _slot_boundary) do
     with {Electric.ShapeCache.PureFileStorage, %{base_path: base_path}} <-
            storage_config(stack_id),
          [_ | _] = generations <- TxnJournal.list_generations(base_path) do
@@ -595,10 +608,8 @@ defmodule Electric.Postgres.ReplicationClient.ConnectionSetup do
   defp start_replication_slot_query(state) do
     Logger.debug("ReplicationClient step: start_replication_slot")
 
-    messages = if state.replication_heartbeat_interval > 0, do: ", messages 'true'", else: ""
-
     query =
-      "START_REPLICATION SLOT #{Utils.quote_name(state.slot_name)} LOGICAL 0/0 (proto_version '1', publication_names '#{state.publication_name}'#{messages})"
+      "START_REPLICATION SLOT #{Utils.quote_name(state.slot_name)} LOGICAL 0/0 (proto_version '1', publication_names '#{state.publication_name}')"
 
     {:stream, query, [], state}
   end

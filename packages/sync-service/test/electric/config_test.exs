@@ -3,6 +3,27 @@ defmodule Electric.ConfigTest do
 
   doctest Electric.Config, import: true
 
+  test "performance limits accept zero (off) and reject negative or partial values" do
+    assert Electric.Config.parse_non_negative_limit!("0") == 0
+    assert Electric.Config.parse_non_negative_limit!("128") == 128
+
+    for bad <- ["-1", "1.5", "16MB", ""] do
+      assert_raise Dotenvy.Error, fn -> Electric.Config.parse_non_negative_limit!(bad) end
+    end
+  end
+
+  test "the shape log bound takes a positive byte count and a report or enforce mode" do
+    assert Electric.Config.parse_shape_log_max_bytes!("1048576") == 1_048_576
+
+    for bad <- ["0", "-1", "1.5", "16MB", ""] do
+      assert_raise Dotenvy.Error, fn -> Electric.Config.parse_shape_log_max_bytes!(bad) end
+    end
+
+    assert Electric.Config.parse_shape_log_bound_mode!("report") == :report
+    assert Electric.Config.parse_shape_log_bound_mode!(" Enforce ") == :enforce
+    assert_raise Dotenvy.Error, fn -> Electric.Config.parse_shape_log_bound_mode!("remove") end
+  end
+
   describe "parse_dashboard_listen_address!/2" do
     test "defaults to IPv4 loopback so an enabled dashboard is not exposed on a public interface" do
       assert Electric.Config.parse_dashboard_listen_address!(nil, false) == {127, 0, 0, 1}
@@ -80,6 +101,36 @@ defmodule Electric.ConfigTest do
     end
   end
 
+  test "runtime config wires the time a streamed subset holds its connection" do
+    read_config = runtime_option("ELECTRIC_SUBSET_STREAM_HOLD_TIME", :subset_stream_hold_ms)
+
+    assert read_config.(nil) == nil
+    assert Electric.Config.default(:subset_stream_hold_ms) == 5_000
+    assert read_config.("30s") == 30_000
+    assert read_config.("250") == 250
+    assert read_config.("4294967295ms") == 4_294_967_295
+
+    assert %{subset_stream_hold_ms: 100} = Electric.Application.api(subset_stream_hold_ms: 100)
+
+    original = Application.fetch_env(:electric, :subset_stream_hold_ms)
+
+    on_exit(fn ->
+      case original do
+        {:ok, value} -> Application.put_env(:electric, :subset_stream_hold_ms, value)
+        :error -> Application.delete_env(:electric, :subset_stream_hold_ms)
+      end
+    end)
+
+    Application.put_env(:electric, :subset_stream_hold_ms, 200)
+    assert %{subset_stream_hold_ms: 200} = Electric.Application.api([])
+
+    for invalid <- ["0", "0.5ms", "-1s", "4294967296ms", "5h", "not-a-time"] do
+      assert_raise RuntimeError, ~r/ELECTRIC_SUBSET_STREAM_HOLD_TIME/, fn ->
+        read_config.(invalid)
+      end
+    end
+  end
+
   test "runtime config wires ELECTRIC_MAX_SHAPE_REQUEST_BODY_BYTES and post_shape_requests flag" do
     assert Electric.Config.parse_feature_flags("post_shape_requests") == ["post_shape_requests"]
 
@@ -146,6 +197,30 @@ defmodule Electric.ConfigTest do
     assert_raise RuntimeError, ~r/ELECTRIC_LOG_FORMAT.*invalid log format/, fn ->
       Config.Reader.read!("config/runtime.exs", env: :test, target: Mix.target())
     end
+  end
+
+  # Without an exporter, the SDK sampled and recorded every span and dropped it at its end.
+  @tag skip: not Electric.telemetry_enabled?()
+  test "runtime config disables the tracing SDK when no span is exported" do
+    for variable <- ~w(ELECTRIC_OTLP_ENDPOINT DATABASE_URL ELECTRIC_INSECURE ELECTRIC_SECRET) do
+      original = System.get_env(variable)
+      on_exit(fn -> set_env(variable, original) end)
+    end
+
+    set_env("DATABASE_URL", "postgresql://user:password@localhost:5432/db")
+    set_env("ELECTRIC_INSECURE", "true")
+    set_env("ELECTRIC_SECRET", nil)
+
+    read_config = fn endpoint ->
+      set_env("ELECTRIC_OTLP_ENDPOINT", endpoint)
+
+      "config/runtime.exs"
+      |> Config.Reader.read!(env: :prod, target: Mix.target())
+      |> Keyword.fetch!(:opentelemetry)
+    end
+
+    assert Enum.sort(read_config.(nil)) == [processors: [], sdk_disabled: true]
+    refute Keyword.has_key?(read_config.("http://localhost:4318"), :sdk_disabled)
   end
 
   defp runtime_option(variable, key) do
@@ -303,6 +378,31 @@ defmodule Electric.ConfigTest do
 
     test "api_plug_opts/0" do
       Electric.Application.api_plug_opts()
+    end
+
+    test "api_plug_opts/0 keeps the configured secret out of the router options" do
+      Application.put_env(:electric, :secret, "configured-secret-value")
+      on_exit(fn -> Application.delete_env(:electric, :secret) end)
+      router_opts = Electric.Application.api_plug_opts()
+
+      refute inspect(router_opts, limit: :infinity) =~ "configured-secret-value"
+
+      router_opts = Electric.Plug.Router.init(Keyword.put(router_opts, :api, nil))
+
+      gate = fn token ->
+        conn =
+          Plug.Test.conn(:get, "/v1/shape?table=items")
+          |> Plug.Conn.put_req_header("authorization", "Bearer " <> token)
+
+        try do
+          Electric.Plug.Router.call(conn, router_opts).status
+        catch
+          _kind, _reason -> :reached_handler
+        end
+      end
+
+      assert gate.("configured-secret-value") == :reached_handler
+      assert gate.("wrong-secret-value") == 401
     end
   end
 
@@ -487,6 +587,30 @@ defmodule Electric.ConfigTest do
         )
 
       assert Keyword.fetch!(config[:tweaks], :txn_buffer_max_changes) == 250_000
+    end
+
+    test "the shape log bound opts are threaded into tweaks", ctx do
+      config =
+        Electric.Application.configuration(
+          Keyword.merge(
+            Keyword.take(ctx.initial_config, [:replication_connection_opts]),
+            shape_log_max_bytes: 4096,
+            shape_log_bound_mode: :enforce
+          )
+        )
+
+      assert Keyword.fetch!(config[:tweaks], :shape_log_max_bytes) == 4096
+      assert Keyword.fetch!(config[:tweaks], :shape_log_bound_mode) == :enforce
+    end
+
+    test "the shape log bound is off by default and reports when set", ctx do
+      config =
+        Electric.Application.configuration(
+          Keyword.take(ctx.initial_config, [:replication_connection_opts])
+        )
+
+      assert Keyword.fetch!(config[:tweaks], :shape_log_max_bytes) == nil
+      assert Keyword.fetch!(config[:tweaks], :shape_log_bound_mode) == :report
     end
   end
 

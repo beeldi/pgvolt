@@ -335,8 +335,6 @@ defmodule Electric.ShapeCache.PureFileStorage.LogFile do
   # it references) for the whole lifetime of a serve — including one stalled
   # on a slow client. Bounding the read block bounds the memory each stalled
   # connection can pin.
-  @read_block_bytes 64 * 1024
-
   def stream_jsons(
         %PFS{} = opts,
         log_file_path,
@@ -369,14 +367,14 @@ defmodule Electric.ShapeCache.PureFileStorage.LogFile do
           end
 
         {file, position, binary_rest} ->
-          read_size = min(@read_block_bytes, end_position - position)
+          read_size = min(next_read_size(binary_rest), end_position - position)
 
           case :file.pread(file, position, read_size) do
             {:ok, data} ->
               {jsons, rest} =
                 extract_jsons_from_binary(binary_rest <> data, exclusive_min_offset, nil)
 
-              {jsons, {file, position + byte_size(data), rest}}
+              {maybe_join(jsons, opts), {file, position + byte_size(data), rest}}
 
             :eof ->
               discard_shape_after_data_loss!(
@@ -434,8 +432,8 @@ defmodule Electric.ShapeCache.PureFileStorage.LogFile do
                      exclusive_min_offset,
                      inclusive_max_offset
                    ) do
-                {jsons, :halt} -> {jsons, {file, :done}}
-                {jsons, rest} -> {jsons, {file, rest}}
+                {jsons, :halt} -> {maybe_join(jsons, opts), {file, :done}}
+                {jsons, rest} -> {maybe_join(jsons, opts), {file, rest}}
               end
 
             :eof ->
@@ -482,6 +480,9 @@ defmodule Electric.ShapeCache.PureFileStorage.LogFile do
     <<_key::binary-size(^key_size), _::8, _::8, json_size::64, _::binary>> = tail
     max(@tail_read_block_bytes, @line_overhead + key_size + json_size - byte_size(pending))
   end
+
+  defp next_read_size(<<_::128, key_size::32, _::binary>> = pending),
+    do: max(@tail_read_block_bytes, @line_overhead + key_size - byte_size(pending))
 
   defp next_read_size(_pending), do: @tail_read_block_bytes
 
@@ -537,6 +538,15 @@ defmodule Electric.ShapeCache.PureFileStorage.LogFile do
 
   defp extract_jsons_from_binary(rest, _, _, acc),
     do: {Enum.reverse(acc), rest}
+
+  # A block with an arena ref keeps its entries apart: the refs are resolved one by one.
+  defp maybe_join([_ | _] = jsons, %PFS{join_rows?: true}) do
+    if Enum.all?(jsons, &is_binary/1),
+      do: [{:joined_rows, Enum.intersperse(jsons, ","), length(jsons)}],
+      else: jsons
+  end
+
+  defp maybe_join(jsons, _opts), do: jsons
 
   # Arena-ref entries surface as `{:ref, ref}` for `PayloadArena.resolve_refs/2` to turn back
   # into the payload JSON; inline entries pass through as the stored binary.

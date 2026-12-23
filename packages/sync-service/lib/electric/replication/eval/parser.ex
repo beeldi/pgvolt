@@ -160,12 +160,16 @@ defmodule Electric.Replication.Eval.Parser do
           | {:validate_live?, boolean()}
           | {:collations, %{optional([String.t()]) => boolean() | nil}}
           | {:default_collation_byte_order?, boolean()}
+          | {:nondeterministic_collations, [[String.t()]]}
           | {:max_depth, pos_integer() | :infinity}
 
   @prefix_length String.length("SELECT 1 WHERE ")
 
   # The longest query libpg_query reads, the prefix above included: it refuses 64 KB.
   @max_query_bytes 65_535
+
+  # `x IN (...)`, `BETWEEN SYMMETRIC` and `IS DISTINCT FROM` repeat their operands in the tree.
+  @max_expanded_terms 150_000
 
   @doc """
   The longest where clause, in bytes, that the parser reads.
@@ -177,8 +181,8 @@ defmodule Electric.Replication.Eval.Parser do
     wrapper = "SELECT 1 ORDER BY #{order_by}"
 
     case PgQuery.parse(wrapper) do
-      {:ok, %{stmts: [%{stmt: %{node: {:select_stmt, stmt}}}]} = parse_result} ->
-        do_validate_order_by(stmt, parse_result, columns)
+      {:ok, %{stmts: [%{stmt: %{node: {:select_stmt, stmt}}}]}} ->
+        do_validate_order_by(stmt, columns)
 
       {:ok, _} ->
         {:error, "Unexpected `;` in order by"}
@@ -191,8 +195,8 @@ defmodule Electric.Replication.Eval.Parser do
     end
   end
 
-  defp do_validate_order_by(select_stmt, parse_result, columns) do
-    with {:ok, sort_clause} <- extract_clause(select_stmt, :sort_clause),
+  defp do_validate_order_by(%PgQuery.SelectStmt{sort_clause: sort_clause} = select_stmt, columns) do
+    with :ok <- sort_keys_only(select_stmt),
          {:ok, _} <-
            Walker.reduce(
              %Array{elements: sort_clause},
@@ -200,7 +204,7 @@ defmodule Electric.Replication.Eval.Parser do
              :ok,
              Map.new(columns, fn %{name: name} -> {[name], :unknown} end)
            ),
-         {:ok, deparsed} <- deparse_order_by(parse_result) do
+         {:ok, deparsed} <- deparse_order_by(sort_clause) do
       {:ok, deparsed}
     else
       {:error, {location, reason}} ->
@@ -211,14 +215,34 @@ defmodule Electric.Replication.Eval.Parser do
     end
   end
 
-  defp deparse_order_by(parse_result) do
-    case PgQuery.protobuf_to_query(parse_result) do
-      {:ok, full_query} ->
-        # The full query is "SELECT 1 ORDER BY <normalized>", extract the ORDER BY part
-        case String.split(full_query, " ORDER BY ", parts: 2) do
-          [_, order_by_part] -> {:ok, order_by_part}
-          _ -> {:error, "Failed to extract ORDER BY clause from deparsed query"}
-        end
+  @order_by_fields [:target_list, :sort_clause, :__uf__]
+  @sort_keys_only Map.drop(
+                    %PgQuery.SelectStmt{op: :SETOP_NONE, limit_option: :LIMIT_OPTION_DEFAULT},
+                    @order_by_fields
+                  )
+
+  defp sort_keys_only(select_stmt) do
+    if Map.drop(select_stmt, @order_by_fields) == @sort_keys_only,
+      do: :ok,
+      else: {:error, "malformed query ending with SQL clauses"}
+  end
+
+  defp deparse_order_by(sort_clause) do
+    %PgQuery.ParseResult{
+      version: 170_007,
+      stmts: [
+        %PgQuery.RawStmt{
+          stmt: %PgQuery.Node{node: {:select_stmt, %PgQuery.SelectStmt{sort_clause: sort_clause}}}
+        }
+      ]
+    }
+    |> PgQuery.protobuf_to_query()
+    |> case do
+      {:ok, "SELECT ORDER BY " <> order_by_part} ->
+        {:ok, order_by_part}
+
+      {:ok, _} ->
+        {:error, "Failed to extract ORDER BY clause from deparsed query"}
 
       {:error, reason} ->
         {:error, "Failed to deparse ORDER BY: #{inspect(reason)}"}
@@ -237,6 +261,21 @@ defmodule Electric.Replication.Eval.Parser do
 
   # Structural nodes that are always present in valid ORDER BY clauses
   defp check_valid_refs(%PgQuery.SortBy{}, _, _), do: {:ok, :ok}
+  # Postgres alone sorts a subset, so unlike in a where clause any collation it knows is fine. Its
+  # answer to a schema would tell a client which schemas the database has.
+  defp check_valid_refs(%PgQuery.CollateClause{collname: name, location: location}, _, _) do
+    case Enum.map(name, fn %PgQuery.Node{node: {:string, %{sval: part}}} -> part end) do
+      [_name] ->
+        {:ok, :ok}
+
+      ["pg_catalog", _name] ->
+        {:ok, :ok}
+
+      _ ->
+        {:error, {location, "a collation is named without its schema, unless it is pg_catalog"}}
+    end
+  end
+
   defp check_valid_refs(%PgQuery.Node{}, _, _), do: {:ok, :ok}
   defp check_valid_refs(%PgQuery.String{}, _, _), do: {:ok, :ok}
   defp check_valid_refs(%PgQuery.A_Const{}, _, _), do: {:ok, :ok}
@@ -364,9 +403,14 @@ defmodule Electric.Replication.Eval.Parser do
   @doc """
   Parses a query into a Postgres AST
   """
-  def parse_query(nil), do: {:ok, nil}
-  def parse_query(query) when is_binary(query), do: get_where_internal_ast(query)
-  def parse_query(ast) when is_map(ast), do: {:ok, ast}
+  def parse_query(query, opts \\ [])
+  def parse_query(nil, _opts), do: {:ok, nil}
+
+  def parse_query(query, opts) when is_binary(query) do
+    with :ok <- check_where_nesting(query, opts), do: get_where_internal_ast(query)
+  end
+
+  def parse_query(ast, _opts) when is_map(ast), do: {:ok, ast}
 
   # The clause is turned back into SQL by libpg_query (`rebuild_query_with_substituted_parts/2`),
   # which recurses on the C stack of the scheduler thread running it, one frame per level, and
@@ -399,6 +443,87 @@ defmodule Electric.Replication.Eval.Parser do
 
   defp nested_within?(_value, _budget), do: true
 
+  # libpg_query parses on the scheduler's C stack; the default one overflows from a scanned depth of 2,400.
+  @max_scanned_where_depth 1_000
+  @max_scanned_order_by_depth 100
+
+  @doc false
+  @spec check_order_by_nesting(String.t()) :: :ok | {:error, String.t()}
+  def check_order_by_nesting(order_by) do
+    check_scanned_depth(
+      order_by,
+      @max_scanned_order_by_depth,
+      "the order by clause nests deeper than #{@max_scanned_order_by_depth} levels"
+    )
+  end
+
+  defp check_where_nesting(query, opts) do
+    case Keyword.get(opts, :max_depth, @max_expression_depth) do
+      :infinity ->
+        :ok
+
+      max_depth ->
+        check_scanned_depth(
+          query,
+          @max_scanned_where_depth,
+          "the where clause nests deeper than #{max_depth} levels"
+        )
+    end
+  end
+
+  defp check_scanned_depth(text, limit, message) do
+    case PgQuery.Parser.scan_query(text) do
+      {:ok, scan_result} ->
+        if scanned_depth(scan_result) > limit, do: {:error, message}, else: :ok
+
+      {:error, _} ->
+        :ok
+    end
+  end
+
+  @scan_openers [:ASCII_40, :ASCII_91, :CASE]
+  @scan_closers [:ASCII_41, :ASCII_93, :END_P]
+  @scan_separators [:ASCII_44, :AND, :OR, :WHEN, :THEN, :ELSE]
+
+  defp scanned_depth(scan_result) do
+    scan_result
+    |> scanned_tokens([])
+    |> Enum.reduce([{0, 0, 0}], &scan_token/2)
+    |> close_scanned_groups()
+  end
+
+  defp scanned_tokens(<<>>, tokens), do: Enum.reverse(tokens)
+
+  defp scanned_tokens(<<2::5, 2::3, rest::binary>>, tokens) do
+    {size, rest} = Protox.Varint.decode(rest)
+    <<token::binary-size(^size), rest::binary>> = rest
+    scanned_tokens(rest, [PgQuery.ScanToken.decode!(token).token | tokens])
+  end
+
+  defp scanned_tokens(scan_result, tokens) do
+    {tag, wire_type, rest} = Protox.Decode.parse_key(scan_result)
+    {_value, rest} = Protox.Decode.parse_unknown(tag, wire_type, rest)
+    scanned_tokens(rest, tokens)
+  end
+
+  defp scan_token(token, [{seg, child, done} | parents]) when token in @scan_openers,
+    do: [{0, 0, 0}, {seg + 1, child, done} | parents]
+
+  defp scan_token(token, [group, {seg, child, done} | parents]) when token in @scan_closers,
+    do: [{seg, max(child, scanned_group_depth(group)), done} | parents]
+
+  defp scan_token(token, [{seg, child, done} | parents]) when token in @scan_separators,
+    do: [{1, 0, max(done, seg + child)} | parents]
+
+  defp scan_token(_token, [{seg, child, done} | parents]), do: [{seg + 1, child, done} | parents]
+
+  defp scanned_group_depth({seg, child, done}), do: 1 + max(done, seg + child)
+
+  defp close_scanned_groups([group]), do: scanned_group_depth(group)
+
+  defp close_scanned_groups([group, {seg, child, done} | parents]),
+    do: close_scanned_groups([{seg, max(child, scanned_group_depth(group)), done} | parents])
+
   defp validate_shallow_where_ast(ast, opts) do
     params = Keyword.get(opts, :params, %{})
     refs = Keyword.get(opts, :refs, %{})
@@ -408,7 +533,9 @@ defmodule Electric.Replication.Eval.Parser do
     env = %{
       env
       | collations: Keyword.get(opts, :collations, %{}),
-        default_collation_byte_order?: Keyword.get(opts, :default_collation_byte_order?, false)
+        default_collation_byte_order?: Keyword.get(opts, :default_collation_byte_order?, false),
+        nondeterministic_collations:
+          MapSet.new(Keyword.get(opts, :nondeterministic_collations, []))
     }
 
     env = parser_env(env, Keyword.get(opts, :validate_live?, true))
@@ -416,7 +543,9 @@ defmodule Electric.Replication.Eval.Parser do
     context = %{
       params: params,
       refs: refs,
-      env: env
+      env: env,
+      max_expanded_terms:
+        if(Keyword.get(opts, :max_depth) == :infinity, do: :infinity, else: @max_expanded_terms)
     }
 
     with {:ok, value, computed_params} <- parse_where_stmt(ast, context),
@@ -494,7 +623,8 @@ defmodule Electric.Replication.Eval.Parser do
           {:ok, Expr.t()} | {:error, String.t()}
   def parse_and_validate_expression(query, opts \\ [])
       when is_binary(query) and is_list(opts) do
-    with {:ok, ast} <- get_where_internal_ast(query) do
+    with :ok <- check_where_nesting(query, opts),
+         {:ok, ast} <- get_where_internal_ast(query) do
       validate_where_ast(ast, opts)
     end
   end
@@ -552,6 +682,7 @@ defmodule Electric.Replication.Eval.Parser do
 
   defp parse_where_stmt(stmt, %{env: env} = context) do
     with {:ok, {ast, %{resolved_params: resolved_params}}} <- query_to_ast(stmt, context),
+         :ok <- refuse_rows([ast]),
          {:ok, result} <- reduce_node(ast, env) do
       case result do
         %UnknownConst{} = unknown -> {:ok, infer_unknown(unknown), resolved_params}
@@ -561,16 +692,29 @@ defmodule Electric.Replication.Eval.Parser do
   end
 
   defp query_to_ast(stmt, context) do
+    max_terms = Map.get(context, :max_expanded_terms, @max_expanded_terms)
+
     Walker.accumulating_fold(
       stmt,
-      &node_to_ast/4,
+      fn node, children, acc, ctx ->
+        with :ok <- validate_row_position(node, children),
+             do: node_to_ast(node, children, acc, ctx)
+      end,
       fn preimage, postimage, _, acc, _ ->
-        with {:ok, acc} <- maybe_save_used_param(acc, postimage) do
+        with {:ok, acc} <- maybe_save_used_param(acc, postimage, max_terms) do
           if is_struct(preimage, PgQuery.SubLink) do
             {:ok, %{acc | encountered_sublinks: acc.encountered_sublinks + 1}}
           else
             {:ok, acc}
           end
+        else
+          {:error, :too_many_terms} ->
+            {:error,
+             {Map.get(preimage, :location, 0),
+              "the where clause expands to more than #{max_terms} terms once repeated operands are counted"}}
+
+          error ->
+            error
         end
       end,
       %{used_params: MapSet.new(), resolved_params: %{}, encountered_sublinks: 0},
@@ -578,13 +722,41 @@ defmodule Electric.Replication.Eval.Parser do
     )
   end
 
-  defp maybe_save_used_param(acc, postimage) when is_struct(postimage) do
-    acc
-    |> count_used_param(postimage)
-    |> save_used_param(postimage)
+  # The evaluator has no composite values. A row can be compared with other rows, looked up in a
+  # subquery and tested for null, each of which works on its elements; it has no meaning elsewhere.
+  @row_operator_kinds [
+    :AEXPR_OP,
+    :AEXPR_IN,
+    :AEXPR_BETWEEN,
+    :AEXPR_NOT_BETWEEN,
+    :AEXPR_BETWEEN_SYM,
+    :AEXPR_NOT_BETWEEN_SYM
+  ]
+
+  defp validate_row_position(%PgQuery.A_Expr{kind: kind}, _) when kind in @row_operator_kinds,
+    do: :ok
+
+  defp validate_row_position(%struct{}, _)
+       when struct in [PgQuery.Node, PgQuery.List, PgQuery.NullTest, PgQuery.SubLink],
+       do: :ok
+
+  defp validate_row_position(_node, children),
+    do: children |> Map.values() |> List.flatten() |> refuse_rows()
+
+  defp refuse_rows(nodes) do
+    case Enum.find(nodes, &is_struct(&1, RowExpr)) do
+      nil -> :ok
+      %RowExpr{location: location} -> {:error, {location, "a row is not supported here"}}
+    end
   end
 
-  defp maybe_save_used_param(acc, _), do: {:ok, acc}
+  defp maybe_save_used_param(acc, postimage, max_terms) when is_struct(postimage) do
+    acc
+    |> count_used_param(postimage)
+    |> save_used_param(postimage, max_terms)
+  end
+
+  defp maybe_save_used_param(acc, _, _), do: {:ok, acc}
 
   defp count_used_param(acc, %UnknownConst{meta: %{param_ref: ref}}),
     do:
@@ -592,7 +764,7 @@ defmodule Electric.Replication.Eval.Parser do
 
   defp count_used_param(acc, _), do: acc
 
-  defp save_used_param(acc, param) do
+  defp save_used_param(acc, param, max_terms) do
     # Given an AST, we want to find any arguments that used to be refs but got replaced.
     # We'll save them so that they can be reused thus avoiding type conflicts.
     # Main mapper from query to AST can return nested AST, so we need to accumulating_fold the
@@ -601,33 +773,44 @@ defmodule Electric.Replication.Eval.Parser do
     Walker.reduce(
       param,
       fn
-        %Const{meta: %{param_ref: ref}, type: type} = const, acc, _ ->
+        _, {_acc, terms}, _ when is_integer(max_terms) and terms >= max_terms ->
+          {:error, :too_many_terms}
+
+        %Const{meta: %{param_ref: ref}, type: type} = const, {acc, terms}, _ ->
           case Map.fetch(acc.resolved_params, ref) do
             {:ok, %Const{type: ^type}} ->
-              {:ok, acc}
+              {:ok, {acc, terms + 1}}
 
             :error ->
               {:ok,
-               %{acc | resolved_params: Map.put(acc.resolved_params, ref, %{const | meta: %{}})}}
+               {%{acc | resolved_params: Map.put(acc.resolved_params, ref, %{const | meta: %{}})},
+                terms + 1}}
 
             {:ok, %Const{type: other_type}} ->
               {:error, "type conflict for $#{ref}: #{readable(type)} and #{readable(other_type)}"}
           end
 
-        _, acc, _ ->
-          {:ok, acc}
+        _, {acc, terms}, _ ->
+          {:ok, {acc, terms + 1}}
       end,
-      acc
+      {acc, 0}
     )
+    |> without_term_count()
   end
 
-  defp reduce_node(%Const{} = const, _env), do: {:ok, const}
+  defp without_term_count({:ok, {acc, _terms}}), do: {:ok, acc}
+  defp without_term_count(error), do: error
+
+  @exact_integer_cast "exact_integer_cast"
+
+  defp reduce_node(%Const{} = const, env), do: validate_exact_integers(const, env)
   defp reduce_node(%Ref{} = ref, _env), do: {:ok, ref}
   defp reduce_node(%UnknownConst{} = unknown, _env), do: {:ok, unknown}
 
   defp reduce_node(%Array{elements: elements} = array, env) do
-    with {:ok, elements} <- Utils.map_while_ok(elements, &reduce_node(&1, env)) do
-      do_maybe_reduce(%{array | elements: elements})
+    with {:ok, elements} <- Utils.map_while_ok(elements, &reduce_node(&1, env)),
+         {:ok, reduced} <- do_maybe_reduce(%{array | elements: elements}) do
+      validate_exact_integers(reduced, env)
     end
   end
 
@@ -656,10 +839,18 @@ defmodule Electric.Replication.Eval.Parser do
     end
   end
 
+  defp reduce_node(%Func{name: @exact_integer_cast, args: [arg]}, env) do
+    with {:ok, reduced} <- reduce_node(arg, env),
+         :ok <- check_exact_integers(reduced) do
+      {:ok, reduced}
+    end
+  end
+
   defp reduce_node(%Func{args: args} = func, env) do
     with {:ok, args} <- Utils.map_while_ok(args, &reduce_node(&1, env)),
-         :ok <- validate_folded_cast(func, args, env) do
-      do_maybe_reduce(%{func | args: args})
+         :ok <- validate_folded_cast(func, args, env),
+         {:ok, reduced} <- do_maybe_reduce(%{func | args: args}) do
+      validate_exact_integers(reduced, env)
     end
   end
 
@@ -962,6 +1153,19 @@ defmodule Electric.Replication.Eval.Parser do
     end
   end
 
+  # `ROW(a, b) IS NULL` is true when every field is null, and `ROW(a, b) IS NOT NULL` when none is
+  defp node_to_ast(
+         %PgQuery.NullTest{} = test,
+         %{arg: %RowExpr{elements: elements}},
+         acc,
+         ctx
+       ) do
+    with {:ok, tests} <-
+           Utils.map_while_ok(elements, &node_to_ast(test, %{arg: &1}, acc, ctx)) do
+      build_bool_chain(%{name: "and", impl: &pg_and/2, strict?: false}, tests, test.location)
+    end
+  end
+
   defp node_to_ast(
          %PgQuery.NullTest{argisrow: false, location: loc} = test,
          %{arg: arg},
@@ -1029,7 +1233,7 @@ defmodule Electric.Replication.Eval.Parser do
          %PgQuery.SubLink{location: location, oper_name: [], sub_link_type: :ANY_SUBLINK},
          %{testexpr: testexpr},
          %{encountered_sublinks: nth_sublink},
-         %{refs: refs}
+         %{refs: refs, env: env}
        ) do
     testexpr_valid? =
       is_struct(testexpr, Ref) or
@@ -1047,6 +1251,9 @@ defmodule Electric.Replication.Eval.Parser do
         {:error,
          {location,
           "left side of `IN (SELECT ...)` has type #{readable(testexpr.type)} but subquery returns #{readable(Map.fetch!(refs, sublink_key))}"}}
+
+      nondeterministic_sublink?(testexpr, sublink_key, env) ->
+        {:error, {location, nondeterministic_error("`IN (SELECT ...)`")}}
 
       true ->
         {:ok,
@@ -1121,8 +1328,18 @@ defmodule Electric.Replication.Eval.Parser do
     {:ok, items}
   end
 
+  defp node_to_ast(%PgQuery.RowExpr{location: location}, %{args: []}, _, _),
+    do: {:error, {location, "a row needs at least one entry"}}
+
   defp node_to_ast(%PgQuery.RowExpr{location: location}, %{args: args}, _, _) do
-    {:ok, %RowExpr{elements: args, type: {:row, Enum.map(args, & &1.type)}, location: location}}
+    # A literal has no type until something it is compared with gives it one
+    types =
+      Enum.map(args, fn
+        %UnknownConst{} -> :unknown
+        arg -> arg.type
+      end)
+
+    {:ok, %RowExpr{elements: args, type: {:row, types}, location: location}}
   end
 
   # Postgres orders the snapshot by the database collation; this evaluator filters the live tail
@@ -1137,7 +1354,9 @@ defmodule Electric.Replication.Eval.Parser do
     case children |> Map.get(:collname, []) |> List.wrap() do
       collation when collation in @byte_order_collations ->
         with {:ok, [arg]} <- cast_unknowns([arg], [:text], env) do
-          {:ok, collate(arg, List.last(collation), loc)}
+          if collatable_type?(arg.type),
+            do: {:ok, collate(arg, List.last(collation), loc)},
+            else: {:error, {loc, "collations are not supported by type #{readable(arg.type)}"}}
         end
 
       other ->
@@ -1341,9 +1560,22 @@ defmodule Electric.Replication.Eval.Parser do
      end)}
   end
 
+  @row_comparisons ~w(= <> < <= > >=)
+
   # Returns an unreduced function so that caller has access to args
   @spec find_operator_func([String.t()], [term(), ...], non_neg_integer(), Env.t()) ::
           {:ok, %Func{}} | {:error, {non_neg_integer(), String.t()}}
+  defp find_operator_func([name], [%RowExpr{} = left, %RowExpr{} = right], location, env)
+       when name in @row_comparisons and length(left.elements) == length(right.elements),
+       do: compare_rows(name, Enum.zip(left.elements, right.elements), location, env)
+
+  defp find_operator_func(_name, [left | right], location, _env)
+       when is_struct(left, RowExpr) or is_struct(hd(right), RowExpr) do
+    {:error,
+     {location,
+      "a row can only be compared with a row of the same length, using =, <>, <, <=, > or >="}}
+  end
+
   defp find_operator_func(name, args, location, %Env{} = env) do
     # Operators cannot have arity other than 1 or 2
     arity = if(match?([_, _], args), do: 2, else: 1)
@@ -1361,6 +1593,43 @@ defmodule Electric.Replication.Eval.Parser do
     end
   end
 
+  # Two rows are equal when every pair is, and unequal when one pair is. To order them, Postgres
+  # goes from left to right and stops at the first pair that is unequal or null.
+  defp compare_rows(name, [{left, right}], location, env),
+    do: find_operator_func([name], [left, right], location, env)
+
+  defp compare_rows(name, [{left, right} | rest], location, env) when name in ["=", "<>"] do
+    with {:ok, first} <- find_operator_func([name], [left, right], location, env),
+         {:ok, rest} <- compare_rows(name, rest, location, env) do
+      if name == "=",
+        do: build_and(first, rest, location),
+        else: build_or(first, rest, location)
+    end
+  end
+
+  defp compare_rows(name, [{left, right} | rest], location, env) do
+    with {:ok, equal} <- find_operator_func(["="], [left, right], location, env),
+         {:ok, first} <-
+           find_operator_func([String.first(name)], [left, right], location, env),
+         {:ok, rest} <- compare_rows(name, rest, location, env) do
+      {:ok,
+       %Func{
+         name: "row_order",
+         args: [equal, first, rest],
+         type: :bool,
+         implementation: &row_order/3,
+         strict?: false,
+         location: location
+       }}
+    end
+  end
+
+  defp build_and(left, right, location),
+    do: build_bool_chain(%{name: "and", impl: &pg_and/2, strict?: false}, [left, right], location)
+
+  defp build_or(left, right, location),
+    do: build_bool_chain(%{name: "or", impl: &pg_or/2, strict?: false}, [left, right], location)
+
   @text_ordering ~w("<" "<=" ">" ">=" greatest least)
 
   defp validate_text_order(
@@ -1373,7 +1642,65 @@ defmodule Electric.Replication.Eval.Parser do
     validate_byte_order(types, args, location, env, "text ordering")
   end
 
+  @text_equality ~w("=" "<>" "@>" "<@" "&&" "~~" "!~~")
+
+  defp validate_text_order(
+         %{name: name, args: types},
+         args,
+         location,
+         %{validate_live?: true} = env
+       )
+       when name in @text_equality do
+    if Enum.any?(types, &collatable_type?/1) and nondeterministic_collation(args, env) == true,
+      do: {:error, {location, nondeterministic_error("text comparison")}},
+      else: :ok
+  end
+
   defp validate_text_order(_concrete, _args, _location, _env), do: :ok
+
+  defp nondeterministic_error(operation),
+    do:
+      ~s|#{operation} needs a deterministic collation because Postgres compares with the column's collation. To compare bytes, add COLLATE "C" to the column|
+
+  defp nondeterministic_sublink?(_testexpr, _sublink_key, %{validate_live?: false}), do: false
+
+  defp nondeterministic_sublink?(testexpr, sublink_key, env) do
+    elements = if is_struct(testexpr, RowExpr), do: testexpr.elements, else: [testexpr]
+
+    collations =
+      for element <- elements,
+          collatable_type?(element.type),
+          do: nondeterministic_collation([element], env)
+
+    true in collations or
+      (MapSet.member?(env.nondeterministic_collations, sublink_key) and
+         not (collations != [] and Enum.all?(collations, &(&1 == :explicit))))
+  end
+
+  # True, false, or :explicit where a byte-order collation is pinned, which wins as in Postgres.
+  defp nondeterministic_collation(args, env),
+    do: Enum.reduce(args, false, &merge_nondeterministic(arg_collation(&1, env), &2))
+
+  defp merge_nondeterministic(:explicit, _), do: :explicit
+  defp merge_nondeterministic(_, :explicit), do: :explicit
+  defp merge_nondeterministic(left, right), do: left or right
+
+  defp arg_collation(%Ref{collation: collation}, _) when collation in ["C", "POSIX"],
+    do: :explicit
+
+  defp arg_collation(%Func{name: name}, _) when name in ["COLLATE C", "COLLATE POSIX"],
+    do: :explicit
+
+  defp arg_collation(%Ref{path: path, type: type}, env),
+    do: collatable_type?(type) and MapSet.member?(env.nondeterministic_collations, path)
+
+  defp arg_collation(%{type: type} = node, env) do
+    if collatable_type?(type),
+      do: nondeterministic_collation(Map.get(node, :args) || Map.get(node, :elements, []), env),
+      else: false
+  end
+
+  defp arg_collation(_node, _env), do: false
 
   # A row-dependent COALESCE can pass a nondeterministic collation into a comparison in
   # regenerated subquery SQL. Check it after folding constants, like the DNF planner did.
@@ -1636,7 +1963,7 @@ defmodule Electric.Replication.Eval.Parser do
 
          case Map.fetch(env.implicit_casts, {from_type, to_type}) do
            {:ok, :as_is} ->
-             arg
+             exact_integer_cast(arg, from_type, to_type, env)
 
            {:ok, impl} ->
              %Func{
@@ -1667,7 +1994,7 @@ defmodule Electric.Replication.Eval.Parser do
        %{type: {:array, from_type}} = arg, {:array, to_type} ->
          case Map.fetch!(env.implicit_casts, {from_type, to_type}) do
            :as_is ->
-             arg
+             exact_integer_cast(arg, from_type, to_type, env)
 
            impl ->
              %Func{
@@ -1685,7 +2012,7 @@ defmodule Electric.Replication.Eval.Parser do
 
          case Map.fetch!(env.implicit_casts, {from_type, to_type}) do
            :as_is ->
-             arg
+             exact_integer_cast(arg, from_type, to_type, env)
 
            impl ->
              %Func{
@@ -1713,6 +2040,50 @@ defmodule Electric.Replication.Eval.Parser do
        do: throw({:error, {loc, "int8 literal exceeds the exact float64 integer range"}})
 
   defp check_implicit_precision(_arg, _target, _env), do: :ok
+
+  @float_backed_types [:numeric, :float4, :float8]
+
+  defp exact_integer_cast(%Const{} = arg, from, to, %{validate_live?: true})
+       when from in [:int2, :int4, :int8] and to in @float_backed_types do
+    case check_exact_integers(arg) do
+      :ok -> arg
+      error -> throw(error)
+    end
+  end
+
+  defp exact_integer_cast(%node{} = arg, from, to, %{validate_live?: true})
+       when node in [Func, Array] and from in [:int2, :int4, :int8] and
+              to in @float_backed_types do
+    %Func{
+      location: arg.location,
+      type: arg.type,
+      args: [arg],
+      implementation: &Function.identity/1,
+      name: @exact_integer_cast
+    }
+  end
+
+  defp exact_integer_cast(arg, _from, _to, _env), do: arg
+
+  defp validate_exact_integers(%Const{type: type} = const, %{validate_live?: true})
+       when type in @float_backed_types or
+              (is_tuple(type) and elem(type, 0) == :array and elem(type, 1) in @float_backed_types) do
+    with :ok <- check_exact_integers(const), do: {:ok, const}
+  end
+
+  defp validate_exact_integers(node, _env), do: {:ok, node}
+
+  defp check_exact_integers(%Const{value: value, location: loc}) do
+    if inexact_integer?(value),
+      do: {:error, {loc, "integer value exceeds the exact float64 integer range"}},
+      else: :ok
+  end
+
+  defp check_exact_integers(_node), do: :ok
+
+  defp inexact_integer?(value) when is_integer(value), do: abs(value) > @max_exact_float64_integer
+  defp inexact_integer?(values) when is_list(values), do: Enum.any?(values, &inexact_integer?/1)
+  defp inexact_integer?(_value), do: false
 
   defp cast_unknowns(processed_args, arg_list, env) do
     {:ok,

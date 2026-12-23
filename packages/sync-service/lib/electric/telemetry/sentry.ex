@@ -18,7 +18,19 @@ defmodule Electric.Telemetry.Sentry do
   def add_logger_handler(id \\ @default_handler_id, opts \\ [])
 
   with_telemetry Sentry.LoggerHandler do
-    @default_config %{metadata: :all, capture_log_messages: true, level: :error}
+    @logger_metadata_keys [
+      :application,
+      :mfa,
+      :file,
+      :line,
+      :pid,
+      :request_id,
+      :stack_id,
+      :shape_handle,
+      :pool_role,
+      :is_connection_process?
+    ]
+    @default_config %{metadata: @logger_metadata_keys, capture_log_messages: true, level: :error}
 
     def add_logger_handler(id, opts) do
       config = Map.merge(@default_config, Map.new(opts))
@@ -40,6 +52,7 @@ defmodule Electric.Telemetry.Sentry do
 
   @doc false
   with_telemetry Sentry.PlugContext do
+    alias Electric.Plug.Utils
     alias Electric.Telemetry.RequestValues
 
     def put_request_context(conn, opts) do
@@ -62,7 +75,26 @@ defmodule Electric.Telemetry.Sentry do
 
         conn
       else
-        Sentry.PlugContext.call(conn, opts)
+        %{
+          conn
+          | query_string: Utils.redact_query_string(conn.query_string),
+            query_params: %Plug.Conn.Unfetched{aspect: :query_params},
+            params: %Plug.Conn.Unfetched{aspect: :params},
+            req_headers: Enum.map(conn.req_headers, &redact_url_header/1)
+        }
+        |> Sentry.PlugContext.build_request_interface_data(opts)
+        |> Sentry.Context.set_request_context()
+
+        conn
+      end
+    end
+
+    defp redact_url_header({name, value}) do
+      if RequestValues.url_header?(name) do
+        uri = URI.parse(value)
+        {name, URI.to_string(%{uri | query: Utils.redact_query_string(uri.query)})}
+      else
+        {name, value}
       end
     end
   else
@@ -74,9 +106,8 @@ defmodule Electric.Telemetry.Sentry do
   request value redaction is enabled, it also removes request data and
   free-form error details from request events.
 
-  Bandit reports a request that crashes with its whole `Plug.Conn` as logger
-  metadata, and the logger handler keeps every metadata key, so the event's
-  `logger_metadata` drops `:conn`: its headers and query string hold the secret.
+  The event's `logger_metadata` keeps only the keys the logger handler lists:
+  Bandit logs a request's `Plug.Conn` and the router options as metadata.
   """
   @spec scrub_request_credentials(term()) :: term()
 
@@ -94,17 +125,20 @@ defmodule Electric.Telemetry.Sentry do
           Map.update!(event, :request, &scrub_request/1)
         end
 
-      drop_logged_conn(event)
+      take_logged_metadata(event)
     end
 
     def scrub_request_credentials(event), do: event
 
-    defp drop_logged_conn(
-           %Sentry.Event{extra: %{logger_metadata: %{conn: _} = metadata} = extra} = event
+    defp take_logged_metadata(
+           %Sentry.Event{extra: %{logger_metadata: %{} = metadata} = extra} = event
          ),
-         do: %{event | extra: %{extra | logger_metadata: Map.delete(metadata, :conn)}}
+         do: %{
+           event
+           | extra: %{extra | logger_metadata: Map.take(metadata, @logger_metadata_keys)}
+         }
 
-    defp drop_logged_conn(event), do: event
+    defp take_logged_metadata(event), do: event
 
     defp scrub_request(%_{} = request) do
       %{

@@ -4,11 +4,10 @@ PgVolt is an independent fork of ElectricSQL, maintained by Beeldi. It is not
 upstream ElectricSQL, and it is not covered by upstream's security policy.
 
 Report here every vulnerability you find in this code, whether it comes from a change
-this fork made or from **stock upstream** code it carries. A flaw that also affects stock
-upstream is reported to upstream as soon as we receive it, and you may report it there
-directly as well. We ship our own fix on the timeline below without waiting for an
-upstream release, and we coordinate public advisory publication with upstream (respecting
-upstream's stated disclosure window, up to 90 days) so upstream users have time to patch.
+this fork made or from **stock upstream** code it carries. If the flaw also affects stock
+upstream, you may report it to upstream as well, under upstream's own policy. We ship our
+fix on the timeline below and publish our advisory once that fix is released, without
+waiting for an upstream release or disclosure window.
 
 ## Reporting a Vulnerability
 
@@ -64,6 +63,5 @@ is triaged on the same timeline as a direct report.
 ## Disclosure
 
 We follow coordinated disclosure. Please do not publish details before a fix is
-released. Once a fix is released (and any upstream disclosure window has closed, for flaws
-that also affect stock upstream), we publish a security advisory in this repository and
+released. Once a fix is released, we publish a security advisory in this repository and
 credit the reporter unless they ask not to be named.

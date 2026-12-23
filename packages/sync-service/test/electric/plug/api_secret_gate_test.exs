@@ -5,6 +5,21 @@ defmodule Electric.Plug.ApiSecretGateTest do
 
   @secret "super-secret-value"
 
+  defmodule MountingRouter do
+    use Plug.Router, copy_opts_to_assign: :electric
+
+    plug :match
+    plug :dispatch
+
+    forward "/fixed",
+      to: Electric.Plug.Router,
+      init_opts: [secret: "super-secret-value", stack_id: "gate-test", api: nil]
+
+    match "/sync/*glob" do
+      Plug.forward(conn, glob, Electric.Plug.Router, conn.assigns.electric)
+    end
+  end
+
   # Driven through the real router, not `authenticate/2` directly: the defect lived in the gap
   # between gate and dispatch, which an isolated call cannot see. `api: nil` makes anything reaching
   # a handler crash, so a 401 proves the gate held and anything else proves it did not.
@@ -18,7 +33,7 @@ defmodule Electric.Plug.ApiSecretGateTest do
       end)
 
     try do
-      conn = Electric.Plug.Router.call(conn, router_opts)
+      conn = Keyword.get(opts, :router, Electric.Plug.Router).call(conn, router_opts)
       {:completed, conn.status}
     catch
       kind, _reason -> {:reached_handler, kind}
@@ -129,6 +144,66 @@ defmodule Electric.Plug.ApiSecretGateTest do
                  secret: nil,
                  headers: [{"authorization", "Bearer anything"}]
                )
+    end
+  end
+
+  describe "the gate holds when another Plug.Router forwards to this one" do
+    for prefix <- ["/sync", "/fixed"] do
+      @prefix prefix
+
+      test "shape routes under #{prefix} need the secret" do
+        for {method, path} <- [
+              get: "/v1/shape?table=users",
+              post: "/v1/shape?table=users",
+              delete: "/v1/shape?table=users",
+              get: "/v1/shape/multiplex"
+            ] do
+          assert {:completed, 401} = request(method, @prefix <> path, router: MountingRouter)
+        end
+
+        assert {:reached_handler, _} =
+                 request(:get, "#{@prefix}/v1/shape?table=users&secret=#{@secret}",
+                   router: MountingRouter
+                 )
+      end
+
+      test "the admin route under #{prefix} needs the bearer secret" do
+        reclaim = @prefix <> "/v1/admin/shape-generations/reclaim"
+
+        assert {:completed, 401} = request(:post, reclaim, router: MountingRouter)
+
+        assert {:completed, 401} =
+                 request(:post, "#{reclaim}?secret=#{@secret}", router: MountingRouter)
+
+        assert {:completed, 400} =
+                 request(:post, reclaim,
+                   router: MountingRouter,
+                   headers: [{"authorization", "Bearer #{@secret}"}]
+                 )
+      end
+
+      test "health, the root and preflight under #{prefix} stay open" do
+        assert {:completed, status} =
+                 request(:get, @prefix <> "/v1/health", router: MountingRouter)
+
+        assert status != 401
+        assert {:completed, 200} = request(:get, @prefix <> "/", router: MountingRouter)
+
+        assert {:completed, 204} =
+                 request(:options, @prefix <> "/v1/shape", router: MountingRouter)
+      end
+    end
+
+    test "the admin route does not exist in insecure mode under a mount" do
+      assert {:completed, 401} =
+               request(:post, "/sync/v1/admin/shape-generations/reclaim",
+                 router: MountingRouter,
+                 secret: nil,
+                 headers: [{"authorization", "Bearer anything"}]
+               )
+
+      assert {:reached_handler, _} =
+               request(:get, "/sync/v1/shape?table=users", router: MountingRouter, secret: nil)
     end
   end
 end

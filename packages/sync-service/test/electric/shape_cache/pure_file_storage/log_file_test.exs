@@ -17,6 +17,13 @@ defmodule Electric.ShapeCache.PureFileStorage.LogFileTest do
 
   defp off(tx, op), do: %LogOffset{tx_offset: tx, op_offset: op}
 
+  defp run_traced(trace_specs, fun) do
+    task = Task.async(fn -> receive do: (:go -> fun.()) end)
+    Support.Trace.trace_calls(trace_specs, pid: task.pid)
+    send(task.pid, :go)
+    {Task.await(task), Support.Trace.collect_traced_calls()}
+  end
+
   defp until_offset(path, min, max),
     do:
       %PureFileStorage{}
@@ -266,6 +273,41 @@ defmodule Electric.ShapeCache.PureFileStorage.LogFileTest do
       :ok = :file.close(file)
 
       assert until_offset(path, off(1, 0), off(1, 3)) == ["j1"]
+    end
+
+    test "reads an entry with a large key in a few reads", %{tmp_dir: tmp_dir} do
+      key = String.duplicate("k", 1024 * 1024)
+      json = String.duplicate("j", 1024 * 1024)
+      path = write_log!(tmp_dir, [{off(1, 1), key, :insert, json}])
+
+      {result, reads} =
+        run_traced([{:file, :read, 2}], fn -> until_offset(path, off(1, 0), off(1, 1)) end)
+
+      assert result == [json]
+      assert length(reads) <= 3
+    end
+  end
+
+  describe "stream_jsons/5" do
+    test "reads a large entry in a few reads", %{tmp_dir: tmp_dir} do
+      large = String.duplicate("x", 8 * 1024 * 1024)
+
+      path =
+        write_log!(tmp_dir, [
+          {off(1, 1), "k1", :insert, "small"},
+          {off(1, 2), "k2", :insert, large},
+          {off(1, 3), "k3", :insert, "after"}
+        ])
+
+      {result, reads} =
+        run_traced([{:file, :pread, 3}], fn ->
+          %PureFileStorage{}
+          |> LogFile.stream_jsons(path, 0, File.stat!(path).size, off(0, 0))
+          |> Enum.to_list()
+        end)
+
+      assert result == ["small", large, "after"]
+      assert length(reads) <= 3
     end
   end
 end
