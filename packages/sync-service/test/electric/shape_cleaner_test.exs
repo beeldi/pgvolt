@@ -509,6 +509,32 @@ defmodule Electric.ShapeCleanerTest do
       assert_receive :removal_scheduled
     end
 
+    test "a tagged cleanup reason logs a notice and triggers shape removal", ctx do
+      parent = self()
+
+      patch_calls(Electric.ShapeCache.ShapeCleaner.CleanupTaskSupervisor,
+        perform_async: fn _stack_id, _fun ->
+          send(parent, :removal_scheduled)
+          :ok
+        end
+      )
+
+      log =
+        capture_log(fn ->
+          assert :removed =
+                   ShapeCleaner.handle_writer_termination(
+                     ctx.stack_id,
+                     "some-handle",
+                     ShapeCleaner.consumer_cleanup_reason("shape_generation_gc")
+                   )
+        end)
+
+      assert log =~ "Removing shape"
+      assert log =~ "shape_generation_gc"
+      refute log =~ "abnormal shutdown"
+      assert_receive :removal_scheduled
+    end
+
     test "benign termination reasons do not trigger removal", ctx do
       parent = self()
 

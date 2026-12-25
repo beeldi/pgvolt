@@ -19,8 +19,16 @@ defmodule Electric.ShapeCache.ShapeCleaner do
   @shutdown_cleanup {:shutdown, :cleanup}
   @shutdown_suspend {:shutdown, :suspend}
 
+  defguard is_cleanup_reason(reason)
+           when reason == @shutdown_cleanup or
+                  (is_tuple(reason) and tuple_size(reason) == 2 and
+                     elem(reason, 0) == :shutdown and
+                     is_tuple(elem(reason, 1)) and tuple_size(elem(reason, 1)) == 2 and
+                     elem(elem(reason, 1), 0) == :cleanup)
+
   # Public API
   def consumer_cleanup_reason, do: @shutdown_cleanup
+  def consumer_cleanup_reason(cause), do: {:shutdown, {:cleanup, cause}}
   def consumer_suspend_reason, do: @shutdown_suspend
 
   @spec remove_shapes(stack_id(), [shape_handle()], term()) :: :ok | {:error, term()}
@@ -184,10 +192,19 @@ defmodule Electric.ShapeCache.ShapeCleaner do
     end)
   end
 
-  @type reason() :: {:shutdown, :cleanup} | {:shutdown, :suspend} | term()
+  @type reason() ::
+          {:shutdown, :cleanup} | {:shutdown, {:cleanup, term()}} | {:shutdown, :suspend} | term()
   @spec handle_writer_termination(stack_id(), shape_handle(), reason()) :: :removed | :ok
   def handle_writer_termination(stack_id, shape_handle, @shutdown_cleanup) do
     Logger.info("Removing shape #{inspect(shape_handle)}")
+
+    remove_shape_async(stack_id, shape_handle)
+
+    :removed
+  end
+
+  def handle_writer_termination(stack_id, shape_handle, {:shutdown, {:cleanup, cause}}) do
+    Logger.notice("Removing shape #{inspect(shape_handle)}: #{cause}")
 
     remove_shape_async(stack_id, shape_handle)
 

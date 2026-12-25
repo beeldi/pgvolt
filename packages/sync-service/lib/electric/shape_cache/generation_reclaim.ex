@@ -20,7 +20,7 @@ defmodule Electric.ShapeCache.GenerationReclaim do
 
   require Logger
 
-  @reason "shape_generation_gc"
+  @reason ShapeCleaner.consumer_cleanup_reason("shape_generation_gc")
   @default_token_prefix "shape-rotation:db"
   @page_size 1_000
   @removal_chunk 25

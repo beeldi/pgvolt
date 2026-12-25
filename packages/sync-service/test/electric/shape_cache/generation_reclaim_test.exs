@@ -21,10 +21,14 @@ defmodule Electric.ShapeCache.GenerationReclaimTest do
       {:ok, page, last}
     end)
 
-    Repatch.patch(ShapeCleaner, :remove_shapes, fn _stack, handles, "shape_generation_gc" ->
-      send(test_pid, {:removed, handles})
-      :ok
-    end)
+    Repatch.patch(
+      ShapeCleaner,
+      :remove_shapes,
+      fn _stack, handles, {:shutdown, {:cleanup, "shape_generation_gc"}} ->
+        send(test_pid, {:removed, handles})
+        :ok
+      end
+    )
 
     Repatch.patch(Materializer, :whereis, fn _stack, handle ->
       if handle in Process.get(:materialized, []), do: self(), else: nil

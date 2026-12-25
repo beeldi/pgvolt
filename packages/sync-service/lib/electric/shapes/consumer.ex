@@ -1680,13 +1680,9 @@ defmodule Electric.Shapes.Consumer do
       name = Materializer.name(state.stack_id, shape_handle)
 
       with pid when is_pid(pid) <- GenServer.whereis(name),
-           true <- Process.alive?(pid) do
-        Process.monitor(pid,
-          tag: {:dependency_materializer_down, shape_handle}
-        )
-
-        Materializer.subscribe(pid)
-
+           true <- Process.alive?(pid),
+           ref = Process.monitor(pid, tag: {:dependency_materializer_down, shape_handle}),
+           :ok <- subscribe_to_materializer(pid, ref) do
         true
       else
         _ ->
@@ -1699,6 +1695,14 @@ defmodule Electric.Shapes.Consumer do
           false
       end
     end)
+  end
+
+  defp subscribe_to_materializer(pid, ref) do
+    Materializer.subscribe(pid)
+  catch
+    :exit, _reason ->
+      Process.demonitor(ref, [:flush])
+      :error
   end
 
   defp clean_table(table_oid, state) do

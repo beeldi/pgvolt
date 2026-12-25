@@ -13,6 +13,7 @@ defmodule Electric.Shapes.Consumer.Materializer do
   alias Electric.Replication.Changes
   alias Electric.Shapes.Consumer
   alias Electric.ShapeCache.Storage
+  require Electric.ShapeCache.ShapeCleaner, as: ShapeCleaner
   alias Electric.Replication.LogOffset
   alias Electric.Replication.Eval
   alias Electric.Shapes.Shape
@@ -329,23 +330,31 @@ defmodule Electric.Shapes.Consumer.Materializer do
     {:stop, :shutdown, state}
   end
 
-  def handle_info({{:consumer_down, _}, _ref, :process, _pid, {:shutdown, reason}}, state)
-      when reason != :cleanup do
+  def handle_info({{:consumer_down, _}, _ref, :process, _pid, reason}, state)
+      when ShapeCleaner.is_cleanup_reason(reason) do
+    invalidate_subscribers(state)
+  end
+
+  def handle_info({{:consumer_down, _}, _ref, :process, _pid, {:shutdown, _reason}}, state) do
     {:stop, :shutdown, state}
   end
 
   # notify subscribers of the shape removal if the consumer exit reason is
   # anything other than a clean supervisor shutdown.
   def handle_info({{:consumer_down, _}, _ref, :process, _pid, _reason}, state) do
+    invalidate_subscribers(state)
+  end
+
+  def handle_info({:DOWN, _ref, :process, pid, _reason}, state) do
+    {:noreply, %{state | subscribers: MapSet.delete(state.subscribers, pid)}}
+  end
+
+  defp invalidate_subscribers(state) do
     for pid <- state.subscribers do
       send(pid, {:materializer_shape_invalidated, state.shape_handle})
     end
 
     {:stop, :shutdown, state}
-  end
-
-  def handle_info({:DOWN, _ref, :process, pid, _reason}, state) do
-    {:noreply, %{state | subscribers: MapSet.delete(state.subscribers, pid)}}
   end
 
   # Under a deferrable primary key, one transaction can give a row a key another row still holds,

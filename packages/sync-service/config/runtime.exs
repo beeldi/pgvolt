@@ -23,8 +23,7 @@ log_format = env!("ELECTRIC_LOG_FORMAT", &Electric.Config.parse_log_format!/1, :
 case log_format do
   :text ->
     config :logger, :default_formatter,
-      # Doubled line breaks serve as long message boundaries
-      format: "\n$time $metadata[$level] $message\n",
+      format: "$time $metadata[$level] $message\n",
       metadata: [:pid, :shape_handle, :request_id],
       colors: [enabled: env!("ELECTRIC_LOG_COLORS", :boolean!, true)]
 
