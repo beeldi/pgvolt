@@ -3148,8 +3148,8 @@ describe(`ShapeStream`, () => {
     )
 
     it(`resumes a live stream on the new handle when a snapshot hits a 409`, async () => {
-      // The 409 moves the stream to the new handle. Its old offset belongs to
-      // the old handle, so the snapshot's earlier offset replaces it.
+      // The 409 rotates the stream to the new handle, so the snapshot's offset
+      // becomes the stream's.
       const { stream, logFetch, snapshotFetch } = createStream(`10_0`)
       const conflict = holdRequest()
       const retried = holdRequest()
@@ -3186,6 +3186,131 @@ describe(`ShapeStream`, () => {
       const resumeUrl = await replay.received
       expect(resumeUrl.searchParams.get(`handle`)).toBe(`handle-2`)
       expect(resumeUrl.searchParams.get(`offset`)).toBe(`0_inf`)
+    })
+
+    const onHandle = (handle: string, res: Response) =>
+      new Response(res.body, {
+        headers: {
+          ...Object.fromEntries(res.headers),
+          'electric-handle': handle,
+        },
+      })
+
+    const conflictTo = (handle: string) =>
+      new Response(`[{"headers":{"control":"must-refetch"}}]`, {
+        status: 409,
+        headers: {
+          'content-type': `application/json`,
+          'electric-handle': handle,
+        },
+      })
+
+    it(`publishes must-refetch before the subset when a snapshot 409 rotates the handle`, async () => {
+      const { stream, logFetch, snapshotFetch } = createStream(`10_0`)
+      const seen: string[] = []
+      stream.subscribe((messages) => {
+        for (const message of messages) {
+          seen.push(
+            isChangeMessage(message)
+              ? `${message.key}:${message.value.status}`
+              : String(message.headers.control)
+          )
+        }
+      })
+      const live = holdRequest()
+      logFetch.mockResolvedValueOnce(
+        logResponse(`10_0`, change(`a`, `running`))
+      )
+      logFetch.mockImplementationOnce(live.fetch)
+      await live.received
+
+      const conflict = holdRequest()
+      const retried = holdRequest()
+      snapshotFetch
+        .mockImplementationOnce(conflict.fetch)
+        .mockImplementationOnce(retried.fetch)
+      const loading = stream.requestSnapshot({ limit: 1 })
+      await conflict.received
+      conflict.respond(conflictTo(`handle-2`))
+
+      expect((await retried.received).searchParams.get(`handle`)).toBe(
+        `handle-2`
+      )
+      retried.respond(
+        onHandle(`handle-2`, snapshotResponse(1, `0_inf`, change(`b`, `new`)))
+      )
+      await loading
+
+      expect(seen).toEqual([
+        `run-a:running`,
+        `up-to-date`,
+        `must-refetch`,
+        `run-b:new`,
+        `snapshot-end`,
+        `subset-end`,
+      ])
+    })
+
+    it(`drops a Shape's rows from the superseded handle when a snapshot 409 rotates it`, async () => {
+      const { stream, logFetch, snapshotFetch } = createStream(`10_0`)
+      const shape = new Shape(stream)
+      const live = holdRequest()
+      logFetch.mockResolvedValueOnce(
+        logResponse(`10_0`, change(`a`, `running`))
+      )
+      logFetch.mockImplementationOnce(live.fetch)
+      await live.received
+      expect(shape.currentRows).toEqual([{ id: `a`, status: `running` }])
+
+      const conflict = holdRequest()
+      const retried = holdRequest()
+      snapshotFetch
+        .mockImplementationOnce(conflict.fetch)
+        .mockImplementationOnce(retried.fetch)
+      const loading = shape.requestSnapshot({ limit: 1 })
+      await conflict.received
+      conflict.respond(conflictTo(`handle-2`))
+      await retried.received
+      retried.respond(
+        onHandle(`handle-2`, snapshotResponse(1, `0_inf`, change(`b`, `new`)))
+      )
+      await loading
+
+      expect(shape.currentRows).toEqual([{ id: `b`, status: `new` }])
+    })
+
+    it(`refetches a snapshot whose response is for a handle the stream rotated away from`, async () => {
+      const { stream, snapshotFetch, seenChanges } = createStream(`10_0`)
+      const first = holdRequest()
+      const second = holdRequest()
+      snapshotFetch
+        .mockImplementationOnce(first.fetch)
+        .mockImplementationOnce(second.fetch)
+      const firstLoad = stream.requestSnapshot({ limit: 1 })
+      const secondLoad = stream.requestSnapshot({ limit: 2 })
+      await Promise.all([first.received, second.received])
+
+      const firstRetry = holdRequest()
+      const secondRetry = holdRequest()
+      snapshotFetch
+        .mockImplementationOnce(firstRetry.fetch)
+        .mockImplementationOnce(secondRetry.fetch)
+      first.respond(conflictTo(`handle-2`))
+      await firstRetry.received
+      second.respond(snapshotResponse(2, `10_0`, change(`c`, `superseded`)))
+
+      expect((await secondRetry.received).searchParams.get(`handle`)).toBe(
+        `handle-2`
+      )
+      firstRetry.respond(
+        onHandle(`handle-2`, snapshotResponse(1, `0_inf`, change(`b`, `new`)))
+      )
+      secondRetry.respond(
+        onHandle(`handle-2`, snapshotResponse(2, `0_inf`, change(`c`, `new`)))
+      )
+      await Promise.all([firstLoad, secondLoad])
+
+      expect(seenChanges).toEqual([`run-b:new`, `run-c:new`])
     })
   })
 

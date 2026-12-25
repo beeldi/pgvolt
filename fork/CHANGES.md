@@ -775,6 +775,9 @@ dropped from one that includes it.
 
 - The stream offset rolls back when a response body fails to parse.
 - A warm subset snapshot no longer moves the stream's offset.
+- A subset snapshot answered with a 409 to a new handle rotates the stream as the main request
+  loop does: subscribers get `must-refetch` before the subset's rows. A snapshot response for a
+  handle the stream has rotated away from is fetched again.
 - Snapshot requests are cancelled with the stream.
 - `unsubscribeAll` stops the stream, and `Shape.value` rejects on an error already stored.
 - Every terminal error reaches the subscriber.

@@ -180,7 +180,7 @@ defmodule Electric.ConfigTest do
     text_cfg = Config.Reader.read!("config/runtime.exs", env: :test, target: Mix.target())
 
     assert get_in(text_cfg, [:logger, :default_formatter, :format]) ==
-             "\n$time $metadata[$level] $message\n"
+             "$time $metadata[$level] $message\n"
 
     assert get_in(text_cfg, [:logger, :default_formatter, :colors]) == [enabled: true]
 

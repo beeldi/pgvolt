@@ -387,6 +387,10 @@ poll, inside the fetch backoff or after `onError`, is a plain request, and the
 stream long-polls again once that is answered. A live SSE request is not held
 back: the stream is connected as soon as its response opens.
 
+With `retryWithLongPoll`, that retry is the same long poll again, and
+`isConnected()` stays false until it is answered. A refresh and a resume still
+start with a plain request.
+
 The answer to such a plain request says nothing about long polls. Until a long
 poll is answered, the next one that fails goes on with the backoff and the
 `maxRetries` budget of the last, and `onError` retries keep counting towards
@@ -588,7 +592,7 @@ Six sites in `client.ts` recurse or loop to issue a new fetch:
 | L3  | `#requestShape` stale-cache catch   | `StaleCacheError` thrown by `#onInitialResponse`                                               | `StaleRetryState` adds `cache_buster` param; after max retries, self-healing clears expired entry + resets stream | `maxStaleCacheRetries` counter + `#expiredShapeRecoveryKey` (once per shape)                                                                                                                                                                                                                                  |
 | L4  | `#requestShape` 409 catch           | HTTP 409 (shape rotation)                                                                      | `#reset()` sets offset=-1 + new handle; unconditional cache buster on every 409                                   | New handle + unique retry URL via cache buster                                                                                                                                                                                                                                                                |
 | L5  | `#start` onError retry              | Exception + `onError` returns retry opts                                                       | Params/headers merged from `retryOpts`; retry is paced by full-jitter exponential backoff using `backoffOptions`  | `#maxConsecutiveErrorRetries` (50) + abort-aware backoff                                                                                                                                                                                                                                                      |
-| L6  | `fetchSnapshot` 409 retry           | HTTP 409 on snapshot fetch                                                                     | New handle via `withHandle()`; unconditional cache buster on every 409                                            | `#maxSnapshotRetries` (5) + unconditional cache buster                                                                                                                                                                                                                                                        |
+| L6  | `fetchSnapshot` 409 retry           | HTTP 409 on snapshot fetch, or a 200 for a handle the stream left meanwhile                    | A replacing handle rotates as in L4 (pause lock kept), else `withHandle()`; cache buster on every retry           | `#maxSnapshotRetries` (5) + unconditional cache buster                                                                                                                                                                                                                                                        |
 
 ### Guard mechanisms
 

@@ -2068,4 +2068,20 @@ defmodule Electric.Shapes.Consumer.MaterializerTest do
       assert Enum.all?(entry.tags, &(:binary.referenced_byte_size(&1) < 256))
     end
   end
+
+  test "notifies subscribers when the source consumer stops with a tagged cleanup reason", ctx do
+    ctx = with_materializer(ctx)
+    materializer = Materializer.whereis(ctx)
+    Process.unlink(materializer)
+    ref = Process.monitor(materializer)
+
+    send(
+      materializer,
+      {{:consumer_down, ctx.shape_handle}, make_ref(), :process, self(),
+       Electric.ShapeCache.ShapeCleaner.consumer_cleanup_reason("shape_generation_gc")}
+    )
+
+    assert_receive {:materializer_shape_invalidated, "test"}
+    assert_receive {:DOWN, ^ref, :process, ^materializer, :shutdown}
+  end
 end

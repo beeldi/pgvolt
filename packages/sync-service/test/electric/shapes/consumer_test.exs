@@ -4720,6 +4720,88 @@ defmodule Electric.Shapes.ConsumerTest do
       refute_receive {:DOWN, ^ref, :process, _, _}, 500
       assert Consumer.whereis(ctx.stack_id, dep_handle) == dep_consumer
     end
+
+    test "logs both handles and cleans up when a dependency materializer exits during subscribe",
+         ctx do
+      parent = self()
+
+      Repatch.patch(Consumer.Materializer, :subscribe, [mode: :shared], fn pid ->
+        [{Consumer.Materializer, dep_handle}] =
+          Registry.keys(Electric.ProcessRegistry.registry_name(ctx.stack_id), pid)
+
+        send(parent, {:subscribing_to, dep_handle})
+        exit({:noproc, {GenServer, :call, [pid, :subscribe, :infinity]}})
+      end)
+
+      Support.TestUtils.activate_mocks_for_descendant_procs(Consumer)
+
+      log =
+        ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+          {shape_handle, _} =
+            ShapeCache.get_or_create_shape_handle(@shape_with_subquery, ctx.stack_id)
+
+          assert_receive {:subscribing_to, dep_handle}, @receive_timeout
+          send(parent, {:handles, shape_handle, dep_handle})
+
+          assert wait_until(fn ->
+                   Consumer.whereis(ctx.stack_id, shape_handle) == nil and
+                     Shapes.fetch_shape_by_handle(ctx.stack_id, shape_handle) == :error
+                 end)
+        end)
+
+      assert_receive {:handles, shape_handle, dep_handle}
+      assert log =~ "Materializer for shape is not alive, invalidating shape #{shape_handle}"
+      assert log =~ dep_handle
+      refute log =~ "terminating"
+    end
+
+    test "logs both handles and cleans up when a dependency materializer is missing", ctx do
+      dep_handle = "missing-dependency-handle"
+      shape_handle = "outer-missing-dep-handle"
+      shape = %{@shape_with_subquery | shape_dependencies_handles: [dep_handle]}
+
+      log =
+        ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+          {:ok, consumer_pid} =
+            Shapes.DynamicConsumerSupervisor.start_shape_consumer(ctx.stack_id, %{
+              stack_id: ctx.stack_id,
+              shape_handle: shape_handle,
+              shape: shape,
+              opts: %{action: :create}
+            })
+
+          ref = Process.monitor(consumer_pid)
+
+          assert_receive {:DOWN, ^ref, :process, ^consumer_pid, {:shutdown, :cleanup}},
+                         @receive_timeout
+        end)
+
+      assert log =~ "Materializer for shape is not alive, invalidating shape #{shape_handle}"
+      assert log =~ dep_handle
+      refute log =~ "terminating"
+    end
+
+    test "stopping a consumer with a tagged cleanup reason logs a notice and no error", ctx do
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape1, ctx.stack_id)
+      :started = ShapeCache.await_snapshot_start(shape_handle, ctx.stack_id)
+
+      consumer_pid = Consumer.whereis(ctx.stack_id, shape_handle)
+      assert is_pid(consumer_pid)
+      ref = Process.monitor(consumer_pid)
+      reason = ShapeCache.ShapeCleaner.consumer_cleanup_reason("shape_generation_gc")
+
+      log =
+        ExUnit.CaptureLog.capture_log([level: :notice], fn ->
+          assert :ok =
+                   ShapeCache.ShapeCleaner.remove_shapes(ctx.stack_id, [shape_handle], reason)
+
+          assert_receive {:DOWN, ^ref, :process, ^consumer_pid, ^reason}, @receive_timeout
+        end)
+
+      assert log =~ "Removing shape #{inspect(shape_handle)}: shape_generation_gc"
+      refute log =~ "terminating"
+      refute log =~ "abnormal shutdown"
+    end
   end
 
   defp refute_storage_calls_for_txn_fragment(shape_handle) do

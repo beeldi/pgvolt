@@ -1912,10 +1912,10 @@ describe(`canonicalShapeKey cross-module invariants PBT`, () => {
 //      static-analysis rule `conditional-409-cache-buster` and the
 //      "Invariant: unconditional 409 cache buster" in SPEC.md.
 //
-//   C. Main stream state preservation: the fetchSnapshot retry loop
-//      must NEVER mutate the main stream's offset or isUpToDate. It
-//      is ALLOWED to update the handle via withHandle() (SPEC L6).
-//      I11 in SPEC.md says withHandle preserves everything else.
+//   C. Main stream state preservation: a 409 that sets the stream's
+//      first handle goes through withHandle() and keeps its offset and
+//      isUpToDate (SPEC L6, I11). A 409 replacing the stream's handle
+//      rotates it as L4 does, which leaves a fresh stream at -1.
 //
 //   D. Handle propagation: on a 409 with a new-handle header, the
 //      NEXT retry URL must reflect that handle.

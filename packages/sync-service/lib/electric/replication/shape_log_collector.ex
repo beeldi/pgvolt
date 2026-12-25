@@ -34,6 +34,7 @@ defmodule Electric.Replication.ShapeLogCollector do
 
   alias Electric.ShapeCache.PureFileStorage.PayloadArena
   alias Electric.ShapeCache.ShapeStatus
+  require Electric.ShapeCache.ShapeCleaner, as: ShapeCleaner
   alias Electric.Shapes.DependencyLayers
   alias Electric.Shapes.EventRouter
   alias Electric.Shapes.FragmentAssembler
@@ -1364,7 +1365,8 @@ defmodule Electric.Replication.ShapeLogCollector do
 
   # ShapeCleaner is driving this removal: shape invalidation is already in flight,
   # so just unpin the flush entry.
-  defp handle_writer_down(state, shape_handle, @consumer_cleanup_reason) do
+  defp handle_writer_down(state, shape_handle, reason)
+       when ShapeCleaner.is_cleanup_reason(reason) do
     emit_writer_down_telemetry(state, :cleanup)
     forget_writer_flush_state(state, shape_handle)
   end
@@ -2292,7 +2294,7 @@ defmodule Electric.Replication.ShapeLogCollector do
   # A writer exit that is neither a ShapeCleaner-driven removal (already in flight) nor ambiguous
   # between a teardown and a crash: the shape cannot be trusted to resume from its storage.
   defp crash_exit?(reason),
-    do: reason != @consumer_cleanup_reason and reason not in @ambiguous_exit_reasons
+    do: not ShapeCleaner.is_cleanup_reason(reason) and reason not in @ambiguous_exit_reasons
 
   defp completed_transaction?(%TransactionFragment{commit: commit}), do: not is_nil(commit)
   defp completed_transaction?(_event), do: false

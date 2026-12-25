@@ -10,6 +10,8 @@
 # Usage: scripts/merge_upstream.sh <ref>   e.g. upstream/main or @core/sync-service@1.8.1
 #        (run `git fetch upstream --tags` first)
 set -euo pipefail
+export HUSKY=0
+git() { command git -c core.hooksPath=/dev/null "$@"; }
 
 ref="${1:?usage: merge_upstream.sh <ref>, e.g. upstream/main or @core/sync-service@1.8.1}"
 cd "$(git rev-parse --show-toplevel)"
@@ -46,7 +48,7 @@ new_paths="$(git diff --cached --name-only --diff-filter=A HEAD |
   awk -F/ '$1 == "packages" { print $1 "/" $2; next } $1 == ".github" || $1 == "scripts" { print; next } { print $1 }' |
   sort -u | while read -r path; do git cat-file -e "HEAD:$path" 2>/dev/null || echo "$path"; done)"
 
-workspace_packages="$(node -e 'for (const f of process.argv.slice(1)) console.log(require("./" + f).name)' packages/*/package.json)"
+workspace_packages="$(node -e 'const fs = require("node:fs"); for (const f of process.argv.slice(1)) if (fs.lstatSync(f).isFile()) console.log(JSON.parse(fs.readFileSync(f, "utf8")).name)' packages/*/package.json)"
 stale_changesets="$(git diff --cached --name-only --diff-filter=A HEAD -- '.changeset/*.md' |
   while read -r file; do
     sed -n '2,/^---$/s/^["'\'']\([^"'\'']*\)["'\'']: .*/\1/p' "$file" | while read -r name; do

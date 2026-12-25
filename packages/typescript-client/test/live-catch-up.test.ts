@@ -66,7 +66,12 @@ describe(`live stream catch-up`, () => {
     }: Partial<
       Pick<
         ShapeStreamOptions,
-        `url` | `onError` | `backoffOptions` | `liveRequestTimeoutMs`
+        | `url`
+        | `log`
+        | `onError`
+        | `backoffOptions`
+        | `liveRequestTimeoutMs`
+        | `retryWithLongPoll`
       >
     > & {
       onRow?: (id: unknown) => void | Promise<void>
@@ -134,6 +139,28 @@ describe(`live stream catch-up`, () => {
         { offset: `0_0`, live: true },
       ])
       expect(stream.isConnected()).toBe(true)
+    }
+  )
+
+  it.each([
+    [`failed`, {}, () => new Response(null, { status: 503 })],
+    [`timed out`, { liveRequestTimeoutMs: 20 }, hangUntilAborted],
+  ])(
+    `repeats a long poll that %s when retryWithLongPoll is set`,
+    async (_, options, giveNoAnswer) => {
+      const { urls, summary } = startStream(
+        (_url, count, init) => {
+          if (count === 1) return chunk(0, { upToDate: true })
+          if (count === 2) return giveNoAnswer(init)
+          return hangUntilAborted(init)
+        },
+        { ...options, retryWithLongPoll: true }
+      )
+
+      await vi.waitFor(() => expect(urls.length).toBeGreaterThanOrEqual(3))
+
+      expect(summary()[1]).toEqual({ offset: `0_0`, live: true })
+      expect(urls[2].toString()).toBe(urls[1].toString())
     }
   )
 
@@ -261,6 +288,71 @@ describe(`live stream catch-up`, () => {
     )
     expect(onError).not.toHaveBeenCalled()
     expect(stream.isConnected()).toBe(true)
+  })
+
+  it(`starts a new retry budget when a subset snapshot moves it to a new shape`, async () => {
+    const onError = vi.fn(() => {})
+    const lives: string[] = []
+    let snapshots = 0
+    const { stream } = startStream(
+      (url, _count, init) => {
+        if (url.searchParams.has(`subset__limit`)) {
+          if (++snapshots === 1) {
+            return new Response(JSON.stringify([]), {
+              status: 409,
+              headers: { 'electric-handle': `handle-2` },
+            })
+          }
+          return new Response(
+            JSON.stringify({
+              metadata: {
+                snapshot_mark: 1,
+                xmin: `1`,
+                xmax: `2`,
+                xip_list: [],
+                database_lsn: `0`,
+              },
+              data: [],
+            }),
+            {
+              status: 200,
+              headers: chunk(0, { upToDate: false, handle: 2 }).headers,
+            }
+          )
+        }
+        const handle = url.searchParams.get(`handle`)
+        if (!url.searchParams.has(`live`)) {
+          return chunk(0, {
+            upToDate: true,
+            handle: handle === `handle-2` ? 2 : 1,
+          })
+        }
+        // Two long polls fail on the first handle, and one on the next.
+        lives.push(handle!)
+        return lives.length === 3 || lives.length === 5
+          ? hangUntilAborted(init)
+          : new Response(null, { status: 503 })
+      },
+      {
+        log: `changes_only`,
+        onError,
+        backoffOptions: { ...backoffOptions, maxRetries: 2 },
+      }
+    )
+
+    await vi.waitFor(() => expect(lives).toHaveLength(3))
+    await stream.requestSnapshot({ limit: 1 })
+
+    await vi.waitFor(() =>
+      expect(lives).toEqual([
+        `handle-1`,
+        `handle-1`,
+        `handle-1`,
+        `handle-2`,
+        `handle-2`,
+      ])
+    )
+    expect(onError).not.toHaveBeenCalled()
   })
 
   it(`drops the rows it had when a stuck catch-up starts over`, async () => {
