@@ -6,6 +6,10 @@
 
 ExUnit.configure(formatters: [JUnitFormatter, ExUnit.CLIFormatter])
 
+# `waiting_for_open_transactions?/1` looks for a function in the stack of a process. At the default
+# depth of 8 frames, the query that function runs hides it. The service sets the same depth.
+:erlang.system_flag(:backtrace_depth, 50)
+
 # assert_receive_timeout bounds how long a message may take to arrive, which is a property of
 # scheduler contention rather than of anything the suite asserts — and it costs nothing when
 # the message shows up promptly, because the wait ends on delivery. At 400ms a coverage-
