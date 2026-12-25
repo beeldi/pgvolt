@@ -194,7 +194,7 @@ const options = {
 }
 ```
 
-**Automatic retries**: The client automatically retries 5xx server errors, network errors, and 429 rate limits with exponential backoff. The `onError` callback is only invoked after these retries are exhausted, or for non-retryable errors like 4xx client errors.
+**Automatic retries**: The client automatically retries 5xx server errors, network errors, and 429 rate limits with exponential backoff. A `Retry-After` header on the response makes it wait at least that long; the experimental `backoffOptions.maxRetryAfter` sets the longest wait, in milliseconds, the header can ask for. The `onError` callback is only invoked after these retries are exhausted, or for non-retryable errors like 4xx client errors.
 
 **Without `onError`**: If no `onError` handler is provided, non-retryable errors (like 4xx client errors) will be thrown and the stream will stop.
 

@@ -48,6 +48,12 @@ export interface BackoffOptions {
    * where clients may go offline and come back later.
    */
   maxRetries?: number
+  /**
+   * Experimental. Longest wait, in milliseconds, that a `Retry-After` header
+   * can ask for; a longer one is shortened to it. Without it, a number of
+   * seconds is followed whatever its size, and a date for up to one hour.
+   */
+  maxRetryAfter?: number
 }
 
 /**
@@ -198,6 +204,7 @@ export function createRetryWaiter(backoffOptions: InternalBackoffOptions) {
     multiplier,
     debug = false,
     maxRetries = Infinity,
+    maxRetryAfter = Infinity,
     onRetryWait,
   } = backoffOptions
   let delay = initialDelay
@@ -219,7 +226,10 @@ export function createRetryWaiter(backoffOptions: InternalBackoffOptions) {
     // 1. Parse server-provided Retry-After (if present)
     const serverMinimumMs =
       e instanceof FetchError && e.headers
-        ? parseRetryAfterHeader(e.headers[`retry-after`])
+        ? Math.min(
+            parseRetryAfterHeader(e.headers[`retry-after`]),
+            maxRetryAfter
+          )
         : 0
 
     // 2. Calculate client backoff with full jitter strategy

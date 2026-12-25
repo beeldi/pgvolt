@@ -432,6 +432,14 @@ export interface ShapeStreamOptions<T = never> {
   liveRequestTimeoutMs?: number | false
 
   /**
+   * Experimental. Retries a long poll that failed or timed out with the same long
+   * poll, instead of a plain request that is answered at once. For a `fetchClient`
+   * that carries the long polls of many streams in one request, which has no place
+   * for a plain one. `isConnected()` then stays false until a retry is answered.
+   */
+  retryWithLongPoll?: boolean
+
+  /**
    * Functions that parse the values of a type, by the name Postgres itself gives that
    * type: `int4` and `timestamptz`, not `integer` and `timestamp with time zone`. An
    * enum goes by its own name. The elements of an array are parsed by their own type.
@@ -1538,7 +1546,9 @@ export class ShapeStream<T extends Row<unknown> = Row>
       canLongPoll:
         !this.#isRefreshing &&
         !resumingFromPause &&
-        (this.#connected || this.#useSse({ resumingFromPause })),
+        (this.#connected ||
+          !!this.options.retryWithLongPoll ||
+          this.#useSse({ resumingFromPause })),
     })
     fetchUrl.searchParams.set(LOG_MODE_QUERY_PARAM, this.#mode)
 
@@ -2016,7 +2026,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
         // A retry after a failure does not long-poll: see `canLongPoll` in
         // #constructUrl.
         const requestUrl =
-          this.#connected || !isLive
+          this.#connected || !isLive || this.options.retryWithLongPoll
             ? longPollUrl
             : withoutLongPoll(longPollUrl)
         this.#lastRequestWasLongPoll = isLive && isLongPoll(requestUrl)
@@ -2635,6 +2645,18 @@ export class ShapeStream<T extends Row<unknown> = Row>
     this.#pauseLock.releaseAllMatching(`snapshot`)
   }
 
+  async #rotateDuringSnapshot(handle: string) {
+    const rotated = this.#syncState.markMustRefetch(handle)
+    this.#syncState =
+      this.#syncState.kind === `paused` ? rotated.pause() : rotated
+    this.#connected = false
+    this.#failedLongPollWaiter = undefined
+    this.#snapshotAppliedLsnByKey.clear()
+    await this.#publish([{ headers: { control: `must-refetch` } }], {
+      allowReentrantBypass: true,
+    })
+  }
+
   /**
    * Request a snapshot for subset of data and inject it into the subscribed data stream.
    *
@@ -2866,10 +2888,13 @@ export class ShapeStream<T extends Row<unknown> = Row>
           expiredShapesCache.markExpired(shapeKey, usedHandle)
         }
 
-        // For snapshot 409s, only update the handle — don't reset offset/schema/etc.
-        // The main stream is paused and should not be disturbed.
+        // A new handle supersedes the shape the stream materialized, so the
+        // stream rotates as on a main-loop 409 while keeping the pause lock.
         const nextHandle = e.headers[SHAPE_HANDLE_HEADER]
-        if (nextHandle) {
+        const currentHandle = this.#syncState.handle
+        if (nextHandle && currentHandle && nextHandle !== currentHandle) {
+          await this.#rotateDuringSnapshot(nextHandle)
+        } else if (nextHandle) {
           this.#syncState = this.#syncState.withHandle(nextHandle)
         } else {
           console.warn(
@@ -2891,6 +2916,25 @@ export class ShapeStream<T extends Row<unknown> = Row>
     // Handle non-OK responses from custom fetch clients that bypass the wrapper chain
     if (!response.ok) {
       throw await FetchError.fromResponse(response, fetchUrl.toString())
+    }
+
+    if (usedHandle && usedHandle !== this.#syncState.handle) {
+      if (retryCount + 1 > this.#maxSnapshotRetries) {
+        throw new FetchError(
+          502,
+          undefined,
+          undefined,
+          {},
+          fetchUrl.toString(),
+          `Snapshot request outpaced by shape rotations after ${this.#maxSnapshotRetries} attempts.`
+        )
+      }
+      await response.body?.cancel().catch(() => {})
+      return this.#fetchSnapshotWithRetry(
+        opts,
+        retryCount + 1,
+        createCacheBuster()
+      )
     }
 
     const schema: Schema =

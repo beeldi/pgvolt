@@ -1201,6 +1201,68 @@ describe(`retryOnBodyReadFailure`, () => {
     ])
   })
 
+  it.each([
+    [`a number of seconds past the longest timer`, () => `4000000`],
+    [
+      `a date far in the future`,
+      () => new Date(Date.now() + 365 * 86_400_000).toUTCString(),
+    ],
+  ])(
+    `should shorten %s to maxRetryAfter`,
+    async (_description, retryAfter: () => string) => {
+      vi.spyOn(Math, `random`).mockReturnValue(0.5)
+      const waits = recordTimeoutDelays()
+      const onRetryWait = vi.fn()
+      const operation = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new FetchBodyReadError(
+            200,
+            undefined,
+            undefined,
+            { 'retry-after': retryAfter() },
+            `http://example.com`
+          )
+        )
+        .mockResolvedValue(`ok`)
+
+      await retryOnBodyReadFailure(
+        operation,
+        { ...backoff, maxRetryAfter: 60_000, onRetryWait },
+        signal
+      )
+
+      // 60s, plus half of the 5s the Retry-After jitter is capped at.
+      expect(waits).toEqual([62_500])
+      expect(onRetryWait.mock.calls).toEqual([[{ notBeforeMs: 62_500 }]])
+    }
+  )
+
+  it(`should follow a Retry-After shorter than maxRetryAfter in full`, async () => {
+    vi.spyOn(Math, `random`).mockReturnValue(0)
+    const waits = recordTimeoutDelays()
+    const operation = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new FetchBodyReadError(
+          200,
+          undefined,
+          undefined,
+          { 'retry-after': `30` },
+          `http://example.com`
+        )
+      )
+      .mockResolvedValue(`ok`)
+
+    await retryOnBodyReadFailure(
+      operation,
+      { ...backoff, maxRetryAfter: 60_000 },
+      signal
+    )
+
+    expect(waits).toEqual([30_000])
+  })
+
   it(`should not retry errors that are not body read failures`, async () => {
     const onFailedAttempt = vi.fn()
     const failure = new FetchError(
