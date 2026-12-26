@@ -5,7 +5,18 @@
     <img alt="PgVolt" src="fork/assets/pgvolt-wordmark-light.svg" height="54" />
   </picture>
 
-  <p><strong>High-scale, hardened, drop-in real-time sync for Postgres.</strong></p>
+  <p><strong>Scale real-time Postgres sync without changing your Electric clients.</strong></p>
+
+  <a href="https://github.com/user-attachments/assets/b60964df-a1b3-4889-8afa-469386b1758e">
+    <img src="fork/assets/pgvolt-video.png" width="900"
+         alt="Watch PgVolt in 32 seconds. In a synthetic test with 8,000 shapes, fan-out reply collection took 4.2 s in Electric 1.8.0 and 17 ms in PgVolt." />
+  </a>
+
+  <p>
+    <a href="fork/CHANGES.md#performance-and-scale">Synthetic benchmark</a>
+    &nbsp;·&nbsp;
+    <a href="#drop-in-container-image"><strong>Try with Docker</strong></a>
+  </p>
 
   <p>
     <strong>PgVolt</strong> is an independent fork of
