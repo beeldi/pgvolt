@@ -103,9 +103,9 @@ clients. Maintenance is best effort and there is no feature roadmap.
 
 When upstream publishes changes, run `git fetch upstream --tags`, then
 `scripts/merge_upstream.sh <ref>` with a release tag such as `@core/sync-service@1.8.1`, or
-`upstream/main`. The script merges without committing, removes the listed paths again,
-regenerates the lockfile once no conflict is left, and prints what needs a person: conflicts,
-new upstream paths, and changesets for removed packages. A new upstream path the fork does not
+`upstream/main`. The script merges without committing, removes the listed paths again, and prints
+what needs a person: conflicts, new upstream paths, changesets for removed packages, and the
+lockfile command to run after reviewing the diff. A new upstream path the fork does not
 need joins the list in the merge commit.
 
 **Table of Contents:**

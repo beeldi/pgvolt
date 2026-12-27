@@ -2,10 +2,9 @@
 # Merge an upstream Electric ref without bringing back the upstream code this fork removed.
 #
 # Runs `git merge --no-commit`, removes every path in fork/removed-upstream-paths again (conflicted,
-# modified or newly added alike), regenerates the lockfile once no conflict is left, and leaves the
-# merge staged for review.
-# It then prints what still needs a person: conflicts, new upstream paths, and changesets that bump a
-# package this workspace no longer has.
+# modified or newly added alike), and leaves the merge staged for review without running pnpm.
+# It then prints what still needs a person: conflicts, new upstream paths, changesets that bump a
+# package this workspace no longer has, and the lockfile command to run after reviewing the diff.
 #
 # Usage: scripts/merge_upstream.sh <ref>   e.g. upstream/main or @core/sync-service@1.8.1
 #        (run `git fetch upstream --tags` first)
@@ -35,14 +34,11 @@ if [ -n "$(git ls-files -u -- pnpm-lock.yaml)" ]; then
   git add pnpm-lock.yaml
 fi
 
-# The merged tree is not reviewed yet: pnpm must not load a .pnpmfile.cjs or run a script from it.
+# Leave lockfile regeneration for after review: even with --ignore-pnpmfile and --ignore-scripts,
+# Corepack or pnpm reads packageManager and workspace settings from the merged tree first.
 lockfile_only="pnpm install --lockfile-only --ignore-pnpmfile --ignore-scripts"
 
 conflicts="$(git diff --name-only --diff-filter=U)"
-if [ -z "$conflicts" ]; then
-  $lockfile_only
-  git add pnpm-lock.yaml
-fi
 
 new_paths="$(git diff --cached --name-only --diff-filter=A HEAD |
   awk -F/ '$1 == "packages" { print $1 "/" $2; next } $1 == ".github" || $1 == "scripts" { print; next } { print $1 }' |
@@ -63,7 +59,7 @@ if [ -n "$stale_changesets" ]; then
   printf '\nChangesets for packages this workspace no longer has (drop the line or the file):\n%s\n' "$stale_changesets"
 fi
 if [ -n "$conflicts" ]; then
-  printf '\nConflicts left. Resolve them, run %s, git add, then git commit:\n%s\n' "$lockfile_only" "$conflicts"
+  printf '\nConflicts left. Resolve them, review the diff, then run %s, git add pnpm-lock.yaml, and git commit:\n%s\n' "$lockfile_only" "$conflicts"
   exit 1
 fi
-printf '\nMerge of %s staged. Review it, then git commit.\n' "$ref"
+printf '\nMerge of %s staged. Review the diff (including package.json and tooling), then run %s, git add pnpm-lock.yaml, and git commit.\n' "$ref" "$lockfile_only"

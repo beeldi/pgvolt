@@ -12,7 +12,7 @@ export HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" GIT_CONFIG_NOSYSTE
 export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid
 export GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
 mkdir -p "$HOME" "$work/bin"
-printf '#!/bin/sh\nexit 0\n' >"$work/bin/pnpm"
+printf '#!/bin/sh\necho "$*" >>"$MARKER_DIR/pnpm"\nexit 0\n' >"$work/bin/pnpm"
 chmod +x "$work/bin/pnpm"
 export PATH="$work/bin:$PATH"
 
@@ -76,6 +76,7 @@ build_fixture() {
   readme) put README.md upstream ;;
   esac
   put .husky/post-checkout "echo \"\$@\" >>\"\$MARKER_DIR/post-checkout\""
+  put package.json '{"packageManager":"pnpm@9.99.9"}'
   put packages/zz-ok/package.json '{"name":"@core/zz-ok"}'
   put packages/zz-dir/package.json/index.js "require('fs').writeFileSync(process.env.MARKER_DIR + '/dir-index', 'ran')"
   put payload.js "require('fs').writeFileSync(process.env.MARKER_DIR + '/link-js', 'ran')"
@@ -108,7 +109,8 @@ run_variant() {
   expect_contains "$variant: ends as before" "$out" "$want_tail"
   expect_equal "$variant: HEAD unchanged" "$head_before" "$(git rev-parse HEAD)"
   if git rev-parse -q --verify MERGE_HEAD >/dev/null; then pass "$variant: merge left staged"; else fail "$variant: no merge staged"; fi
-  expect_files "$variant: no file from the merged tree ran" "" "$markers"
+  expect_files "$variant: no file or package manager from the merged tree ran" "" "$markers"
+  expect_contains "$variant: prints lockfile step for after review" "$out" "pnpm install --lockfile-only --ignore-pnpmfile --ignore-scripts"
   expect_contains "$variant: new package listed" "$out" "packages/zz-dir"
   expect_contains "$variant: stale changeset reported" "$out" ".changeset/dropped.md bumps @core/gone"
   expect_lacks "$variant: regular package.json still read" "$out" ".changeset/kept.md bumps"
@@ -121,9 +123,9 @@ run_variant() {
   expect_files "$variant: control, require runs all three package.json shapes" "dir-index link-js link-noext " "$controls/require"
 }
 
-run_variant lock 0 "Merge of upstream staged. Review it, then git commit."
+run_variant lock 0 "Merge of upstream staged. Review the diff"
 run_variant readme 1 "Conflicts left. Resolve them"
-run_variant clean 0 "Merge of upstream staged. Review it, then git commit."
+run_variant clean 0 "Merge of upstream staged. Review the diff"
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures check(s) failed" >&2
