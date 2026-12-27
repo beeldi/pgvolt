@@ -1,6 +1,5 @@
 import { ColumnInfo, GetExtensions, Row, Schema, Value } from './types'
 import {
-  ParserArrayBoundsError,
   ParserArrayDepthError,
   ParserArrayShapeError,
   ParserNullValueError,
@@ -157,18 +156,15 @@ const looksLikePgArrayLiteral = (value: string) =>
 // stack of the recursive parser.
 const MAX_ARRAY_DIMENSIONS = 6
 
-const explicitArrayBoundsPrefix = /^(\[-?\d+:-?\d+\])+=/
+const explicitArrayBoundsPrefix = /^(?:\[-?\d+:-?\d+\]){1,6}=(?=\{)/
 
 // Taken from: https://github.com/electric-sql/pglite/blob/main/packages/pglite/src/types.ts#L233-L279
 export function pgArrayParser<Extensions>(
   value: Token,
   parser?: NullableParseFunction<Extensions>
 ): Value<Extensions> {
-  if (explicitArrayBoundsPrefix.test(value)) {
-    throw new ParserArrayBoundsError(value)
-  }
-
-  let i = 0
+  // JS arrays always start at zero. Keep the element order in every dimension.
+  let i = explicitArrayBoundsPrefix.exec(value)?.[0].length ?? 0
   let char = null
   let str = ``
   let quoted = false

@@ -3,6 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { v4 as uuidv4 } from 'uuid'
 import { describe, expect, inject, vi } from 'vitest'
 import { FetchError, Shape, ShapeStream, ShapeStreamOptions } from '../src'
+import { pgArrayParser } from '../src/parser'
 import { Message } from '../src/types'
 import {
   isChangeMessage,
@@ -11,6 +12,7 @@ import {
 } from '../src/helpers'
 import {
   IssueRow,
+  testWithDbClient,
   testWithIssuesTable as it,
   testWithMultitypeTable as mit,
   testWithSpecialColumnsTable as scit,
@@ -26,6 +28,21 @@ it(`sanity check`, async ({ dbClient, issuesTableSql }) => {
 
   expect(result.rows).toEqual([])
 })
+
+testWithDbClient(
+  `reads the elements of arrays Postgres writes with explicit bounds`,
+  async ({ dbClient }) => {
+    const { rows } = await dbClient.query(`
+      SELECT a::text AS literal, array_to_json(a) AS elements
+      FROM (VALUES ('[0:1]={a,b}'::text[]),
+                   ('[1:2][0:0]={{1},{2}}'::text[]),
+                   ('[-2:0]={"a,b",NULL,"NULL"}'::text[])) AS t(a)
+    `)
+    for (const { literal, elements } of rows) {
+      expect(pgArrayParser(literal)).toEqual(elements)
+    }
+  }
+)
 
 describe(`HTTP Sync`, () => {
   it.for(fetchAndSse)(

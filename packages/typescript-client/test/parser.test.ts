@@ -255,15 +255,12 @@ describe(`Postgres array parser`, () => {
     expect(pgArrayParser(`{a`, (v) => v)).toEqual([`a`])
   })
 
-  it(`should reject an explicit non-default lower bound instead of silently reindexing`, () => {
-    expect(() =>
-      pgArrayParser(`[-2:0]={1,2,3}`, nullableDefaultParser.int2)
-    ).toThrowError(
-      `Postgres array literal "[-2:0]={1,2,3}" has an explicit lower bound, which cannot be represented as a zero-indexed array`
-    )
-
-    expect(pgArrayParser(`{1,2,3}`, nullableDefaultParser.int2)).toEqual([
-      1, 2, 3,
+  it(`keeps nesting and quoted elements after explicit array bounds`, () => {
+    expect(pgArrayParser(`[1:2][0:0]={{1},{2}}`)).toEqual([[`1`], [`2`]])
+    expect(pgArrayParser(`[-2:0]={"a,b",NULL,"NULL"}`)).toEqual([
+      `a,b`,
+      null,
+      `NULL`,
     ])
   })
 })
@@ -413,14 +410,12 @@ describe(`Message parser`, () => {
     ).toEqual([{ value: { a: [1, 2, null, 4, 5] } }])
   })
 
-  it(`should reject an array value carrying an explicit lower bound`, () => {
-    expect(() =>
+  it(`parses bounded array elements with the column parser`, () => {
+    expect(
       parser.parse(`[ { "value": { "a": "[-2:0]={1,2,3}" } } ]`, {
         a: { type: `int2`, dims: 1 },
       })
-    ).toThrowError(
-      `Postgres array literal "[-2:0]={1,2,3}" has an explicit lower bound, which cannot be represented as a zero-indexed array`
-    )
+    ).toEqual([{ value: { a: [1, 2, 3] } }])
 
     expect(
       parser.parse(`[ { "value": { "a": "{1,2,3}" } } ]`, {

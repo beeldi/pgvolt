@@ -2632,6 +2632,42 @@ describe(`ShapeStream`, () => {
       maxRetries: Infinity,
     }
 
+    it(`reports an SSE array parse error without committing the batch`, async () => {
+      const initial = initialResponse()
+      initial.headers.set(`electric-schema`, `{"id":{"type":"int4","dims":1}}`)
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encodeEvent({
+              ...insertRow(1, `3_0`),
+              value: { id: `{{{{{{{1}}}}}}}` },
+            })
+          )
+        },
+      })
+      const fetchClient = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(initial)
+        .mockResolvedValueOnce(sseResponse(body, `3_0`))
+        .mockImplementation(() => new Promise<Response>(() => {}))
+      const onError = vi.fn()
+      const stream = new ShapeStream({
+        url: shapeUrl,
+        signal: aborter.signal,
+        fetchClient,
+        liveSse: true,
+        onError,
+      })
+      stream.subscribe(() => {})
+      await vi.waitFor(() =>
+        expect(onError).toHaveBeenCalledWith(
+          expect.objectContaining({ name: `ParserArrayDepthError` })
+        )
+      )
+      expect(stream.lastOffset).toBe(`0_0`)
+      expect(fetchClient).toHaveBeenCalledTimes(2)
+    })
+
     it(`is asked for again from the same offset after an SSE batch fails`, async () => {
       const row = insertRow(1, `3_0`)
       const requests: URL[] = []

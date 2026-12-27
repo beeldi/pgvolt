@@ -780,6 +780,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
   #unsubscribeFromOnlineEvent?: () => void
   // Counts #start calls so a teardown can tell whether a newer #start has taken over.
   #startGeneration = 0
+  #isAwaitingOnError = false
   #maxStaleCacheRetries = 3
   // Fast-loop detection: track recent non-live responses to detect tight retry
   // loops caused by proxy/CDN misconfiguration or stale client-side caches
@@ -836,6 +837,8 @@ export class ShapeStream<T extends Row<unknown> = Row>
       onReleased: () => {
         if (!this.#started) return
         if (this.options.signal?.aborted) return
+        // The #start that failed starts again itself if onError says so.
+        if (this.#isAwaitingOnError) return
         // Don't transition syncState here — let #requestShape handle
         // the PausedState→previous transition so it can detect
         // resumingFromPause and avoid live long-polling.
@@ -930,6 +933,18 @@ export class ShapeStream<T extends Row<unknown> = Row>
     )
 
     this.#subscribeToVisibilityChanges()
+    // A hidden stream can have no request loop left to observe an abort.
+    const { signal } = this.options
+    const unsubscribe = this.#unsubscribeFromVisibilityChanges
+    if (signal && unsubscribe) {
+      const detach = () => {
+        signal.removeEventListener(`abort`, detach)
+        unsubscribe()
+      }
+      this.#unsubscribeFromVisibilityChanges = detach
+      if (signal.aborted) detach()
+      else signal.addEventListener(`abort`, detach, { once: true })
+    }
   }
 
   get shapeHandle() {
@@ -958,9 +973,11 @@ export class ShapeStream<T extends Row<unknown> = Row>
     this.#subscribeToWakeDetection()
     this.#subscribeToOnlineEvent()
 
+    let failed = false
     try {
-      await this.#requestShape()
+      await this.#requestShape(generation)
     } catch (err) {
+      failed = true
       this.#error = err
       if (err instanceof Error) {
         this.#syncState = this.#syncState.toErrorState(err)
@@ -971,7 +988,13 @@ export class ShapeStream<T extends Row<unknown> = Row>
 
       // Check if onError handler wants to retry
       if (this.#onError) {
-        const retryOpts = await this.#onError(err as Error)
+        this.#isAwaitingOnError = true
+        let retryOpts: Awaited<ReturnType<ShapeStreamErrorHandler>>
+        try {
+          retryOpts = await this.#onError(err as Error)
+        } finally {
+          this.#isAwaitingOnError = false
+        }
         // Guard against null (typeof null === "object" in JavaScript)
         const isRetryable = !(err instanceof MissingHeadersError)
         if (retryOpts && typeof retryOpts === `object` && isRetryable) {
@@ -1012,7 +1035,6 @@ export class ShapeStream<T extends Row<unknown> = Row>
               new Error(`stack trace`)
             )
             this.#sendErrorToSubscribers(error)
-            this.#teardownForGood(generation)
             return
           }
 
@@ -1020,13 +1042,20 @@ export class ShapeStream<T extends Row<unknown> = Row>
           this.#error = null
           if (this.#syncState instanceof ErrorState) {
             this.#syncState = this.#syncState.retry()
+          } else if (
+            this.#syncState instanceof PausedState &&
+            this.#syncState.previousState instanceof ErrorState
+          ) {
+            this.#syncState = this.#syncState.previousState.retry().pause()
           }
           this.#fastLoopConsecutiveCount = 0
           this.#recentRequestEntries = []
 
           await this.#backoffOnErrorRetry(this.#consecutiveErrorRetries)
-          if (this.options.signal?.aborted) {
-            this.#teardownForGood(generation)
+          if (
+            this.options.signal?.aborted ||
+            generation !== this.#startGeneration
+          ) {
             return
           }
 
@@ -1037,15 +1066,18 @@ export class ShapeStream<T extends Row<unknown> = Row>
         // onError returned void, meaning it doesn't want to retry
         // This is an unrecoverable error, notify subscribers
         this.#sendErrorToSubscribers(error)
-        this.#teardownForGood(generation)
         return
       }
 
       // No onError handler provided, this is an unrecoverable error
       // Notify subscribers and throw
       this.#sendErrorToSubscribers(error)
-      this.#teardownForGood(generation)
       throw err
+    } finally {
+      // Error callbacks can throw or reject. A retry owns a new generation.
+      if (failed && generation === this.#startGeneration) {
+        this.#teardownForGood(generation)
+      }
     }
 
     // The loop also ends for a pause, which the visibility listener resumes.
@@ -1122,15 +1154,14 @@ export class ShapeStream<T extends Row<unknown> = Row>
     })
   }
 
-  async #requestShape(requestShapeCacheBuster?: string): Promise<void> {
+  // A pause aborts the request of the loop, and the resume calls #start again. A loop that was
+  // waiting for something else (headers, a subscriber, a backoff) has nothing to abort, and finds
+  // out by its `generation` that another loop took over.
+  async #requestShape(generation: number): Promise<void> {
     // Poll iteratively: a tail-recursive self-call pins ~106 B of promise chain per cycle,
     // reclaimed only when the stream aborts.
-    let pendingCacheBuster = requestShapeCacheBuster
-
     while (true) {
-      const activeCacheBuster =
-        pendingCacheBuster ?? this.#pendingRequestShapeCacheBuster
-      pendingCacheBuster = undefined
+      if (generation !== this.#startGeneration) return
 
       if (this.#stopped || this.options.signal?.aborted) {
         this.#teardown()
@@ -1143,12 +1174,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
         throw this.#syncState.error
       }
 
-      if (this.#pauseLock.isPaused) {
-        if (activeCacheBuster) {
-          this.#pendingRequestShapeCacheBuster = activeCacheBuster
-        }
-        return
-      }
+      if (this.#pauseLock.isPaused) return
 
       if (
         !this.options.subscribe &&
@@ -1170,7 +1196,6 @@ export class ShapeStream<T extends Row<unknown> = Row>
           this.options.signal?.aborted ||
           this.#pauseLock.isPaused
         ) {
-          pendingCacheBuster = activeCacheBuster
           continue
         }
       } else {
@@ -1190,9 +1215,20 @@ export class ShapeStream<T extends Row<unknown> = Row>
         resumingFromPause
       )
 
-      if (activeCacheBuster) {
-        fetchUrl.searchParams.set(CACHE_BUSTER_QUERY_PARAM, activeCacheBuster)
+      // Before the abort controller below, which would replace the one of the newer loop.
+      if (generation !== this.#startGeneration) return
+
+      const cacheBuster = this.#pendingRequestShapeCacheBuster
+      if (cacheBuster) {
+        fetchUrl.searchParams.set(CACHE_BUSTER_QUERY_PARAM, cacheBuster)
         fetchUrl.searchParams.sort()
+      }
+      // Not before the request is over, so that one aborted by a pause is sent again with it. By
+      // then a newer loop may have set its own.
+      const dropCacheBuster = () => {
+        if (this.#pendingRequestShapeCacheBuster === cacheBuster) {
+          this.#pendingRequestShapeCacheBuster = undefined
+        }
       }
       const abortListener = await this.#createAbortListener(signal)
       const requestAbortController = this.#requestAbortController! // we know that it is not undefined because it is set by `this.#createAbortListener`
@@ -1204,14 +1240,9 @@ export class ShapeStream<T extends Row<unknown> = Row>
         if (abortListener && signal) {
           signal.removeEventListener(`abort`, abortListener)
         }
-        if (activeCacheBuster) {
-          this.#pendingRequestShapeCacheBuster = activeCacheBuster
-        }
         this.#releaseRequestAbortController(requestAbortController)
         return
       }
-
-      this.#pendingRequestShapeCacheBuster = undefined
 
       const requestOffset = this.#syncState.offset
 
@@ -1222,6 +1253,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
           headers: requestHeaders,
           resumingFromPause,
         })
+        dropCacheBuster()
         this.#recordFastLoopResponse(requestOffset)
       } catch (e) {
         const abortReason = requestAbortController.signal.reason
@@ -1245,6 +1277,8 @@ export class ShapeStream<T extends Row<unknown> = Row>
         if (e instanceof FetchBackoffAbortError) {
           return // interrupted
         }
+
+        dropCacheBuster()
 
         if (e instanceof StaleCacheError) {
           // Two paths throw StaleCacheError:
@@ -1279,7 +1313,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
                 `This likely indicates a proxy or CDN stripping required headers.`
             )
           }
-          const nextRequestShapeCacheBuster = createCacheBuster()
+          this.#pendingRequestShapeCacheBuster = createCacheBuster()
           this.#reset(newShapeHandle)
 
           // Notify subscribers that data must be re-fetched so they can
@@ -1288,7 +1322,6 @@ export class ShapeStream<T extends Row<unknown> = Row>
           // body to avoid delivering stale data rows to subscribers.
           await this.#publish([{ headers: { control: `must-refetch` } }])
 
-          pendingCacheBuster = nextRequestShapeCacheBuster
           continue
         } else {
           // errors that have reached this point are not actionable without
@@ -2115,6 +2148,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
     let ignoredStaleResponse = false
     let buffer: Array<Message<T>> = []
     let receivedMessages = false
+    let parsingMessage = false
     let unflushedBytes = 0
     let exceededByteLimit = false
     let closedForSlowSubscribers = false
@@ -2173,10 +2207,12 @@ export class ShapeStream<T extends Row<unknown> = Row>
             receivedMessages = true
             // event.data is a single JSON object
             const schema = this.#syncState.schema! // we know that it is not undefined because it is set in onopen when we call this.#onInitialResponse
+            parsingMessage = true
             const message = this.#messageParser.parse<Message<T>>(
               event.data,
               schema
             )
+            parsingMessage = false
             buffer.push(message)
 
             if (isUpToDateMessage(message)) {
@@ -2220,12 +2256,10 @@ export class ShapeStream<T extends Row<unknown> = Row>
         // #start handles it correctly.
         throw new FetchBackoffAbortError()
       }
-      // Re-throw known Electric errors so the caller can handle them
-      // (e.g., 409 shape rotation, stale cache retry, missing headers).
-      // Other errors (body parsing, SSE protocol failures, null body)
-      // are SSE connection failures handled by the fallback mechanism
-      // in the finally block below.
+      // Reconnecting cannot repair a message the parser rejected. Surface
+      // that error like a failed long-poll parse, preserving the batch offset.
       if (
+        parsingMessage ||
         error instanceof FetchError ||
         error instanceof StaleCacheError ||
         error instanceof MissingHeadersError
@@ -2245,7 +2279,8 @@ export class ShapeStream<T extends Row<unknown> = Row>
       const transition = this.#syncState.handleSseConnectionClosed({
         connectionDuration,
         wasAborted,
-        hadUnflushedMessages: buffer.length > 0 || exceededByteLimit,
+        hadUnflushedMessages:
+          parsingMessage || buffer.length > 0 || exceededByteLimit,
         // The header alone can move the offset; it counts only with messages.
         advancedOffset:
           receivedMessages &&
