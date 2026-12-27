@@ -56,36 +56,37 @@ journal) and `ctl-noFlushFence` (a window of 2). TLC v1.7.4, breadth first, on a
 
 | run                  | variants                            | rules                                  | result                 | distinct states |
 | -------------------- | ----------------------------------- | -------------------------------------- | ---------------------- | --------------: |
-| `bug-midtxn-j0`      | `noWriterExit`                      | `NoLostChange`                         | violated               |           3,506 |
-| `bug-midtxn-j1`      | `noWriterExit`                      | `NoLostChange`                         | violated               |          37,371 |
-| `bug-held-exit`      | `exitBetweenTxns`                   | `NoLostChange`                         | violated               |           6,765 |
-| `code-lost-r1-j0-w1` | none                                | `NoLostChange`                         | violated               |           5,102 |
-| `code-ack-r1-j0-w1`  | none                                | `RecoverableAck`                       | violated               |          19,217 |
-| `code-r1-j0-w1`      | none                                | `IncreasingOffsets`, `RemovedUnpinned` | holds                  |       1,203,792 |
-| `code-r1-j0-w2`      | none                                | `IncreasingOffsets`, `RemovedUnpinned` | holds                  |       2,285,718 |
+| `bug-midtxn-j0`      | `noWriterExit`                      | `NoLostChange`                         | violated               |           3,099 |
+| `bug-midtxn-j1`      | `noWriterExit`                      | `NoLostChange`                         | violated               |          37,021 |
+| `bug-held-exit`      | `exitBetweenTxns`                   | `NoLostChange`                         | violated               |           6,527 |
+| `code-lost-r1-j0-w1` | none                                | `NoLostChange`                         | violated               |           4,679 |
+| `code-ack-r1-j0-w1`  | none                                | `RecoverableAck`                       | violated               |          18,981 |
+| `code-r1-j0-w1`      | none                                | `IncreasingOffsets`, `RemovedUnpinned` | holds                  |       1,022,165 |
+| `code-r1-j0-w2`      | none                                | `IncreasingOffsets`, `RemovedUnpinned` | holds                  |       1,936,441 |
 | `code-r1-j1-w1`      | none                                | `IncreasingOffsets`, `RemovedUnpinned` | inconclusive at 30 min |      40,028,955 |
 | `code-r1-j1-w2`      | none                                | `IncreasingOffsets`, `RemovedUnpinned` | inconclusive at 30 min |      41,516,040 |
-| `code-r2-j0-w1`      | none                                | `IncreasingOffsets`, `RemovedUnpinned` | holds                  |       1,867,234 |
-| `code-r2-j0-w2`      | none                                | `IncreasingOffsets`, `RemovedUnpinned` | holds                  |       9,622,247 |
+| `code-r2-j0-w1`      | none                                | `IncreasingOffsets`, `RemovedUnpinned` | holds                  |       1,618,125 |
+| `code-r2-j0-w2`      | none                                | `IncreasingOffsets`, `RemovedUnpinned` | holds                  |       7,809,709 |
 | `code-r2-j1-w1`      | none                                | `IncreasingOffsets`, `RemovedUnpinned` | inconclusive at 30 min |      38,451,993 |
 | `code-r2-j1-w2`      | none                                | `IncreasingOffsets`, `RemovedUnpinned` | inconclusive at 30 min |      41,460,492 |
-| `patch-midtxn`       | `replayFromSlot`, `noWriterExit`    | `NoLostChange`                         | violated               |           2,713 |
-| `patch-held-exit`    | `replayFromSlot`, `exitBetweenTxns` | `NoLostChange`                         | violated               |           6,345 |
-| `fix-r1-j0-w1`       | `restartFromSlot`                   | all four                               | holds                  |         866,832 |
-| `fix-r1-j0-w2`       | `restartFromSlot`                   | all four                               | holds                  |       1,805,074 |
-| `fix-r1-j1-w1`       | `restartFromSlot`                   | all four                               | holds                  |      21,237,120 |
-| `fix-r1-j1-w2`       | `restartFromSlot`                   | all four                               | holds                  |      26,523,943 |
-| `fix-r2-j0-w1`       | `restartFromSlot`                   | all four                               | holds                  |       1,318,727 |
-| `fix-r2-j0-w2`       | `restartFromSlot`                   | all four                               | holds                  |       7,365,994 |
-| `fix-r2-j1-w1`       | `restartFromSlot`                   | all four                               | holds                  |      34,026,416 |
+| `patch-midtxn`       | `replayFromSlot`, `noWriterExit`    | `NoLostChange`                         | violated               |           2,358 |
+| `patch-held-exit`    | `replayFromSlot`, `exitBetweenTxns` | `NoLostChange`                         | violated               |           6,110 |
+| `fix-r1-j0-w1`       | `restartFromSlot`                   | all four                               | holds                  |         699,281 |
+| `fix-r1-j0-w2`       | `restartFromSlot`                   | all four                               | holds                  |       1,450,260 |
+| `fix-r1-j1-w1`       | `restartFromSlot`                   | all four                               | holds                  |      17,009,122 |
+| `fix-r1-j1-w2`       | `restartFromSlot`                   | all four                               | holds                  |      21,269,001 |
+| `fix-r2-j0-w1`       | `restartFromSlot`                   | all four                               | holds                  |       1,088,168 |
+| `fix-r2-j0-w2`       | `restartFromSlot`                   | all four                               | holds                  |       5,688,447 |
+| `fix-r2-j1-w1`       | `restartFromSlot`                   | all four                               | holds                  |      27,807,438 |
 | `fix-r2-j1-w2`       | `restartFromSlot`                   | all four                               | inconclusive at 30 min |      37,590,972 |
-| `ctl-omitCommitOnly` | `restartFromSlot`, `omitCommitOnly` | `NoLostChange`                         | violated (control)     |           2,221 |
-| `ctl-noFlushFence`   | `restartFromSlot`, `noFlushFence`   | `RecoverableAck`                       | violated (control)     |           1,934 |
-| `ctl-noDedup`        | `restartFromSlot`, `noDedup`        | `IncreasingOffsets`                    | violated (control)     |          18,936 |
-| `ctl-keepRemovedPin` | `restartFromSlot`, `keepRemovedPin` | `RemovedUnpinned`                      | violated (control)     |           8,692 |
+| `ctl-omitCommitOnly` | `restartFromSlot`, `omitCommitOnly` | `NoLostChange`                         | violated (control)     |           2,064 |
+| `ctl-noFlushFence`   | `restartFromSlot`, `noFlushFence`   | `RecoverableAck`                       | violated (control)     |           1,800 |
+| `ctl-noDedup`        | `restartFromSlot`, `noDedup`        | `IncreasingOffsets`                    | violated (control)     |          17,211 |
+| `ctl-keepRemovedPin` | `restartFromSlot`, `keepRemovedPin` | `RemovedUnpinned`                      | violated (control)     |           8,360 |
 
 The `code-` runs check only the two rules the code keeps: `code-lost-` and `code-ack-` show it breaks the two others.
 An inconclusive run stopped at the 30-minute limit with no violation in the states it had reached.
+The five inconclusive runs date from before a crashed shape's pin was kept until its removal; every other run was done again with it.
 
 ## Bugs
 
