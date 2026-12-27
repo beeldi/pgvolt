@@ -429,6 +429,7 @@ describe(`ShapeStream visibility pause/resume`, () => {
       params: { table: `test_table` },
       signal: aborter.signal,
       runtimeVisibility: visibility.adapter,
+      backoffOptions: { initialDelay: 4, maxDelay: 4, multiplier: 1 },
       fetchClient: async (input, init) =>
         isResumed && errors === 0
           ? badRequest()
