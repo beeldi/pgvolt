@@ -160,7 +160,7 @@ defmodule Electric.Client.Stream do
     parser = stream.parser || stream.client.parser
     client_with_parser = %{stream.client | parser: parser}
 
-    case Poll.request(client_with_parser, stream.poll_state, replica: stream.replica) do
+    case Poll.request_once(client_with_parser, stream.poll_state, replica: stream.replica) do
       {:ok, messages, new_poll_state} ->
         stream
         |> Map.put(:poll_state, new_poll_state)

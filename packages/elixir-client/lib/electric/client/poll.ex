@@ -49,7 +49,7 @@ defmodule Electric.Client.Poll do
           | {:error, Client.Error.t()}
 
   @doc """
-  Make a single polling request to fetch shape changes.
+  Poll for shape changes, retrying stale responses up to the self-heal limit.
 
   ## Arguments
 
@@ -77,6 +77,17 @@ defmodule Electric.Client.Poll do
   """
   @spec request(Client.t(), ShapeState.t(), keyword()) :: poll_result()
   def request(%Client{} = client, %ShapeState{} = state, opts \\ []) do
+    case request_once(client, state, opts) do
+      {:stale_retry, next_state} -> request(client, next_state, opts)
+      result -> result
+    end
+  end
+
+  # Streams check for fast loops between attempts.
+  @doc false
+  @spec request_once(Client.t(), ShapeState.t(), keyword()) ::
+          poll_result() | {:stale_retry, ShapeState.t()}
+  def request_once(%Client{} = client, %ShapeState{} = state, opts \\ []) do
     replica = Keyword.get(opts, :replica, :default)
     shape_key = ShapeKey.canonical(client.endpoint, client.params)
 
@@ -110,7 +121,7 @@ defmodule Electric.Client.Poll do
     # Build additional params for cache busting
     cache_busting_params =
       %{}
-      |> maybe_add_expired_handle(shape_key)
+      |> maybe_add_expired_handle(shape_key, state.self_healed_handle)
       |> maybe_add_cache_buster(cache_buster)
 
     # Merge cache busting params into client params before building request
@@ -125,9 +136,10 @@ defmodule Electric.Client.Poll do
     )
   end
 
-  defp maybe_add_expired_handle(params, shape_key) do
+  defp maybe_add_expired_handle(params, shape_key, self_healed_handle) do
     case ExpiredShapesCache.get_expired_handle(shape_key) do
       nil -> params
+      ^self_healed_handle -> params
       expired -> Map.put(params, "expired_handle", expired)
     end
   end
@@ -142,12 +154,11 @@ defmodule Electric.Client.Poll do
     # Check for stale CDN response — always enter stale-retry to add a cache
     # buster. Without this, the CDN keeps serving the same stale response and
     # the client loops infinitely (the URL never changes). A handle that
-    # self-healing dropped from the cache is still known to be expired, so a
-    # response that carries it is stale too.
+    # self-healing omitted is still expired even if a 409 replaced the cache entry.
     cond do
       response_handle == expired_handle or
           (not is_nil(state.self_healed_handle) and response_handle == state.self_healed_handle) ->
-        handle_stale_response(state, shape_key, response_handle)
+        handle_stale_response(state, response_handle)
 
       # Normal: process response
       true ->
@@ -174,7 +185,7 @@ defmodule Electric.Client.Poll do
     {:ok, messages, new_state}
   end
 
-  defp handle_stale_response(state, shape_key, stale_handle) do
+  defp handle_stale_response(state, stale_handle) do
     cond do
       state.stale_cache_retry_count < @max_stale_retries ->
         {:stale_retry, ShapeState.enter_stale_retry(state)}
@@ -188,15 +199,8 @@ defmodule Electric.Client.Poll do
          }}
 
       true ->
-        # Self-heal: clear the expired entry from local cache so the next
-        # request omits the `expired_handle` param, which a cache may have keyed
-        # the stale response on. The handle stays in the state, though, because
-        # the server never reuses handles (SPEC.md S0): a response that carries
-        # it again is the stale one. If it does (broken CDN), we error after the
-        # retries through the `self_heal_attempted?` branch above. The entry is
-        # cleared only while it holds this handle, so a newer one is kept.
-        ExpiredShapesCache.clear_handle(shape_key, stale_handle)
-
+        # Omit the param only on this poll. Other polls still need the shared
+        # invalidation to reject a cached response carrying this handle.
         new_state =
           ShapeState.enter_stale_retry(%{
             state
@@ -221,12 +225,17 @@ defmodule Electric.Client.Poll do
 
     new_state = ShapeState.reset(state, handle)
     new_state = handle_schema(resp, client, new_state)
-    new_state = ShapeState.clear_stale_retry(new_state)
+    # The 409 may have replaced the shared entry. Only a fresh 2xx clears
+    # this poll's knowledge of the handle it was healing.
     # Add a cache-buster on every 409 so that the next request URL cannot match
     # a URL the CDN has cached. Without this, a CDN that strips the
     # `expired_handle` query param from its cache key keeps serving the same
     # cached 409 indefinitely.
-    new_state = %{new_state | stale_cache_buster: ShapeState.generate_cache_buster()}
+    new_state = %{
+      new_state
+      | stale_cache_buster: ShapeState.generate_cache_buster(),
+        stale_cache_retry_count: 0
+    }
 
     # Always emit a synthetic must-refetch control message rather than
     # forwarding whatever the server (or a misbehaving proxy) put in the 409

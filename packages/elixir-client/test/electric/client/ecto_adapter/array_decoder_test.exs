@@ -102,6 +102,14 @@ defmodule Electric.Client.EctoAdapter.ArrayDecoderTest do
       assert ArrayDecoder.decode!(~s[{{{{{{1}}}}}}], :integer) == [[[[[[1]]]]]]
     end
 
+    test "counts the innermost empty array toward the dimension limit" do
+      assert ArrayDecoder.decode!("{{{{{{}}}}}}", :integer) == [[[[[[]]]]]]
+
+      assert_raise Ecto.CastError, ~r/deeper than the 6 dimensions/, fn ->
+        ArrayDecoder.decode!("{{{{{{{}}}}}}}", :integer)
+      end
+    end
+
     test "raises an error that names the limit when nested deeper" do
       error =
         assert_raise Ecto.CastError, fn ->
