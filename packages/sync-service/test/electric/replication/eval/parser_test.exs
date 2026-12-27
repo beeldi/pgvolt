@@ -1112,6 +1112,26 @@ defmodule Electric.Replication.Eval.ParserTest do
       assert message =~ "numeric literal exceeds the 15 significant digits"
     end
 
+    for {cast, text} <- [
+          {"1::float8::text", "1"},
+          {"(-1)::float8::text", "-1"},
+          {"'2'::int8::float8::text", "2"},
+          {"1000000000000000::float8::text", "1e+15"},
+          {"1.0::float8::text", "1"},
+          {"1.5::float8::text", "1.5"},
+          {"1::real::text", "1"},
+          {"1000000::real::text", "1e+06"},
+          {"0.1::real::text", "0.1"}
+        ] do
+      test "folds #{cast} to the text Postgres writes" do
+        assert {:ok,
+                %Expr{eval: %Func{args: [%Ref{}, %Const{type: :text, value: unquote(text)}]}}} =
+                 Parser.parse_and_validate_expression(unquote("id = #{cast}"),
+                   refs: %{["id"] => :text}
+                 )
+      end
+    end
+
     test "a bigint literal reaches the comparison it was written for" do
       assert {:ok, %Expr{eval: result}} =
                Parser.parse_and_validate_expression(~S|id = 2147483648|,

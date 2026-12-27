@@ -56,7 +56,7 @@ defmodule Electric.Integration.JournalReplayServingTest do
 
              with %{gen_last_commit: last} when is_integer(last) <- state.journal do
                state.in_flight_count == 0 and state.last_confirmed_flush_lsn >= last and
-                 slot_past?(db, Lsn.from_integer(last))
+                 slot_position(db) == state.journal.last_synced_tx_offset + 1
              else
                _ -> false
              end
@@ -65,7 +65,7 @@ defmodule Electric.Integration.JournalReplayServingTest do
     {_, %{base_path: base}} = Storage.for_stack(id)
     supervisor = Map.get(ctx, :stack_supervisor_id, Electric.StackSupervisor)
     :ok = stop_supervised(supervisor)
-    assert TxnJournal.checkpoint?(base, TxnJournal.list_generations(base), :reclaimed)
+    assert TxnJournal.checkpoint?(base, TxnJournal.list_generations(base), slot_position(db) - 1)
     {supervisor, offset <> "&handle=" <> handle}
   end
 
@@ -494,7 +494,9 @@ defmodule Electric.Integration.JournalReplayServingTest do
     assert_receive :resume_replay
   end
 
-  defp slot_past?(db_conn, lsn) do
+  defp slot_past?(db_conn, lsn), do: slot_position(db_conn) > Lsn.to_integer(lsn)
+
+  defp slot_position(db_conn) do
     %{rows: [[confirmed]]} =
       Postgrex.query!(
         db_conn,
@@ -502,7 +504,7 @@ defmodule Electric.Integration.JournalReplayServingTest do
         []
       )
 
-    Lsn.compare(confirmed, lsn) == :gt
+    Lsn.to_integer(confirmed)
   end
 
   defp get_shape(ctx, offset, overrides \\ []) do

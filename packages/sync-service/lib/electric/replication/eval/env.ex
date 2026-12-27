@@ -295,6 +295,12 @@ defmodule Electric.Replication.Eval.Env do
   """
   @spec find_cast_function(t(), pg_type(), pg_type()) ::
           {:ok, implicit_cast_function()} | {:ok, :array_cast, implicit_cast_function()} | :error
+  # Explicit real casts narrow. Mixed comparisons still use the implicit
+  # cast registry, where an integer beside a real compares as a double.
+  def find_cast_function(%__MODULE__{}, from_type, :float4)
+      when from_type in [:int2, :int4, :int8, :numeric, :float8],
+      do: {:ok, &Electric.Replication.PostgresInterop.Casting.narrow_float4/1}
+
   def find_cast_function(%__MODULE__{} = env, from_type, to_type) do
     with :error <- Map.fetch(env.implicit_casts, {from_type, to_type}) do
       case {from_type, to_type} do

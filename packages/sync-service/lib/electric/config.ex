@@ -413,6 +413,16 @@ defmodule Electric.Config do
       iex> parse_postgresql_uri("postgres://super_user@localhost:7801/postgres?sslmode=yesplease")
       {:error, "invalid \"sslmode\" value: \"yesplease\""}
 
+      iex> parse_postgresql_uri("postgres://super_user@localhost:7801/postgres?sslmode=require&channel_binding=disable")
+      {:ok, [
+        hostname: "localhost",
+        port: 7801,
+        database: "postgres",
+        username: "super_user",
+        sslmode: :require,
+        channel_binding: :disable
+      ]}
+
       iex> parse_postgresql_uri("postgresql://electric@/db?host=/var/run/postgresql")
       {:ok, [
         hostname: "/var/run/postgresql",
@@ -577,28 +587,32 @@ defmodule Electric.Config do
   defp parse_url_query(query_str, nil) do
     params = URI.decode_query(query_str)
 
-    with :ok <- validate_no_replication_param(params) do
+    with :ok <- validate_no_replication_param(params),
+         {:ok, sslmode} <- parse_sslmode(params),
+         {:ok, channel_binding} <- parse_channel_binding(params) do
       warn_ignored_query_options(params)
-      parse_sslmode(params)
+      {:ok, sslmode ++ channel_binding}
     end
   end
 
-  # There is no TLS over a Unix socket, so its `sslmode` is checked and then dropped.
+  # There is no TLS over a Unix socket, so its `sslmode` is checked and then dropped. Its
+  # `channel_binding` is kept: as in libpq, `require` then refuses the login.
   defp parse_url_query(query_str, _socket_directory) do
     params = query_str |> URI.decode_query() |> Map.delete("host")
 
     with :ok <- validate_no_replication_param(params),
-         {:ok, _sslmode} <- parse_sslmode(params) do
+         {:ok, _sslmode} <- parse_sslmode(params),
+         {:ok, channel_binding} <- parse_channel_binding(params) do
       warn_ignored_query_options(params)
-      {:ok, []}
+      {:ok, channel_binding}
     end
   end
 
-  # Only `sslmode` and a socket directory are read from the query. Another key is accepted and
-  # dropped, which hides a misspelt option, so each is named. Values stay out of the log: a query
-  # can carry a secret.
+  # Only `sslmode`, `channel_binding` and a socket directory are read from the query. Another key
+  # is accepted and dropped, which hides a misspelt option, so each is named. Values stay out of
+  # the log: a query can carry a secret.
   defp warn_ignored_query_options(params) do
-    case params |> Map.keys() |> List.delete("sslmode") |> Enum.sort() do
+    case params |> Map.drop(["sslmode", "channel_binding"]) |> Map.keys() |> Enum.sort() do
       [] ->
         :ok
 
@@ -606,8 +620,8 @@ defmodule Electric.Config do
         Logger.warning(
           "Ignoring unsupported options in the database URL query: " <>
             Enum.map_join(ignored, ", ", &inspect/1) <>
-            ". Only \"sslmode\" is read from it, and, in a URL without a host, a \"host\" that is " <>
-            "a directory."
+            ". Only \"sslmode\" and \"channel_binding\" are read from it, and, in a URL without " <>
+            "a host, a \"host\" that is a directory."
         )
     end
   end
@@ -633,6 +647,17 @@ defmodule Electric.Config do
   end
 
   defp parse_sslmode(_), do: {:ok, []}
+
+  defp parse_channel_binding(%{"channel_binding" => channel_binding})
+       when channel_binding in ~w[disable prefer require] do
+    {:ok, channel_binding: String.to_existing_atom(channel_binding)}
+  end
+
+  defp parse_channel_binding(%{"channel_binding" => channel_binding}) do
+    {:error, "invalid \"channel_binding\" value: #{inspect(channel_binding)}"}
+  end
+
+  defp parse_channel_binding(_), do: {:ok, []}
 
   defp parse_database(nil, username), do: username
   defp parse_database("/", username), do: username

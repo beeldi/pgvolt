@@ -905,8 +905,10 @@ defmodule Electric.Plug.BodyShapeRequest do
   defp scalar_attr(value, key) when is_binary(value),
     do: %{key => truncate_telemetry_string(value)}
 
-  defp scalar_attr(value, key) when is_integer(value) or is_float(value) or is_boolean(value),
-    do: %{key => value}
+  defp scalar_attr(value, key) when is_number(value),
+    do: %{key => PlugUtils.telemetry_number(value)}
+
+  defp scalar_attr(value, key) when is_boolean(value), do: %{key => value}
 
   defp scalar_attr(_value, _key), do: %{}
 

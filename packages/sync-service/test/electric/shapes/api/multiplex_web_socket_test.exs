@@ -10,6 +10,7 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocketTest do
   alias Electric.Shapes.Api
   alias Electric.Shapes.Api.Multiplex
   alias Electric.Shapes.Api.Multiplex.WebSocket
+  alias Electric.Shapes.ConsumerRegistry
   alias Electric.Shapes.Shape
 
   @items_shape %{"table" => "items", "where" => "value = 'a'"}
@@ -112,6 +113,28 @@ defmodule Electric.Shapes.Api.Multiplex.WebSocketTest do
       )
 
     %{api: api, source: source}
+  end
+
+  test "vouches for a shape whose consumer is dead only up to the end of its log", ctx do
+    ConsumerRegistry.registry_table(ctx.api.stack_id)
+
+    last_seen_lsn = fn ->
+      %{"response" => %{"body" => [%{"headers" => headers}]}} =
+        "request-1"
+        |> Multiplex.no_change_frame(ctx.api, "shape-1", LogOffset.new(10, 0), nil, nil)
+        |> Jason.encode!()
+        |> Jason.decode!()
+
+      headers["global_last_seen_lsn"]
+    end
+
+    assert last_seen_lsn.() == "123"
+
+    {consumer, monitor} = spawn_monitor(fn -> :ok end)
+    ConsumerRegistry.register_consumer(consumer, "shape-1", ctx.api.stack_id)
+    assert_receive {:DOWN, ^monitor, :process, ^consumer, _reason}
+
+    assert last_seen_lsn.() == "10"
   end
 
   test "refuses a watch beyond the connection's limit with a retryable error", ctx do

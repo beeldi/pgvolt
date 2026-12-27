@@ -1296,8 +1296,6 @@ defmodule Electric.ShapeCacheTest do
         GenServer.cast(parent, {:snapshot_started, shape_handle})
       end)
 
-      start_consumer_delay = 1000
-
       test_pid = self()
 
       Repatch.patch(
@@ -1305,38 +1303,39 @@ defmodule Electric.ShapeCacheTest do
         :start_shape_consumer,
         [mode: :shared],
         fn a, b ->
-          send(test_pid, :about_to_start_consumer)
-
-          Process.sleep(start_consumer_delay)
+          send(test_pid, {:about_to_start_consumer, self()})
+          assert_receive :start_consumer
           Repatch.real(Electric.Shapes.DynamicConsumerSupervisor.start_shape_consumer(a, b))
         end
       )
 
       activate_mocks_for_descendant_procs(Electric.ShapeCache)
 
-      _creation_task =
+      creation_task =
         Task.async(fn -> ShapeCache.get_or_create_shape_handle(@shape, ctx.stack_id) end)
 
-      {shape_handle, _} =
-        receive do
-          :about_to_start_consumer -> ShapeCache.get_or_create_shape_handle(@shape, ctx.stack_id)
-        end
-
-      wait_task =
-        Task.async(fn -> ShapeCache.await_snapshot_start(shape_handle, ctx.stack_id) end)
-
-      # should delay in responding
-      refute Task.yield(wait_task, 400)
+      assert_receive {:about_to_start_consumer, starter}
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape, ctx.stack_id)
 
       log =
-        capture_log(fn ->
-          assert {:error,
-                  %Electric.SnapshotError{
-                    message: "Snapshot query took too long to start reading from the database",
-                    type: :slow_snapshot_start,
-                    original_error: nil
-                  }} == Task.await(wait_task)
-        end)
+        try do
+          capture_log(fn ->
+            started = System.monotonic_time(:millisecond)
+
+            assert {:error,
+                    %Electric.SnapshotError{
+                      message: "Snapshot query took too long to start reading from the database",
+                      type: :slow_snapshot_start,
+                      original_error: nil
+                    }} = ShapeCache.await_snapshot_start(shape_handle, ctx.stack_id)
+
+            assert System.monotonic_time(:millisecond) - started >= 400
+          end)
+        after
+          send(starter, :start_consumer)
+        end
+
+      assert {^shape_handle, _} = Task.await(creation_task)
 
       assert String.contains?(
                log,

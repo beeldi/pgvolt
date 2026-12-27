@@ -307,10 +307,10 @@ defmodule Electric.Replication.ShapeLogCollector do
       persistent_kv: opts.persistent_kv
     ]
 
-    {:ok, tracker_state} =
-      persistent_replication_data_opts
-      |> PersistentReplicationState.get_tracked_relations()
-      |> AffectedColumns.init()
+    tracked_relations =
+      PersistentReplicationState.get_tracked_relations(persistent_replication_data_opts)
+
+    {:ok, tracker_state} = AffectedColumns.init(tracked_relations)
 
     {:ok, registry_state} =
       ConsumerRegistry.new(stack_id, Map.get(opts, :consumer_registry_opts, []))
@@ -464,10 +464,10 @@ defmodule Electric.Replication.ShapeLogCollector do
         # flush progress; past the round limit the answers stop being honored.
         deferral_rounds: %{},
         # Per table oid, the columns its shapes were built with, kept from the clean of the cache
-        # until they are compared with the current ones (see refresh_table/2).
-        uncompared_columns: %{},
-        # Shapes whose writer exited on a fragment of the open transaction without a verdict on
-        # the shape (see finalize_publish/6); the commit pins their flush entries.
+        # until they are compared with the current ones (see refresh_tables/2).
+        uncompared_columns: Map.get(tracked_relations, :uncompared_columns, %{}),
+        # Shapes that did not get a fragment of the open transaction (see finalize_publish/6);
+        # the commit pins their flush entries.
         undelivered_pins: MapSet.new(),
         workers: workers,
         scatter_table: scatter_table,
@@ -1240,9 +1240,8 @@ defmodule Electric.Replication.ShapeLogCollector do
   end
 
   def handle_info(:check_stalled_flushes, state) do
+    state = check_stalled_gather_head!(state)
     now = now_ms()
-
-    check_stalled_gather_head!(state, now)
 
     grace_period = stall_grace_period(state.stack_id)
     schedule_stall_check(grace_period)
@@ -1363,12 +1362,14 @@ defmodule Electric.Replication.ShapeLogCollector do
     {:noreply, state}
   end
 
-  # ShapeCleaner is driving this removal: shape invalidation is already in flight,
-  # so just unpin the flush entry.
+  # Whatever the exit reason, the flush entry stays: the shape is served, and restored after a
+  # restart, until its removal goes through, and the boundary must not pass what the shape lacks
+  # before that. remove_subscription/2 drops the entry with the shape, and the stall check asks
+  # for the removal again if it was lost.
   defp handle_writer_down(state, shape_handle, reason)
        when ShapeCleaner.is_cleanup_reason(reason) do
     emit_writer_down_telemetry(state, :cleanup)
-    forget_writer_flush_state(state, shape_handle)
+    cool_writer(state, shape_handle)
   end
 
   # Assume supervisor teardown (deploy/stack shutdown): leave the entry pinned on
@@ -1392,8 +1393,8 @@ defmodule Electric.Replication.ShapeLogCollector do
 
   # Anything else is a crash ({:shutdown, :suspend} included: a suspending consumer
   # must have no pending flush entries, so a monitored suspend is a contract
-  # violation). Unpin immediately and make sure the shape is invalidated — it must
-  # not resume from storage that is behind the acked WAL.
+  # violation). Make sure the shape is invalidated: its log may lack what the writer
+  # had not flushed.
   defp handle_writer_down(state, shape_handle, reason) do
     Logger.warning(
       "Writer for shape #{shape_handle} exited with #{inspect(reason)} before completing " <>
@@ -1402,18 +1403,7 @@ defmodule Electric.Replication.ShapeLogCollector do
 
     emit_writer_down_telemetry(state, :crash)
     Electric.ShapeCache.ShapeCleaner.remove_shapes_async(state.stack_id, [shape_handle])
-    forget_writer_flush_state(state, shape_handle)
-  end
-
-  # A removed shape's stall bookkeeping must go with its flush entry: a leftover
-  # deferral count is a spent budget that would fast-forward a later same-handle
-  # episode to invalidation, and a leftover suspicion re-arms against nothing.
-  defp forget_writer_flush_state(state, shape_handle) do
-    state
-    |> Map.update!(:flush_tracker, &FlushTracker.handle_shape_removed(&1, shape_handle))
-    |> Map.update!(:deferral_rounds, &Map.delete(&1, shape_handle))
-    |> cool_writer(shape_handle)
-    |> clear_stall_suspect(shape_handle)
+    cool_writer(state, shape_handle)
   end
 
   # A writer that died has to earn the first-flush allowance again: the consumers a
@@ -2192,18 +2182,13 @@ defmodule Electric.Replication.ShapeLogCollector do
   # finalization: durable progress, undeliverable classification, and the commit
   # bookkeeping. The two differ only in where the LSN and the accumulators come from.
   defp finalize_publish(state, event, lsn, affected_shapes, undeliverable, delivered_pids) do
-    delivered_shapes =
-      MapSet.difference(affected_shapes, undeliverable |> Map.keys() |> MapSet.new())
-
     down_reasons =
       Map.new(undeliverable, fn {handle, reason} ->
         {handle, undeliverable_down_reason(reason)}
       end)
 
-    # A shape whose writer crashed on this event lacks it, tracked or not, and must not outlive
-    # the position this event moves the flush boundary to. Invalidate it before anything below
-    # can move the boundary, not after: an asynchronous removal leaves a window in which the
-    # slot is acked past an event the shape never received.
+    # A shape whose writer crashed on this event lacks it, tracked or not. It is removed before
+    # the event's position is published, so that its readers refetch at once.
     case for({handle, reason} <- down_reasons, crash_exit?(reason), do: handle) do
       [] ->
         :ok
@@ -2217,10 +2202,7 @@ defmodule Electric.Replication.ShapeLogCollector do
     end
 
     # An undeliverable shape may still hold a pending flush entry from an
-    # earlier commit. Run the failure through the same classification as a
-    # writer DOWN instead of blindly unpinning: a crash still invalidates the
-    # shape, and an ambiguous reason leaves the entry pinned for the stall
-    # check rather than disarming that backstop.
+    # earlier commit: classify the failure as a writer DOWN is.
     state =
       Enum.reduce(undeliverable, state, fn {shape_handle, _reason}, state ->
         state = demonitor_writer(state, shape_handle)
@@ -2232,26 +2214,13 @@ defmodule Electric.Replication.ShapeLogCollector do
         end
       end)
 
-    # A shape whose writer exited in a way that may be a teardown is kept, so the boundary has
-    # to wait for the stall check to rule on it. That holds whether or not it had a flush
-    # pending: an untracked shape gets an entry at this commit, and a tracked one has its sent
-    # position raised to it, so a late flush of an earlier commit cannot complete the entry.
-    # A fragment that is not the commit carries its shapes to the commit.
-    held =
-      for {handle, reason} <- down_reasons,
-          reason in @ambiguous_exit_reasons,
-          into: state.undelivered_pins,
-          do: handle
-
     # This tracker is served as `global_last_seen_lsn`, which promises "no further messages <= T".
     # Only a completed transaction fragment names such a T. A `commit: nil` fragment cannot: storage
     # withholds it until `signal_txn_commit!/2` moves the committed boundary, and the rest of the
     # transaction then arrives at that same LSN, past where a reader who trusted the promise has
     # moved. A Relation carries no offset of its own — `lsn` here is the preceding in-flight
     # fragment's position, so advancing on a relation would publish an uncommitted transaction's
-    # final LSN as up-to-date. Relations change no durable position, so skipping them is safe. The
-    # crashed consumers above are invalidated first, so the frontier only goes public once the
-    # shapes that cannot serve it are out of the way.
+    # final LSN as up-to-date. Relations change no durable position, so skipping them is safe.
     if lsn && completed_transaction?(event),
       do: LsnTracker.set_last_processed_lsn(state.stack_id, lsn)
 
@@ -2259,11 +2228,13 @@ defmodule Electric.Replication.ShapeLogCollector do
       %TransactionFragment{commit: commit} when not is_nil(commit) ->
         LsnTracker.broadcast_last_seen_lsn(state.stack_id, lsn)
 
+        # A shape that did not get a part of the transaction is pinned like the others: only its
+        # removal releases it, as a late flush of an earlier commit no longer completes its entry.
         flush_tracker =
           FlushTracker.handle_txn_fragment(
             state.flush_tracker,
             event,
-            MapSet.union(delivered_shapes, held),
+            MapSet.union(affected_shapes, state.undelivered_pins),
             now_ms()
           )
 
@@ -2287,7 +2258,7 @@ defmodule Electric.Replication.ShapeLogCollector do
         )
 
       _ ->
-        %{state | undelivered_pins: held}
+        Map.update!(state, :undelivered_pins, &Enum.into(Map.keys(undeliverable), &1))
     end
   end
 
@@ -2409,25 +2380,22 @@ defmodule Electric.Replication.ShapeLogCollector do
   # mutate state the pending fragments were routed against (relations, shape
   # registration) and by the duplicate-fragment drop path.
   defp drain_pending_gathers(state) do
+    # The `after` window restarts on every ack, so it only bounds inter-ack
+    # idleness; a worker acking non-head entries at a trickle would reset it
+    # forever while the head ages unbounded. The head-age check enforces the
+    # same absolute deadline the periodic pass applies outside drains.
+    state = check_stalled_gather_head!(state)
+
     case :queue.peek(state.pending_gathers) do
       :empty ->
         state
 
       {:value, _} ->
-        # The `after` window restarts on every ack, so it only bounds inter-ack
-        # idleness; a worker acking non-head entries at a trickle would reset it
-        # forever while the head ages unbounded. The head-age check enforces the
-        # same absolute deadline the periodic pass applies outside drains.
-        check_stalled_gather_head!(state, now_ms())
+        case receive_worker_ack(state, state.gather_stall_timeout) do
+          {:ok, state} ->
+            drain_pending_gathers(state)
 
-        receive do
-          {ref, {%MapSet{} = affected, undeliverable, delivered}} when is_reference(ref) ->
-            state
-            |> record_worker_ack(ref, affected, undeliverable, delivered)
-            |> finalize_completed_gathers()
-            |> drain_pending_gathers()
-        after
-          state.gather_stall_timeout ->
+          :timeout ->
             pending = :queue.to_list(state.pending_gathers)
 
             head_xid =
@@ -2444,31 +2412,41 @@ defmodule Electric.Replication.ShapeLogCollector do
     end
   end
 
+  defp receive_worker_ack(state, timeout) do
+    receive do
+      {ref, {%MapSet{} = affected, undeliverable, delivered}} when is_reference(ref) ->
+        {:ok,
+         state
+         |> record_worker_ack(ref, affected, undeliverable, delivered)
+         |> finalize_completed_gathers()}
+    after
+      timeout -> :timeout
+    end
+  end
+
   # The async scatter-gather path has no deadline of its own: a router worker that
   # stays alive but never acks pins the queue head — and the entire pipeline
   # backpressured behind it — invisibly and indefinitely. Symmetric with the blocking drain's
   # raise above; runs on the :check_stalled_flushes cadence.
-  defp check_stalled_gather_head!(state, now) do
-    case :queue.peek(state.pending_gathers) do
-      {:value, %{scattered_at: scattered_at} = entry} ->
-        age = now - scattered_at
+  #
+  # The collector itself can be busy past the deadline, and the acks that came meanwhile are still
+  # in its mailbox: a head they complete is not stalled.
+  defp check_stalled_gather_head!(state) do
+    with {:value, %{scattered_at: scattered_at} = entry} <- :queue.peek(state.pending_gathers),
+         age when age > state.gather_stall_timeout <- now_ms() - scattered_at,
+         :timeout <- receive_worker_ack(state, 0) do
+      outstanding =
+        entry.refs
+        |> Enum.map(&Map.get(entry.ref_workers, &1))
+        |> Enum.sort()
 
-        if age > state.gather_stall_timeout do
-          outstanding =
-            entry.refs
-            |> Enum.map(&Map.get(entry.ref_workers, &1))
-            |> Enum.sort()
-
-          raise "Async scatter gather stalled: the queue head received no ack from " <>
-                  "router worker(s) #{inspect(outstanding)} for #{age}ms (head xid: " <>
-                  "#{inspect(Map.get(entry.fragment, :xid))}). Crashing to re-stream " <>
-                  "from the slot rather than wedging the pipeline silently."
-        end
-
-        :ok
-
-      _ ->
-        :ok
+      raise "Async scatter gather stalled: the queue head received no ack from " <>
+              "router worker(s) #{inspect(outstanding)} for #{age}ms (head xid: " <>
+              "#{inspect(Map.get(entry.fragment, :xid))}). Crashing to re-stream " <>
+              "from the slot rather than wedging the pipeline silently."
+    else
+      {:ok, state} -> check_stalled_gather_head!(state)
+      _not_stalled -> state
     end
   end
 
@@ -2550,7 +2528,7 @@ defmodule Electric.Replication.ShapeLogCollector do
     # whose cache clean then depended on a downstream consumer's clean_table -- and that never
     # runs when the changed table has no active consumer, leaving the stale entry until the
     # periodic SchemaReconciler.
-    state = refresh_table(state, {rel.id, {rel.schema, rel.table}})
+    state = refresh_tables(state, [{rel.id, {rel.schema, rel.table}}])
 
     # Every read of the catalog is made before anything is published: one that fails has the event
     # redelivered, and what was published by then would be published again.
@@ -2574,6 +2552,8 @@ defmodule Electric.Replication.ShapeLogCollector do
           state
         end)
 
+      # This write also drops the uncompared columns from storage, so not before everything is
+      # published: the event would be redelivered after a crash with nothing left to compare.
       :ok =
         PersistentReplicationState.set_tracked_relations(
           tracker_state,
@@ -2595,15 +2575,29 @@ defmodule Electric.Replication.ShapeLogCollector do
   # so they are kept until they have been compared with the current ones. The tracker cannot stand
   # in for them: it knows nothing of a table until its first relation message, which already
   # describes the table as altered.
-  defp refresh_table(state, {relation_id, relation}) do
+  #
+  # They are written to storage before the clean: the inspector persists its cache without the
+  # cleaned tables, so a restart before the comparison would find the old columns nowhere.
+  defp refresh_tables(state, relations) do
     uncompared =
-      Map.get_lazy(state.uncompared_columns, relation_id, fn ->
-        {relation, cached_columns(state, relation_id, relation)}
-      end)
+      for {relation_id, relation} <- relations,
+          not is_map_key(state.uncompared_columns, relation_id),
+          [_ | _] = columns <- [cached_columns(state, relation_id, relation)],
+          into: state.uncompared_columns,
+          do: {relation_id, {relation, columns}}
 
-    Inspector.clean(relation_id, state.inspector)
+    if uncompared != state.uncompared_columns do
+      :ok =
+        state.tracked_relations
+        |> Map.put(:uncompared_columns, uncompared)
+        |> PersistentReplicationState.set_tracked_relations(
+          state.persistent_replication_data_opts
+        )
+    end
 
-    put_in(state.uncompared_columns[relation_id], uncompared)
+    Enum.each(relations, fn {relation_id, _} -> Inspector.clean(relation_id, state.inspector) end)
+
+    %{state | uncompared_columns: uncompared}
   end
 
   # The stream describes the partitions a write went to and never the tables above them, so a
@@ -2617,8 +2611,8 @@ defmodule Electric.Replication.ShapeLogCollector do
           {:ok, %{state | partitions: partitions}}
 
         stale ->
-          stale
-          |> Enum.reduce(state, &refresh_table(&2, &1))
+          state
+          |> refresh_tables(stale)
           |> refresh_partition_roots(rel, stale ++ refreshed)
       end
     else
@@ -2642,7 +2636,7 @@ defmodule Electric.Replication.ShapeLogCollector do
   # changed in it, since the cache no longer has its previous columns.
   defp compare_columns(state, relation_id) do
     {{_relation, known_columns}, uncompared_roots} =
-      Map.pop!(state.uncompared_columns, relation_id)
+      Map.pop(state.uncompared_columns, relation_id, {nil, []})
 
     with {:ok, changed_columns, _columns} <- changed_columns(state, relation_id, known_columns),
          {:ok, changed_roots} <- changed_roots(state, uncompared_roots) do

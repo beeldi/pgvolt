@@ -93,11 +93,10 @@ defmodule Electric.Shapes.Api.Multiplex do
           Shape.t() | nil
         ) :: server_frame()
   def no_change_frame(id, %Api{} = api, handle, %LogOffset{} = offset, cursor, shape_definition) do
+    lsn = Electric.LsnTracker.get_last_processed_lsn(api.stack_id)
+
     global_last_seen_lsn =
-      case Electric.LsnTracker.get_last_processed_lsn(api.stack_id) do
-        nil -> offset.tx_offset
-        lsn -> Lsn.to_integer(lsn)
-      end
+      Api.global_last_seen_lsn(api.stack_id, handle, lsn && Lsn.to_integer(lsn), offset)
 
     body = [
       %{

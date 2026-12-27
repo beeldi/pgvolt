@@ -383,14 +383,29 @@ defmodule Electric.Connection.ConnectionManagerTest do
       # by the replication supervisor
       monitor = Electric.Replication.ShapeLogCollector.monitor(stack_id)
 
+      # Capture the state in the monitor before a replacement can announce readiness.
+      parent = self()
+
+      Repatch.patch(StatusMonitor, :handle_info, [mode: :shared], fn message, state ->
+        result = Repatch.real(StatusMonitor.handle_info(message, state))
+
+        case message do
+          {{:down, :shape_log_collector_ready}, _, :process, pid, _} ->
+            send(parent, {:collector_down, pid, StatusMonitor.status(stack_id)})
+
+          _ ->
+            :ok
+        end
+
+        result
+      end)
+
+      Repatch.allow(parent, StatusMonitor.name(stack_id))
+
       :ok = GenServer.stop(Electric.ShapeCache.name(stack_id), :shutdown)
 
-      assert_receive {:DOWN, ^monitor, :process, _pid, :shutdown}
-
-      StatusMonitor.wait_for_messages_to_be_processed(stack_id)
-
-      status = StatusMonitor.status(stack_id)
-      assert status.shape == :read_only
+      assert_receive {:DOWN, ^monitor, :process, pid, :shutdown}
+      assert_receive {:collector_down, ^pid, %{shape: :read_only}}
     end
 
     test "backtracks the status when the canary goes down", %{stack_id: stack_id} do
@@ -1366,7 +1381,9 @@ defmodule Electric.Connection.ConnectionManagerTest do
   # the first one had kept.
   describe "a manager restart right after a first start stored its timeline" do
     setup [
+      :create_existing_publication,
       :create_items_table,
+      :publish_items_table,
       :seed_completed_shape,
       :disable_lock_breaker,
       :die_after_the_first_check,
@@ -1387,7 +1404,9 @@ defmodule Electric.Connection.ConnectionManagerTest do
   # unchanged with the purge for the new slot still set: it wrote that purge and ran it.
   describe "a first start whose timeline write lands and then fails" do
     setup [
+      :create_existing_publication,
       :create_items_table,
+      :publish_items_table,
       :seed_completed_shape,
       :disable_lock_breaker,
       :pause_purge_retries,
@@ -1899,16 +1918,17 @@ defmodule Electric.Connection.ConnectionManagerTest do
       repl_opts = Keyword.put(repl_opts, :parameters, work_mem: "2345kB")
       pooled_conn_opts = Keyword.put(db_config, :parameters, work_mem: "1234kB")
 
-      start_reporting_validations(%{
-        ctx
-        | replication_connection_opts: repl_opts,
-          db_config: pooled_conn_opts
-      })
+      validations =
+        start_reporting_validations(%{
+          ctx
+          | replication_connection_opts: repl_opts,
+            db_config: pooled_conn_opts
+        })
 
       # Assert pooled connection opts are validated separately from replication opts.
-      assert_receive {:validate, ^repl_opts}
-      assert_receive {:validate, ^pooled_conn_opts}
-      refute_received {:validate, _}
+      assert length(validations) == 2
+      assert repl_opts in validations
+      assert pooled_conn_opts in validations
 
       # The admin pool connects with the replication opts, the snapshot pool with the pooled ones.
       for {pool, work_mem} <- [
@@ -1922,47 +1942,24 @@ defmodule Electric.Connection.ConnectionManagerTest do
     test "are validated once when they equal the replication ones", ctx do
       %{db_config: conn_opts} = ctx
 
-      start_reporting_validations(%{ctx | replication_connection_opts: conn_opts})
-
-      assert_receive {:validate, ^conn_opts}
-      refute_received {:validate, _}
+      assert [^conn_opts] =
+               start_reporting_validations(%{ctx | replication_connection_opts: conn_opts})
     end
 
     # Returns once the stack is active, when the replication client and both pools have connected
     defp start_reporting_validations(%{stack_id: stack_id} = ctx) do
-      parent = self()
-
-      Repatch.patch(
-        Connection.Manager.ConnectionResolver,
-        :validate,
-        [mode: :shared],
-        fn _stack_id, conn_opts ->
-          send(parent, {:validate, conn_opts})
-
-          {:ok, conn_opts}
-        end
-      )
-
-      # process allowance doesn't follow the supervision tree in this case
-      spawn_link(fn ->
-        Stream.repeatedly(fn -> 0 end)
-        |> Enum.reduce_while(0, fn _, _ ->
-          case GenServer.whereis(Electric.Connection.Manager.name(stack_id)) do
-            nil ->
-              {:cont, 0}
-
-            pid ->
-              Repatch.allow(parent, pid)
-              {:halt, 0}
-          end
-        end)
-      end)
-
+      # Arm the trace before the manager can call the resolver during startup.
+      resolver = Connection.Manager.ConnectionResolver
+      session = Support.Trace.trace_calls([{resolver, :validate, 2}], pid: :new)
       start_connection_manager(ctx)
+      wait_until_active(stack_id)
+      manager = GenServer.whereis(Connection.Manager.name(stack_id))
+      ref = :trace.delivered(session, manager)
+      assert_receive {:trace_delivered, ^manager, ^ref}
+      {:messages, messages} = Process.info(self(), :messages)
 
-      StatusMonitor.wait_until_active(stack_id,
-        timeout: ExUnit.configuration()[:assert_receive_timeout]
-      )
+      for {:trace, ^manager, :call, {^resolver, :validate, [^stack_id, opts]}} <- messages,
+          do: opts
     end
   end
 
@@ -3196,13 +3193,15 @@ defmodule Electric.Connection.ConnectionManagerTest do
     :ok
   end
 
-  defp create_existing_publication_and_slot(%{
-         db_conn: db_conn,
-         slot_name: slot_name,
-         stack_id: stack_id
-       }) do
+  defp create_existing_publication(%{db_conn: db_conn, stack_id: stack_id}) do
     publication_name = "electric_conn_mgr_test_pub_#{:erlang.phash2(stack_id)}"
     Postgrex.query!(db_conn, ~s|CREATE PUBLICATION "#{publication_name}"|, [])
+
+    :ok
+  end
+
+  defp create_existing_publication_and_slot(%{db_conn: db_conn, slot_name: slot_name} = ctx) do
+    :ok = create_existing_publication(ctx)
 
     Postgrex.query!(db_conn, "SELECT pg_create_logical_replication_slot($1, 'pgoutput')", [
       slot_name

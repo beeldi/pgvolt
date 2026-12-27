@@ -226,6 +226,9 @@ defmodule PgInterop.Array do
   """
   @spec construct(list()) :: list() | Bounded.t()
   def construct(values) do
+    if Enum.any?(values, &((get_array_dim(&1) || 0) >= 6)),
+      do: raise("number of array dimensions exceeds the maximum allowed (6)")
+
     if Enum.any?(values, &is_struct(&1, Bounded)) do
       [first | _] = values
       shape = array_shape(first)
@@ -262,10 +265,32 @@ defmodule PgInterop.Array do
   def compare(left, right, compare_elements) do
     {left_elements, right_elements} = {elements(left), elements(right)}
 
-    case compare_in_order(walk(left_elements), walk(right_elements), compare_elements) do
-      :eq -> compare_terms(size_key(left, left_elements), size_key(right, right_elements))
-      order -> order
+    if flat?(left_elements) and flat?(right_elements) do
+      case compare_flat(left_elements, right_elements, compare_elements) do
+        :eq -> compare_terms(first_bound(left), first_bound(right))
+        order -> order
+      end
+    else
+      case compare_in_order(walk(left_elements), walk(right_elements), compare_elements) do
+        :eq -> compare_terms(size_key(left, left_elements), size_key(right, right_elements))
+        order -> order
+      end
     end
+  end
+
+  defp flat?([head | _]), do: not is_list(head)
+  defp flat?([]), do: true
+
+  defp first_bound(%Bounded{lower_bounds: [lower]}), do: lower
+  defp first_bound(_), do: 1
+
+  defp compare_flat([], [], _), do: :eq
+  defp compare_flat([], _, _), do: :lt
+  defp compare_flat(_, [], _), do: :gt
+
+  defp compare_flat([a | left], [b | right], compare_elements) do
+    with :eq <- compare_element(a, b, compare_elements),
+         do: compare_flat(left, right, compare_elements)
   end
 
   defp compare_in_order(left, right, compare_elements) do
@@ -520,7 +545,10 @@ defmodule PgInterop.Array do
   """
   @spec slice_access(
           list() | Bounded.t(),
-          list({:slice, nil | integer(), nil | integer()} | {:index, integer()})
+          list(
+            {:slice, nil | :unspecified | integer(), nil | :unspecified | integer()}
+            | {:index, integer()}
+          )
         ) :: list()
   def slice_access(%Bounded{lower_bounds: lower_bounds, elements: elements}, instructions) do
     # Postgres counts a subscript from the dimension's lower bound and numbers the slice from 1. A
@@ -531,8 +559,11 @@ defmodule PgInterop.Array do
       offset = Enum.at(lower_bounds, dimension, 1) - 1
 
       case instruction do
-        {:slice, lower, upper} -> {:slice, lower && lower - offset, upper && upper - offset}
-        {:index, upper} -> {:slice, 1 - offset, upper - offset}
+        {:slice, lower, upper} ->
+          {:slice, offset_bound(lower, offset), offset_bound(upper, offset)}
+
+        {:index, upper} ->
+          {:slice, 1 - offset, upper - offset}
       end
     end)
     |> then(&slice_access(elements, &1))
@@ -544,22 +575,22 @@ defmodule PgInterop.Array do
     :out_of_bounds -> []
   end
 
+  defp offset_bound(index, offset) when is_integer(index), do: index - offset
+  defp offset_bound(open, _offset) when open in [nil, :unspecified], do: nil
+
   defp do_slice_access(elem, [_ | _]) when not is_list(elem), do: throw(:out_of_bounds)
   defp do_slice_access(array, []), do: array
 
-  defp do_slice_access(array, [{:slice, nil, nil} | rest]),
-    do: Enum.map(array, &do_slice_access(&1, rest))
+  defp do_slice_access(array, [{:slice, lower_idx, upper_idx} | rest]) do
+    lower = max(offset_bound(lower_idx, 0) || 1, 1)
+    upper = offset_bound(upper_idx, 0) || length(array)
+    if upper < lower, do: throw(:out_of_bounds)
 
-  defp do_slice_access(_array, [{:slice, lower_idx, upper_idx} | _])
-       when is_integer(lower_idx) and is_integer(upper_idx) and
-              (lower_idx > upper_idx or upper_idx < 1),
-       do: throw(:out_of_bounds)
-
-  defp do_slice_access(array, [{:slice, lower_idx, upper_idx} | rest]),
-    do:
-      array
-      |> Enum.slice((normalize_idx(lower_idx) || 0)..(normalize_idx(upper_idx) || -1)//1)
-      |> Enum.map(&do_slice_access(&1, rest))
+    case Enum.slice(array, lower - 1, upper - lower + 1) do
+      [] -> throw(:out_of_bounds)
+      selected -> Enum.map(selected, &do_slice_access(&1, rest))
+    end
+  end
 
   defp do_slice_access(array, [{:index, idx} | rest]),
     do: do_slice_access(array, [{:slice, 1, idx} | rest])
@@ -581,7 +612,7 @@ defmodule PgInterop.Array do
       iex> ~S|[0:1]={1,2}| |> parse(&String.to_integer/1) |> index_access([{:index, 0}])
       1
   """
-  @spec index_access(list() | Bounded.t(), list({:index, integer()})) :: list()
+  @spec index_access(list() | Bounded.t(), list({:index, integer()})) :: term()
   def index_access(%Bounded{lower_bounds: lower_bounds, elements: elements}, list_of_indices) do
     list_of_indices
     |> Enum.with_index()
@@ -593,7 +624,7 @@ defmodule PgInterop.Array do
 
   def index_access(array, list_of_indices) do
     Enum.reduce_while(list_of_indices, array, fn
-      _, nil -> {:halt, nil}
+      _, acc when not is_list(acc) -> {:halt, nil}
       {:index, idx}, _acc when idx < 1 -> {:halt, nil}
       {:index, idx}, acc -> {:cont, Enum.at(acc, idx - 1)}
     end)
@@ -607,15 +638,16 @@ defmodule PgInterop.Array do
     end
   end
 
-  defp normalize_idx(nil), do: nil
-  defp normalize_idx(pg_index) when pg_index < 1, do: 0
-  defp normalize_idx(pg_index), do: pg_index - 1
+  # Postgres stores the exclusive upper bound in an int4.
+  defp check_upper!(lower, size) when lower + size > 2_147_483_647,
+    do: raise("array lower bound is too large")
 
-  def concat_arrays(arr1, []), do: arr1
-  def concat_arrays([], arr2), do: arr2
+  defp check_upper!(_, _), do: :ok
 
   def concat_arrays(arr1, nil), do: arr1
   def concat_arrays(nil, arr2), do: arr2
+  def concat_arrays(arr1, []), do: arr1
+  def concat_arrays([], arr2), do: arr2
 
   # Postgres keeps the lower bounds of the array whose dimensions the result takes, and refuses
   # two arrays whose other dimensions differ in length or lower bound.
@@ -625,13 +657,16 @@ defmodule PgInterop.Array do
     shape2 = Enum.zip(dimensions(elements2), lower_bounds(arr2))
 
     case {shape1, shape2} do
-      {[{_, lower} | inner], [_ | inner]} ->
+      {[{n, lower} | inner], [{m, _} | inner]} ->
+        check_upper!(lower, n + m)
         with_lower_bounds(elements1 ++ elements2, [lower | Enum.map(inner, &elem(&1, 1))])
 
-      {inner, [_ | inner]} ->
+      {inner, [{n, lower} | inner]} ->
+        check_upper!(lower, n + 1)
         with_lower_bounds([elements1 | elements2], lower_bounds(arr2))
 
-      {[_ | inner], inner} ->
+      {[{n, lower} | inner], inner} ->
+        check_upper!(lower, n + 1)
         with_lower_bounds(elements1 ++ [elements2], lower_bounds(arr1))
 
       _ ->
@@ -670,27 +705,25 @@ defmodule PgInterop.Array do
   def get_array_dim(_, dim), do: dim
 
   # Appending or prepending to a one-dimensional array keeps its lower bound.
+  # Prepend first creates an element at lower - 1, then restores the bound.
+  def array_prepend(_, %Bounded{lower_bounds: [-2_147_483_648]}),
+    do: raise("integer out of range")
+
   def array_prepend(elem, %Bounded{lower_bounds: [_], elements: elements} = array),
     do: %{array | elements: [elem | elements]}
 
-  def array_prepend(elem, []), do: [elem]
+  def array_prepend(elem, empty) when empty in [nil, []], do: [elem]
   def array_prepend(elem, [hd | tl]) when not is_list(hd), do: [elem, hd | tl]
 
-  def array_prepend_concat(elem, _) when is_binary(elem),
-    do: raise("Cannot prepend a binary to an array with ||")
+  def array_prepend_concat(elem, arr), do: array_prepend(elem, arr)
 
-  def array_prepend_concat(nil, arr), do: arr
-  def array_prepend_concat(elem, arr) when not is_binary(elem), do: array_prepend(elem, arr)
+  def array_append(%Bounded{lower_bounds: [lower], elements: elements} = array, elem) do
+    check_upper!(lower, length(elements) + 1)
+    %{array | elements: elements ++ [elem]}
+  end
 
-  def array_append(%Bounded{lower_bounds: [_], elements: elements} = array, elem),
-    do: %{array | elements: elements ++ [elem]}
-
-  def array_append([], elem), do: [elem]
+  def array_append(empty, elem) when empty in [nil, []], do: [elem]
   def array_append([hd | _] = list, elem) when not is_list(hd), do: list ++ [elem]
 
-  def array_append_concat(_, elem) when is_binary(elem),
-    do: raise("Cannot append a binary to an array with ||")
-
-  def array_append_concat(arr, nil), do: arr
   def array_append_concat(arr, elem), do: array_append(arr, elem)
 end

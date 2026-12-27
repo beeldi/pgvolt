@@ -321,6 +321,51 @@ defmodule Electric.Integration.SubqueryNumericKeyTest do
     end
   end
 
+  test "removing a key while NULL remains does not activate NOT IN for any subscriber",
+       %{client: client} = ctx do
+    where = ~s|tag NOT IN (SELECT tag FROM groups) OR "firmId" = 2|
+    query!(ctx, "INSERT INTO groups VALUES ('key', 10), ('unknown', NULL)")
+
+    query!(
+      ctx,
+      ~s|INSERT INTO employees (id, "firmId", tag) VALUES ('held', 2, 10), ('hidden', 1, 10), ('other', 1, 20)|
+    )
+
+    assert selected(ctx, where) == ["held"]
+
+    shape = ShapeDefinition.new!("employees", where: where)
+
+    consumers =
+      for _ <- 1..3 do
+        {:ok, consumer} = Support.StreamConsumer.start(Client.stream(client, shape, live: true))
+        consumer
+      end
+
+    check = fn changes ->
+      Enum.each(consumers, &assert_exact_changes_through_up_to_date(&1, changes))
+    end
+
+    try do
+      check.(insert: "held")
+      query!(ctx, "DELETE FROM groups WHERE id = 'key'")
+      # Losing the other disjunct must remove this row even though its key just left.
+      query!(ctx, ~s|UPDATE employees SET "firmId" = 1 WHERE id = 'held'|)
+      query!(ctx, ~s|INSERT INTO employees (id, "firmId", tag) VALUES ('marker', 2, 20)|)
+      assert selected(ctx, where) == ["marker"]
+      check.(delete: "held", insert: "marker")
+
+      query!(ctx, "DELETE FROM groups WHERE id = 'unknown'")
+      assert selected(ctx, where) == ["held", "hidden", "marker", "other"]
+      check.(insert: "held", insert: "hidden", insert: "other")
+
+      query!(ctx, "INSERT INTO groups VALUES ('unknown', NULL)")
+      assert selected(ctx, where) == ["marker"]
+      check.(delete: "held", delete: "hidden", delete: "other")
+    after
+      Enum.each(consumers, &Support.StreamConsumer.stop/1)
+    end
+  end
+
   # A scalar NOT IN whose move adds a NULL subquery key triggers the tag query without relying
   # on the numeric scale rule: the same-transaction insert/move/delete must still match Postgres.
   test "a scalar NOT IN move that adds a NULL subquery key sends same-transaction employees as Postgres selects them",

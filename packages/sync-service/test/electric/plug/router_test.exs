@@ -3628,6 +3628,36 @@ defmodule Electric.Plug.RouterTest do
     end
 
     @tag with_sql: [
+           "CREATE TABLE divisions (id INT PRIMARY KEY, code INT NOT NULL)",
+           ~s|CREATE TABLE employees (id INT PRIMARY KEY, "divisionId" INT)|,
+           "INSERT INTO divisions VALUES (1, 1), (2, 2)",
+           "INSERT INTO employees VALUES (1, 1), (2, 2)"
+         ]
+    test "GET starts a shape over when a column its subquery does not read joins the primary key",
+         %{opts: opts, db_conn: db_conn} do
+      request =
+        make_shape_req("employees", where: ~s|"divisionId" IN (SELECT id FROM divisions)|)
+
+      assert {req, 200, [_, _, _snapshot_end]} = shape_req(request, opts)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          Postgrex.query!(
+            db_conn,
+            "ALTER TABLE divisions DROP CONSTRAINT divisions_pkey, ADD PRIMARY KEY (id, code)",
+            []
+          )
+
+          Postgrex.query!(db_conn, "DELETE FROM divisions WHERE id = 1", [])
+
+          assert Support.TestUtils.wait_until(fn -> match?({_, 409, _}, shape_req(req, opts)) end)
+        end)
+
+      refute log =~ "KeyError"
+      assert {_, 200, [%{"value" => %{"id" => "2"}} | _]} = shape_req(request, opts)
+    end
+
+    @tag with_sql: [
            "CREATE TABLE inner_table (id INT PRIMARY KEY, value INT NOT NULL)",
            "CREATE TABLE outer_table (id INT PRIMARY KEY, inner_id INT NOT NULL REFERENCES inner_table(id), value INT NOT NULL)",
            "INSERT INTO inner_table (id, value) VALUES (1, 1), (2, 2)",
@@ -3696,7 +3726,7 @@ defmodule Electric.Plug.RouterTest do
       assert %{"operation" => "insert", "tags" => [^tag]} = data["headers"]
       assert %{"headers" => %{"control" => "snapshot-end"}} = snapshot_end
 
-      task = live_shape_req(req, opts)
+      task = live_move_in(req, opts)
 
       # Move in reflects in the new shape without invalidating it
       %Postgrex.Result{rows: [[xid]]} =
@@ -3790,7 +3820,7 @@ defmodule Electric.Plug.RouterTest do
 
       assert {req, 200, [%{"headers" => %{"control" => "snapshot-end"}}]} = shape_req(req, opts)
 
-      task = live_shape_req(req, opts)
+      task = live_move_in(req, opts)
 
       Postgrex.query!(db_conn, "UPDATE inner_table SET excluded = false WHERE id = 1", [])
 
@@ -3853,7 +3883,7 @@ defmodule Electric.Plug.RouterTest do
                Task.await(task)
 
       # But adding a new value to the target set does
-      task = live_shape_req(req, opts)
+      task = live_move_in(req, opts)
       Postgrex.query!(db_conn, "INSERT INTO child (id, value, other_value) VALUES (2, 20, 4)", [])
       Postgrex.query!(db_conn, "UPDATE parent SET other_value = 10 WHERE id = 2")
 
@@ -3902,7 +3932,7 @@ defmodule Electric.Plug.RouterTest do
                Task.await(task)
 
       # Grandparent move should eventually result in a move-in
-      task = live_shape_req(req, opts)
+      task = live_move_in(req, opts)
       Postgrex.query!(db_conn, "UPDATE grandparent SET value = 10 WHERE id = 2")
 
       assert {req, 200,
@@ -4111,7 +4141,7 @@ defmodule Electric.Plug.RouterTest do
                Task.await(task)
 
       # Move-in should cause data to appear
-      task = live_shape_req(req, ctx.opts)
+      task = live_move_in(req, ctx.opts)
       Postgrex.query!(ctx.db_conn, "INSERT INTO members (user_id, team_id) VALUES (1, 2)")
 
       tag =
@@ -4184,7 +4214,7 @@ defmodule Electric.Plug.RouterTest do
                Task.await(task)
 
       # And a move should be visible
-      task = live_shape_req(req, ctx.opts)
+      task = live_move_in(req, ctx.opts)
 
       Postgrex.query!(
         ctx.db_conn,
@@ -4259,7 +4289,7 @@ defmodule Electric.Plug.RouterTest do
                Task.await(task)
 
       # Move should be visible
-      task = live_shape_req(req, ctx.opts)
+      task = live_move_in(req, ctx.opts)
       Postgrex.query!(ctx.db_conn, "UPDATE parent SET other_value = 10 WHERE id = 2")
 
       tag_hash =
@@ -4331,13 +4361,12 @@ defmodule Electric.Plug.RouterTest do
       for stmt <- [
             # Move-out
             "UPDATE parent SET value = 2 WHERE id = 1",
-            # Move-in
-            "UPDATE parent SET value = 1 WHERE id = 2",
+            # Commit each child's change before the move-in takes its snapshot.
             "UPDATE child SET value = 11 WHERE id = 1",
             "UPDATE child SET value = 12 WHERE id = 2",
-            # Move-in again
-            "UPDATE parent SET value = 1 WHERE id = 1",
-            "UPDATE child SET value = 13 WHERE id = 1"
+            "UPDATE parent SET value = 1 WHERE id = 2",
+            "UPDATE child SET value = 13 WHERE id = 1",
+            "UPDATE parent SET value = 1 WHERE id = 1"
           ],
           do: Postgrex.query!(ctx.db_conn, stmt)
 
@@ -4502,10 +4531,17 @@ defmodule Electric.Plug.RouterTest do
       assert {req, 200, [%{"headers" => %{"control" => "snapshot-end"}}]} =
                shape_req(req, ctx.opts)
 
-      task = live_shape_req(req, ctx.opts)
+      task = live_move_in(req, ctx.opts)
 
-      Postgrex.query!(ctx.db_conn, "INSERT INTO parent (id, value) VALUES (1, 1)")
-      Postgrex.query!(ctx.db_conn, "INSERT INTO child (id, parent_id, value) VALUES (1, 1, 10)")
+      assert {:ok, _} =
+               Postgrex.transaction(ctx.db_conn, fn conn ->
+                 Postgrex.query!(conn, "INSERT INTO parent (id, value) VALUES (1, 1)")
+
+                 Postgrex.query!(
+                   conn,
+                   "INSERT INTO child (id, parent_id, value) VALUES (1, 1, 10)"
+                 )
+               end)
 
       assert {req, 200,
               [
@@ -4552,28 +4588,9 @@ defmodule Electric.Plug.RouterTest do
         "workspace_id IN (SELECT workspace_id FROM workspace_members WHERE user_id = 100) " <>
           "AND id IN (SELECT project_id FROM project_members WHERE user_id = 100)"
 
-      assert %{status: 200} =
-               conn =
-               conn("GET", "/v1/shape", %{
-                 table: "projects",
-                 offset: "-1",
-                 where: where
-               })
-               |> Router.call(opts)
-
-      shape_handle = get_resp_header(conn, "electric-handle")
-
-      task =
-        Task.async(fn ->
-          conn("GET", "/v1/shape", %{
-            table: "projects",
-            offset: get_resp_header(conn, "electric-offset"),
-            handle: shape_handle,
-            where: where,
-            live: "true"
-          })
-          |> Router.call(opts)
-        end)
+      req = make_shape_req("projects", where: where)
+      assert {req, 200, _} = shape_req(req, opts)
+      task = live_shape_req(req, opts)
 
       # Insert a project that satisfies both subqueries - user 100 is already a member of project 3
       # (added in setup) and workspace 1
@@ -4583,7 +4600,7 @@ defmodule Electric.Plug.RouterTest do
         []
       )
 
-      assert %{status: 200} = conn = Task.await(task)
+      assert {req, 200, entries} = Task.await(task)
 
       assert [
                %{
@@ -4591,19 +4608,9 @@ defmodule Electric.Plug.RouterTest do
                  "value" => %{"id" => "3", "workspace_id" => "1", "name" => "project 3"}
                },
                _
-             ] = Jason.decode!(conn.resp_body)
+             ] = entries
 
-      task =
-        Task.async(fn ->
-          conn("GET", "/v1/shape", %{
-            table: "projects",
-            offset: get_resp_header(conn, "electric-offset"),
-            handle: shape_handle,
-            where: where,
-            live: "true"
-          })
-          |> Router.call(opts)
-        end)
+      task = live_move_in(req, opts)
 
       # Cause a move-in by adding user 100 to project 2's project_members
       Postgrex.query!(
@@ -4613,9 +4620,7 @@ defmodule Electric.Plug.RouterTest do
       )
 
       # With DNF runtime, multiple same-level subqueries now handle move-ins correctly
-      assert %{status: 200} = conn = Task.await(task)
-
-      body = Jason.decode!(conn.resp_body)
+      assert {_, 200, body} = Task.await(task)
 
       assert [%{"headers" => %{"event" => "move-in"}} | rest] = body
 
@@ -5608,6 +5613,25 @@ defmodule Electric.Plug.RouterTest do
 
       _ ->
         {base, result.status, Jason.decode!(result.resp_body)}
+    end
+  end
+
+  # The event and its snapshot can be separate appends. Follow the returned
+  # offsets, keeping every change and only the final up-to-date control.
+  defp live_move_in(req, opts) do
+    Task.async(fn -> read_move_in(%{req | live: true}, opts, []) end)
+  end
+
+  defp read_move_in(req, opts, previous) do
+    {next, 200, entries} = shape_req(req, opts)
+    {up_to_date_ctl() = control, changes} = List.pop_at(entries, -1)
+    assert changes != [] and next.offset != req.offset
+    entries = previous ++ changes
+
+    if Enum.any?(changes, &match?(%{"headers" => %{"control" => "snapshot-end"}}, &1)) do
+      {next, 200, entries ++ [control]}
+    else
+      read_move_in(next, opts, entries)
     end
   end
 

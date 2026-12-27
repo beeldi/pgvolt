@@ -270,6 +270,40 @@ defmodule Electric.Plug.UtilsTest do
       assert request_header_keys == ["http.request.header.user-agent"]
     end
 
+    test "masks credentials in the query of a request header" do
+      conn =
+        Plug.Test.conn("GET", "/v1/shape")
+        |> Plug.Conn.put_req_header("referer", "https://example.com/page?tab=1&token=marker#top")
+        |> Plug.Conn.fetch_query_params()
+
+      assert Utils.common_open_telemetry_attrs(conn)["http.request.header.referer"] ==
+               "https://example.com/page?tab=1&token=[REDACTED]#top"
+    end
+
+    test "records an integer an int64 attribute cannot hold as text" do
+      conn = Plug.Test.conn("POST", "/v1/shape") |> Plug.Conn.fetch_query_params()
+
+      for {sent, recorded} <- [
+            {0x7FFF_FFFF_FFFF_FFFF, 0x7FFF_FFFF_FFFF_FFFF},
+            {0x8000_0000_0000_0000, "9223372036854775808"},
+            {-0x8000_0000_0000_0000, -0x8000_0000_0000_0000},
+            {-0x8000_0000_0000_0001, "-9223372036854775809"}
+          ] do
+        flat = Plug.Conn.assign(conn, :body_params, %{"limit" => sent})
+        assert Utils.common_open_telemetry_attrs(flat)["http.body_param.subset.limit"] == recorded
+
+        body_shape =
+          Plug.Conn.merge_assigns(conn,
+            body_shape_request?: true,
+            body_params: %{"offset" => sent, "subset" => %{"limit" => sent}}
+          )
+
+        attrs = Utils.common_open_telemetry_attrs(body_shape)
+        assert attrs["http.body_param.offset"] == recorded
+        assert attrs["http.body_param.subset.limit"] == recorded
+      end
+    end
+
     test "bounds query-param attributes to the telemetry allowlist" do
       attacker_params = for i <- 1..200, do: "attacker_#{i}=v"
       query_string = Enum.join(["table=foo" | attacker_params], "&")

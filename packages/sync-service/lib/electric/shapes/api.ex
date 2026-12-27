@@ -235,8 +235,10 @@ defmodule Electric.Shapes.Api do
   """
   @spec load_shape_info(Request.t()) :: {:ok, Request.t()} | {:error, Response.t()}
   def load_shape_info(%Request{} = request) do
+    processed_lsn = processed_lsn(request)
+
     with {:ok, request} <- do_load_shape_info(request) do
-      {:ok, request |> vouch_for_covered_lsn() |> seek()}
+      {:ok, request |> vouch_for_covered_lsn() |> seek(processed_lsn)}
     end
   end
 
@@ -360,19 +362,19 @@ defmodule Electric.Shapes.Api do
     Api.Options.call(conn)
   end
 
-  defp seek(%Request{params: %{offset: :now}} = request) do
+  defp seek(%Request{params: %{offset: :now}} = request, processed_lsn) do
     # For "now" offset, return immediately with up-to-date message
     # and the last_offset from the shape
     request
-    |> determine_global_last_seen_lsn()
+    |> determine_global_last_seen_lsn(processed_lsn)
     |> use_last_offset_as_chunk_end()
     |> set_response_offset_for_now()
   end
 
-  defp seek(%Request{} = request) do
+  defp seek(%Request{} = request, processed_lsn) do
     request
     |> listen_for_new_changes()
-    |> determine_global_last_seen_lsn()
+    |> determine_global_last_seen_lsn(processed_lsn)
     |> determine_log_chunk_offset()
     |> determine_up_to_date()
   end
@@ -580,30 +582,51 @@ defmodule Electric.Shapes.Api do
   end
 
   defp determine_global_last_seen_lsn(%Request{} = request) do
-    stack_id = request.api.stack_id
-    lsn = Electric.LsnTracker.get_last_processed_lsn(stack_id)
+    determine_global_last_seen_lsn(request, processed_lsn(request))
+  end
+
+  defp determine_global_last_seen_lsn(%Request{} = request, processed_lsn) do
+    %{api: %{stack_id: stack_id}, handle: handle, last_offset: last_offset} = request
+    lsn = global_last_seen_lsn(stack_id, handle, processed_lsn, last_offset)
+    %{request | global_last_seen_lsn: lsn}
+  end
+
+  @doc """
+  The LSN up to which a shape's log holds every transaction: the processed LSN, or the end of the
+  log when that LSN is unknown or the shape's consumer exited and may have missed transactions.
+
+  The caller reads `processed_lsn` first: a consumer exits before the tracker passes what it missed.
+  """
+  @spec global_last_seen_lsn(
+          Electric.stack_id(),
+          Electric.shape_handle(),
+          non_neg_integer() | nil,
+          LogOffset.t()
+        ) :: non_neg_integer()
+  def global_last_seen_lsn(stack_id, handle, processed_lsn, %LogOffset{} = last_offset) do
+    if is_nil(processed_lsn) or Shapes.ConsumerRegistry.exited?(stack_id, handle),
+      do: last_offset.tx_offset,
+      else: processed_lsn
+  end
+
+  # The last processed LSN, or nil when the shape's log may end before it. The collector moves it
+  # once the consumers have the transaction, so a request reads it before the end of the log: read
+  # after, it can name a transaction that the log it serves does not have.
+  defp processed_lsn(%Request{} = request) do
+    lsn = Electric.LsnTracker.get_last_processed_lsn(request.api.stack_id)
 
     # The slot can seed the tracker after a read-only request has been admitted.
     # Check journal state after reading the tracker: the slot sets it before seeding.
-    offset =
-      if is_nil(lsn) or journal_ahead_of_shape?(request) do
-        request.last_offset.tx_offset
-      else
-        Electric.Postgres.Lsn.to_integer(lsn)
-      end
-
-    %{request | global_last_seen_lsn: offset}
+    if is_nil(lsn) or tracker_ahead_of_log?(request),
+      do: nil,
+      else: Electric.Postgres.Lsn.to_integer(lsn)
   end
 
   # Until the replay is done, the seeded tracker is past journaled rows the shape may not have
-  # yet, also for a request admitted read-only that now reads from the writer. After it,
-  # disk-only requests may still miss replayed rows that are buffered by the writer.
-  defp journal_ahead_of_shape?(%Request{api: %{stack_id: stack_id}} = request) do
-    case Electric.StatusMonitor.journal_replay(stack_id) do
-      :pending -> true
-      :settled -> request.read_only?
-      nil -> false
-    end
+  # yet, also for a request admitted read-only that now reads from the writer. The disk alone may
+  # lack at any time what this node's writer took and has not synced.
+  defp tracker_ahead_of_log?(%Request{} = request) do
+    request.read_only? or Electric.StatusMonitor.journal_replay(request.api.stack_id) == :pending
   end
 
   # If the requested offset is out of bounds, we are beyond the end of any chunk
@@ -1264,8 +1287,11 @@ defmodule Electric.Shapes.Api do
     # read through the writer, as a request starting now would. On the disk alone it would miss
     # the changes the writer still buffers, park again, and the check on parking would take the
     # disk's older offset for a regression and answer 409 must-refetch. See read_disk_only?/1.
+    #
+    # The change's own position stands for the last processed LSN, which can already be past a
+    # later change that this process has not been told of.
     %{request | last_offset: latest_log_offset, read_only?: read_disk_only?(request)}
-    |> determine_global_last_seen_lsn()
+    |> determine_global_last_seen_lsn(latest_log_offset.tx_offset)
     |> determine_log_chunk_offset()
     |> determine_up_to_date()
     |> do_serve_shape_log()
@@ -1313,8 +1339,9 @@ defmodule Electric.Shapes.Api do
 
     case check_for_disk_updates(request) do
       {:updated, new_offset} ->
+        # As for new changes: the disk's own position, which the last processed LSN can be past.
         %{request | last_offset: new_offset}
-        |> determine_global_last_seen_lsn()
+        |> determine_global_last_seen_lsn(new_offset.tx_offset)
         |> determine_log_chunk_offset()
         |> determine_up_to_date()
         |> do_serve_shape_log()

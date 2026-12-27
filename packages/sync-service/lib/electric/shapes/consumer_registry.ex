@@ -65,6 +65,19 @@ defmodule Electric.Shapes.ConsumerRegistry do
     consumer_pid(shape_handle, ets_name(stack_ref))
   end
 
+  @doc """
+  Whether the shape's consumer exited without suspending, so that the shape's log may lack
+  transactions it was sent. A suspending consumer unregisters before it exits; any other stays
+  registered until its shape is removed.
+  """
+  @spec exited?(stack_ref(), shape_handle()) :: boolean()
+  def exited?(stack_ref, shape_handle) do
+    case whereis(stack_ref, shape_handle) do
+      nil -> false
+      pid -> not Process.alive?(pid)
+    end
+  end
+
   @spec active_consumer_count(stack_id()) :: non_neg_integer()
   def active_consumer_count(stack_id) when is_binary(stack_id) do
     case :ets.info(ets_name(stack_id), :size) do
@@ -107,8 +120,6 @@ defmodule Electric.Shapes.ConsumerRegistry do
     # Retry suspended consumers once with fresh consumer processes.
     # We don't expect new suspensions here since we're targeting previously
     # suspended consumers explicitly.
-    Enum.each(suspended, fn {handle, _event} -> remove_consumer(handle, registry_state) end)
-
     {still_suspended, retry_undeliverable, retry_delivered} =
       resolve_and_broadcast(suspended, registry_state)
 
@@ -146,6 +157,25 @@ defmodule Electric.Shapes.ConsumerRegistry do
       end)
 
     {suspended, crashed_or_missing, delivered} = broadcast(to_broadcast)
+
+    # Starting the missing consumers takes a while, and a consumer looked up before that may have
+    # suspended by the time it is monitored, which then reports :noproc.
+    {finished_suspending, crashed_or_missing} =
+      Map.split_with(crashed_or_missing, fn {handle, reason} ->
+        reason == :noproc and not exited?(registry_state.stack_id, handle)
+      end)
+
+    suspended =
+      Map.merge(suspended, Map.take(events_by_handle, Map.keys(finished_suspending)))
+
+    if crashed_or_missing != %{} do
+      Logger.warning(fn ->
+        [
+          "Consumer processes crashed or missing during broadcast: ",
+          inspect(crashed_or_missing)
+        ]
+      end)
+    end
 
     undeliverable =
       undeliverable
@@ -233,22 +263,12 @@ defmodule Electric.Shapes.ConsumerRegistry do
       {ref, {handle, event, pid}}
     end)
     |> await_replies({%{}, %{}, %{}})
-    |> tap(fn
-      {suspended, crashed, _delivered} when suspended == %{} and crashed == %{} ->
-        :ok
-
-      {suspended, crashed, _delivered} ->
-        if suspended != %{} do
-          Logger.debug(fn ->
-            ["Re-trying suspended shape handles ", inspect(Map.keys(suspended))]
-          end)
-        end
-
-        if crashed != %{} do
-          Logger.warning(fn ->
-            ["Consumer processes crashed or missing during broadcast: ", inspect(crashed)]
-          end)
-        end
+    |> tap(fn {suspended, _crashed, _delivered} ->
+      if suspended != %{} do
+        Logger.debug(fn ->
+          ["Re-trying suspended shape handles ", inspect(Map.keys(suspended))]
+        end)
+      end
     end)
   end
 

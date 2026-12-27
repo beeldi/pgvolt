@@ -89,7 +89,7 @@ defmodule Electric.ShapeCleanerTest do
 
         if map_size(existing_shape_map) > 0 do
           patch_calls(Electric.ShapeCache.ShapeStatus,
-            remove_shape: fn _stack_id, handle ->
+            remove_shape: fn _stack_id, handle, _timeout ->
               if Map.get(existing_shape_map, handle) do
                 :ok
               else
@@ -360,12 +360,12 @@ defmodule Electric.ShapeCleanerTest do
       Support.TestUtils.activate_mocks_for_descendant_procs(ShapeCleaner)
 
       patch_shape_status(
-        remove_shape: fn stack_id, handle ->
+        remove_shape: fn stack_id, handle, timeout ->
           if :atomics.add_get(calls, 1, 1) == 1 do
             exit({:timeout, {NimblePool, :checkout, [:shape_db]}})
           end
 
-          Repatch.real(Electric.ShapeCache.ShapeStatus.remove_shape(stack_id, handle))
+          Repatch.real(Electric.ShapeCache.ShapeStatus.remove_shape(stack_id, handle, timeout))
         end
       )
 
@@ -392,9 +392,9 @@ defmodule Electric.ShapeCleanerTest do
       parent = self()
 
       patch_shape_status(
-        remove_shape: fn stack_id, handle ->
+        remove_shape: fn stack_id, handle, timeout ->
           try do
-            Repatch.real(Electric.ShapeCache.ShapeStatus.remove_shape(stack_id, handle))
+            Repatch.real(Electric.ShapeCache.ShapeStatus.remove_shape(stack_id, handle, timeout))
           rescue
             e in ShapeDb.Error ->
               send(parent, :met_the_lock)
@@ -436,7 +436,7 @@ defmodule Electric.ShapeCleanerTest do
       calls = :atomics.new(1, [])
 
       patch_shape_status(
-        remove_shape: fn _stack_id, _handle ->
+        remove_shape: fn _stack_id, _handle, _timeout ->
           :atomics.add_get(calls, 1, 1)
           exit({:timeout, {NimblePool, :checkout, [:shape_db]}})
         end
@@ -452,6 +452,96 @@ defmodule Electric.ShapeCleanerTest do
       end)
 
       assert :atomics.get(calls, 1) > 1
+    end
+
+    # A checkout keeps the time it was given, so one started with more than what is left of the
+    # wait would hold the collector past it.
+    @tag shape_db_opts: [exclusive_mode: true]
+    test "a waiting removal gives up at its deadline while a checkout is still held", ctx do
+      {shape_handle, _} = ShapeCache.get_or_create_shape_handle(@shape, ctx.stack_id)
+      assert :started = ShapeCache.await_snapshot_start(shape_handle, ctx.stack_id)
+      :ok = ShapeDb.WriteBuffer.flush_sync(ctx.stack_id)
+      parent = self()
+
+      holder =
+        Task.async(fn ->
+          ShapeDb.Connection.checkout!(ctx.stack_id, :test_hold, fn _conn ->
+            send(parent, :held)
+            assert_receive :release, 30_000
+          end)
+        end)
+
+      assert_receive :held
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        removal =
+          Task.async(fn ->
+            catch_exit(ShapeCleaner.remove_shapes_waiting(ctx.stack_id, [shape_handle], 200))
+          end)
+
+        assert {:ok, {:timeout, {NimblePool, :checkout, _}}} = Task.yield(removal, 5_000)
+      end)
+
+      send(holder.pid, :release)
+      Task.await(holder)
+    end
+
+    test "a waiting removal goes on past its deadline while the connection is free", ctx do
+      handles =
+        for where <- ["value = 'slow'", "value = 'late'"] do
+          shape = Electric.Shapes.Shape.new!("items", where: where, inspector: @stub_inspector)
+          {handle, _} = ShapeCache.get_or_create_shape_handle(shape, ctx.stack_id)
+          assert :started = ShapeCache.await_snapshot_start(handle, ctx.stack_id)
+          handle
+        end
+
+      :ok = ShapeDb.WriteBuffer.flush_sync(ctx.stack_id)
+
+      patch_shape_status(
+        remove_shape: fn stack_id, handle, timeout ->
+          result =
+            Repatch.real(Electric.ShapeCache.ShapeStatus.remove_shape(stack_id, handle, timeout))
+
+          Process.sleep(20)
+          result
+        end
+      )
+
+      assert :ok = ShapeCleaner.remove_shapes_waiting(ctx.stack_id, handles, 10)
+
+      for handle <- handles do
+        assert :error =
+                 Electric.ShapeCache.ShapeStatus.fetch_shape_by_handle(ctx.stack_id, handle)
+      end
+    end
+
+    test "a waiting removal that gives up still tells the readers of the shapes it removed",
+         ctx do
+      [removed, stuck] =
+        for where <- ["value = 'removed'", "value = 'stuck'"] do
+          shape = Electric.Shapes.Shape.new!("items", where: where, inspector: @stub_inspector)
+          {handle, _} = ShapeCache.get_or_create_shape_handle(shape, ctx.stack_id)
+          assert :started = ShapeCache.await_snapshot_start(handle, ctx.stack_id)
+          handle
+        end
+
+      patch_shape_status(
+        remove_shape: fn stack_id, handle, timeout ->
+          if handle == stuck, do: exit({:timeout, {NimblePool, :checkout, [:shape_db]}})
+          Repatch.real(Electric.ShapeCache.ShapeStatus.remove_shape(stack_id, handle, timeout))
+        end
+      )
+
+      ref = Electric.StackSupervisor.subscribe_to_shape_events(ctx.stack_id, removed)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:timeout, {NimblePool, :checkout, _}} =
+                 catch_exit(
+                   ShapeCleaner.remove_shapes_waiting(ctx.stack_id, [removed, stuck], 50)
+                 )
+      end)
+
+      assert_receive {^ref, :shape_rotation}
     end
   end
 

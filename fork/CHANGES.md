@@ -24,7 +24,7 @@ additions and performance switches are opt-in and off by default.
 | **Performance & scale**             |             Always-on + 13 switches | Always-on speedups preventing WAL stalls, boot OOMs, and deploy hangs (`23.3 ms` to `6.0 µs` multi-tenant filter routing, `4.2 s` to `17 ms` wide fan-out, `489.3 MB` to `2.9 MB` boot fold RAM, `4x` smaller compressed catalog, `>10x` cold-cache open, `>3x` parallel restore, `14 min` to `1.1 s` graceful shutdown), plus `13` opt-in high-scale and failover switches (`6-8x` faster write-storm WAL catch-up, zero-resync replica promotion; see [Performance and scale](#performance-and-scale)). |
 | **New configuration options**       |                                  37 | New `ELECTRIC_*` options added in `runtime.exs` and documented in [fork/docs/sync/api/config.md](docs/sync/api/config.md) (`13` opt-in switches, `1` arena-reclaim threshold, and `23` operational, resilience, and security options), alongside newly documented `ELECTRIC_LIVE_DASHBOARD_PORT` and changed default `RELEASE_DISTRIBUTION=none`.                                                                                                                                                         |
 | **Experimental HTTP API additions** |                                   9 | Opt-in endpoints and parameters documented in [packages/sync-service/README.md](../packages/sync-service/README.md): subset snapshot row cap, full transaction provenance, live-request multiplexing, locale-projected columns, covered LSN wait, shape generation reclaim, read-only health probes (`/v1/health?require=read_only`), initial snapshot log heads, and stateless request-body shape requests (`POST /v1/shape` behind `post_shape_requests`).                                              |
-| **Verification added**              | 175 test files, formal verification | `162` test files (plus `1` fixture module) in `sync-service`, `8` in `typescript-client`, `2` in `elixir-client`, `1` in `electric-telemetry`, `2` Lux suites in `integration-tests`, plus TLC-checked TLA+ formal verification (`ReplicationFlush.tla`, `SubqueryMoves.tla`) under [fork/tla](tla/README.md).                                                                                                                                                                                            |
+| **Verification added**              | 178 test files, formal verification | `165` test files (plus `1` fixture module) in `sync-service`, `8` in `typescript-client`, `2` in `elixir-client`, `1` in `electric-telemetry`, `2` Lux suites in `integration-tests`, plus TLC-checked TLA+ formal verification (`RelationColumns.tla`, `ReplicationFlush.tla`, `ShapeDelivery.tla`, `SubqueryMoves.tla`) under [fork/tla](tla/README.md).                                                                                                                                                |
 
 ## Performance and scale
 
@@ -179,6 +179,8 @@ From this fork back to upstream:
   needs the secret.
 - The database connection accepts `sslmode=verify-ca` and `verify-full`, and logs every fallback
   to an unencrypted connection.
+- The database URL reads libpq's `channel_binding` (`disable`, `prefer` or `require`). Without it, a
+  login over TLS is still bound to the server's certificate when Postgres offers it.
 - The client address that traces and telemetry record is read from the `Forwarded`,
   `X-Forwarded-For`, `X-Client-IP` and `X-Real-IP` headers only when there are at most 8 of them
   holding at most 1 KB together. Otherwise it stays the address of the connection's peer.
@@ -188,8 +190,8 @@ From this fork back to upstream:
 - Traces export only allowlisted request headers and query parameters, with credentials
   redacted. Error reports and process labels scrub credentials from the request URL.
 - Sentry error reports carry only listed logger metadata keys instead of all of them, and redact
-  credentials in the request's query string, parameters and URL headers. The router options hold
-  the API secret as a function that returns it.
+  credentials in the request's query string, parameters and headers, the query string of a URL in
+  any header included. The router options hold the API secret as a function that returns it.
 - A shape handle is validated against a SHA-256 digest of the shape's definition instead of a
   27-bit hash.
 - A where clause with more than 1,000 expression positions is refused, and the limit on
@@ -490,8 +492,10 @@ dropped from one that includes it.
 - A changed column starts the shapes over whether or not the stream had described the table before,
   and on a partitioned table too. Upstream compares a table with its previous relation message only:
   a change made before the first one goes unnoticed, and a partitioned table never gets one. A new
-  collation, place in the primary key or source of a generated column counts as a change too, though
-  no relation message shows it.
+  collation, primary key or source of a generated column counts as a change too, though no relation
+  message shows it. A changed primary key starts over every shape on the table, also a subquery's
+  inner shape that reads none of the columns that moved. The columns to compare with are kept through
+  a restart.
 - A shape on a table whose partitions are partitioned in turn receives the changes written to them.
   Upstream maps a partition to its direct parent only, so such a shape keeps its initial rows.
 
@@ -802,6 +806,9 @@ dropped from one that includes it.
 - The retry of a failed long poll is a plain request, so the stream reports itself connected as
   soon as the server answers. The backoff goes on until a long poll is answered.
 - A live stream asks for the chunks after the first with plain requests, which are prefetched.
+- A stream paused and resumed while it waits for its headers, a subscriber, a backoff or `onError`
+  keeps one request loop, so each change arrives once. The retry after a 409 keeps its cache buster
+  through a pause.
 - A request aborted by a pause that settles after the resume no longer stops the stream or marks
   it disconnected.
 - A stream that starts over because its requests made no progress sends a `must-refetch` if it had

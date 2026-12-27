@@ -151,6 +151,18 @@ defmodule Electric.Replication.Eval.Runner do
     execute_coalesce(elements, ctx)
   end
 
+  # The replication text retains the scale of a numeric column.
+  defp execute_node(%Func{name: name, args: [%Ref{type: :numeric, path: path} = ref]} = func, ctx)
+       when name in ["numeric_to_text", "numericout"] do
+    case Map.fetch(ctx.refs, {:sublink_text, path}) do
+      {:ok, text} ->
+        {:ok, text}
+
+      :error ->
+        with {:ok, value} <- execute_node(ref, ctx), do: apply_func(func, [value])
+    end
+  end
+
   # Postgres stops at the pair that decides, so a value this environment cannot read in a pair
   # after it does not matter.
   defp execute_node(%Func{name: "row_order", args: [equal, first, rest]}, ctx) do
@@ -187,11 +199,61 @@ defmodule Electric.Replication.Eval.Runner do
     end
   end
 
+  # Compare exact keys from the row text, but return the winning argument
+  # in the evaluator's usual representation for its parent expression.
+  defp execute_node(
+         %Func{name: name, type: {:array, :numeric}, args: [%Array{elements: elements}]} = func,
+         ctx
+       )
+       when name in ["greatest", "least"] do
+    with {:ok, values} <- execute_args(elements, nil, ctx) do
+      if unreadable_arg?(values), do: throw({:could_not_compute, func})
+
+      direction = if name == "greatest", do: :gt, else: :lt
+
+      {winner, _} =
+        Enum.zip(elements, values)
+        |> Enum.reduce({nil, nil}, fn
+          {_, nil}, best ->
+            best
+
+          {node, value}, {_, key} = best ->
+            exact = numeric_array_key(node, value, ctx.refs)
+
+            if is_nil(key) or PgInterop.Array.compare(exact, key, &compare_numeric/2) == direction,
+              do: {value, exact},
+              else: best
+        end)
+
+      {:ok, winner}
+    end
+  rescue
+    _ -> throw({:could_not_compute, func})
+  end
+
   defp execute_node(%Func{args: args, variadic_arg: position} = func, ctx) do
     with {:ok, args} <- execute_args(args, position, ctx) do
       apply_func(func, args)
     end
   end
+
+  defp numeric_array_key(%Ref{path: path, type: type}, value, refs) do
+    case Map.fetch(refs, {:sublink_text, path}) do
+      {:ok, text} ->
+        {:ok, key} = SublinkKey.parse(text, type)
+        key
+
+      :error ->
+        value
+    end
+  end
+
+  defp numeric_array_key(_, value, _), do: value
+
+  defp compare_numeric(a, b), do: Decimal.compare(decimal(a), decimal(b))
+  defp decimal(%Decimal{} = value), do: value
+  defp decimal(value) when is_float(value), do: Decimal.from_float(value)
+  defp decimal(value), do: Decimal.new(value)
 
   defp execute_args(args, nil, ctx), do: Utils.map_while_ok(args, &execute_node(&1, ctx))
 

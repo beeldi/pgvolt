@@ -21,8 +21,7 @@ defmodule Electric.Shapes.Filter.Indexes.IndexValue do
   def index_value(:interval, %Interval{} = value), do: {:interval, Interval.comparable(value)}
 
   # `float8` and `float4` have a negative zero, which Postgres calls equal to zero and a term
-  # comparison does not. `numeric` has none: `Casting.parse_numeric/1` reads `-0.00` as `0.0`, so
-  # a `-0.0` numeric is a negative value too small for a float, which Postgres does not call zero.
+  # comparison does not. Numeric zero is unsigned and underflows keep their decimal key.
   def index_value(type, value) when type in [:float8, :float4] and value == 0, do: 0.0
 
   # A numeric holds an integer exactly, so one past float precision keeps its value: rounding it

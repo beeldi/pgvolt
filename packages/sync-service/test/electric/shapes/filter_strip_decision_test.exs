@@ -5,6 +5,7 @@ defmodule Electric.Shapes.FilterStripDecisionTest do
   # settled by reading the text.
   use ExUnit.Case, async: false
   use Repatch.ExUnit
+  import Support.DbSetup
 
   alias Electric.Replication.Changes.NewRecord
   alias Electric.Replication.Eval.Env
@@ -176,6 +177,46 @@ defmodule Electric.Shapes.FilterStripDecisionTest do
 
     Filter.remove_shape(filter, :shape)
     assert Filter.active_shapes(filter) == []
+  end
+
+  test "removal uses the stored key when a numeric literal now keeps its scale", ctx do
+    {:ok, %{pool: pool}} = with_shared_db(ctx)
+    assert [["1.50"]] = Postgrex.query!(pool, "SELECT 1.50::text", []).rows
+
+    current = Shape.new!("employees", where: "id = 1.50::text", inspector: @inspector)
+    sibling = Shape.new!("employees", where: "id = '1.5'", inspector: @inspector)
+    # Before the upgrade, the literal folded to "1.5" under the same query text.
+    stored = %{current | where: %{sibling.where | query: current.where.query}}
+
+    filter =
+      Filter.new() |> Filter.add_shape(:stored, stored) |> Filter.add_shape(:sibling, sibling)
+
+    change = %NewRecord{relation: {"public", "employees"}, record: %{"id" => "1.5"}}
+
+    assert Filter.affected_shapes(filter, change) == MapSet.new([:stored, :sibling])
+    Filter.remove_shape(filter, :stored)
+    assert Filter.affected_shapes(filter, change) == MapSet.new([:sibling])
+  end
+
+  test "an interval parameter reparses as its typed literal", ctx do
+    {:ok, %{pool: pool}} = with_shared_db(ctx)
+
+    assert [[true]] =
+             Postgrex.query!(pool, "SELECT '30 days'::interval = $1::text::interval", ["1 month"]).rows
+
+    where =
+      Parser.parse_and_validate_expression!("period = $1",
+        refs: %{["period"] => :interval},
+        params: %{"1" => "1 month"}
+      )
+
+    shape = %{Shape.new!("employees", inspector: @inspector) | where: where}
+    filter = Filter.add_shape(Filter.new(), :shape, shape)
+    change = %NewRecord{relation: {"public", "employees"}, record: %{"period" => "30 days"}}
+    assert Filter.affected_shapes(filter, change) == MapSet.new([:shape])
+    assert %{where: %{eval: :parse_from_query}} = Filter.get_shape(filter, :shape)
+    Filter.remove_shape(filter, :shape)
+    assert Filter.affected_shapes(filter, change) == MapSet.new()
   end
 
   test "a null test of a jsonb array column is still rebuilt from its text" do

@@ -554,28 +554,27 @@ defmodule Electric.Postgres.ConfigurationTest do
                )
     end
 
-    # An update that fits the action timeout it always had, on a link where the membership read
-    # after it is slow too.
     @tag connection_opt_overrides: [pool_size: 1]
-    test "verifies an update that took most of the action timeout", %{
+    test "budgets the membership read in addition to the update timeout", %{
       pool: conn,
       publication_name: publication
     } do
       oid_rel = {get_table_oid(conn, {"public", "items"}), {"public", "items"}}
       assert :ok = Configuration.add_table_to_publication(conn, publication, oid_rel)
-      expected = expected_drain(conn, publication, oid_rel)
+      {membership, _} = expected = expected_drain(conn, publication, oid_rel)
 
-      Repatch.patch(Postgrex, :query!, fn conn, statement, params, opts ->
-        if statement =~ "FROM pg_publication_rel pr", do: Process.sleep(1_500)
-        Repatch.real(Postgrex.query!(conn, statement, params, opts))
+      test_pid = self()
+
+      Repatch.patch(Postgrex, :transaction, fn db, fun, opts ->
+        send(test_pid, {:transaction_timeout, Keyword.fetch!(opts, :timeout)})
+        Repatch.real(Postgrex.transaction(db, fun, opts))
       end)
 
       update_table = fn conn ->
-        Process.sleep(4_000)
         Configuration.set_table_replica_identity_full(conn, oid_rel)
       end
 
-      assert {:ok, _membership} =
+      assert {:ok, ^membership} =
                Configuration.update_and_verify_table_membership(
                  conn,
                  publication,
@@ -584,6 +583,8 @@ defmodule Electric.Postgres.ConfigurationTest do
                  update_table
                )
 
+      # The five-second action budget plus isolation setup and membership verification.
+      assert_received {:transaction_timeout, 7_000}
       assert get_table_identity(conn, {"public", "items"}) == "f"
     end
 

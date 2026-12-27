@@ -14,7 +14,17 @@ defmodule Electric.Shapes.ArrayLowerBoundsTest do
   alias Electric.Shapes.WhereClause
   alias Support.StubInspector
 
-  @types %{"a" => "int4", "b" => "int8", "t" => "text", "d" => "date", "i" => "interval"}
+  @types %{
+    "a" => "int4",
+    "b" => "int8",
+    "t" => "text",
+    "d" => "date",
+    "i" => "interval",
+    "j" => "jsonb",
+    "raw" => "json",
+    "n" => "numeric",
+    "m" => "numeric"
+  }
 
   @inspector StubInspector.new(
                tables: ["t1"],
@@ -44,6 +54,25 @@ defmodule Electric.Shapes.ArrayLowerBoundsTest do
     {"a", "[0:3]={1,2,3,4}", "a[1:2] = '{2,3}'", true},
     {"a", "[0:3]={1,2,3,4}", "a[-5:1] = '{1,2}'", true},
     {"a", "[0:3]={1,2,3,4}", "a[3:9] = '{4}'", true},
+    {"a", "{1,2,3}", "a[2:] = '{2,3}'", true},
+    {"a", "{1,2,3}", "a[:1] = '{1}'", true},
+    {"a", "{1,2,3}", "a[:0] = '{}'", true},
+    {"a", "[0:2]={1,2,3}", "a[:0] = '{1}'", true},
+    {"a", "[0:2]={1,2,3}", "a[1:] = '{2,3}'", true},
+    {"a", "[0:2]={1,2,3}", "a[:] = '{1,2,3}'", true},
+    {"a", "{{1,2},{3,4}}", "a[1:2][9:10] = '{}'", true},
+    {"a", "{{1,2},{3,4}}", "a[1][1][1] IS NULL", true},
+    {"a", "[0:1][1:2]={{1,2},{3,4}}", "a[:][2:] = '{{2},{4}}'", true},
+    {"a", "{1,2}", "(a || NULL::int4)[3:3] = '{}'", false},
+    {"a", "{1,2}", "(NULL::int4 || a)[2] = 1", true},
+    {"a", "{1,2}", "a || NULL = a", true},
+    {"a", "{1,2}", "NULL || a = a", true},
+    {"a", "{}", "a || NULL = a", true},
+    {"a", "{}", "NULL || a = a", true},
+    {"t", "{x,y}", "(t || 'z'::text)[3] = 'z'", true},
+    {"t", "{x,y}", "('z'::text || t)[1] = 'z'", true},
+    {"t", "{x,y}", "t || '{z}' = '{x,y,z}'", true},
+    {"a", "[2147483646:2147483646]={1}", "array_ndims(2 || a) = 1", true},
     {"a", "[-2:-1]={1,2}", "a[-2] = 1", true},
     {"a", "[0:1]={1,2}", "a || 3 = '{1,2,3}'", false},
     {"a", "[0:1]={1,2}", "(a || 3)[2] = 3", true},
@@ -81,6 +110,14 @@ defmodule Electric.Shapes.ArrayLowerBoundsTest do
     {"a", "[0:1]={1,2}", "greatest(a, '{}'::int4[]) = a", true},
     {"a", "[0:1]={1,5}", "greatest(a, '{1,NULL}'::int4[]) = '{1,NULL}'", true},
     {"t", "[0:1]={x,y}", ~s|greatest(t COLLATE "C", '{NULL,y}'::text[]) = '{NULL,y}'|, true},
+    {"t", "{x,y}", ~s|greatest(t COLLATE "C", '{NULL,y}'::text[]) = '{NULL,y}'|, true},
+    {"a", "{{1},{2}}", "least(a, '{{1,2}}'::int4[]) = a", false},
+    {"j", "[0:0]={2}", "(greatest(j, '{10}'::jsonb[]))[0] IS NULL", true},
+    {"j", "[0:0]={true}", "(least(j, '{10}'::jsonb[]))[0] IS NULL", true},
+    {"j", "[0:0]={[]}", "(least(j, '{null}'::jsonb[]))[0] IS NULL", false},
+    {"j", "[0:0]={[2]}", "(greatest(j, '{[10]}'::jsonb[]))[0] IS NULL", true},
+    {"j", ~S|[0:0]={"{\"a\": 2}"}|, ~S|(greatest(j, '{"{\"a\": 10}"}'::jsonb[]))[0] IS NULL|,
+     true},
     {"t", "[0:1][1:1]={{x},{y}}", ~s|least(t COLLATE "C", '{{NULL},{x}}'::text[]) = t|, true},
     {"d", "[0:0]={2024-01-31}", "greatest(d, '{2024-02-01}'::date[]) = '{2024-02-01}'", true},
     {"i", ~s|[0:0]={"31 days"}|, "greatest(i, '{2 mons}'::interval[]) = '{2 mons}'", true}
@@ -110,6 +147,87 @@ defmodule Electric.Shapes.ArrayLowerBoundsTest do
         assert {where, memo?, routed?} == {where, memo?, expected}
       end
     end
+  end
+
+  for {value, where, reason} <- [
+        {"[2147483646:2147483646]={1}", "(array_append(a, 2))[2147483647] = 2",
+         :program_limit_exceeded},
+        {"[2147483646:2147483646]={1}", "a || '{2}'::int4[] IS NOT NULL",
+         :program_limit_exceeded},
+        {"[-2147483648:-2147483648]={1}", "array_prepend(2, a) IS NOT NULL",
+         :numeric_value_out_of_range},
+        {"[0:0][1:1][1:1][1:1][1:1][1:1]={{{{{{1}}}}}}", "ARRAY[a] IS NOT NULL",
+         :program_limit_exceeded},
+        {"{{{{{{1}}}}}}", "ARRAY[a] IS NOT NULL", :program_limit_exceeded}
+      ] do
+    test "Postgres refuses #{where} on #{value}", %{db_conn: conn} do
+      value = unquote(value)
+      where = unquote(where)
+      assert postgres_text(conn, "a", value) == value
+      error = assert_raise Postgrex.Error, fn -> postgres_answer(conn, "a", value, where) end
+      assert error.postgres.code == unquote(reason)
+
+      shape = Shape.new!("t1", where: where, inspector: @inspector)
+      assert WhereClause.includes_record_result(shape.where, %{"a" => value}) == :error
+    end
+  end
+
+  test "numeric array ordering keeps adjacent values past float precision distinct", %{
+    db_conn: conn
+  } do
+    where = "(greatest(n, m))[0] IS NOT NULL"
+    n = "[0:0]={9007199254740993}"
+    m = "{9007199254740992}"
+
+    assert [[true]] =
+             Postgrex.query!(
+               conn,
+               "SELECT #{where} FROM (SELECT $1::text::numeric[] n, $2::text::numeric[] m) r",
+               [n, m]
+             ).rows
+
+    shape = Shape.new!("t1", where: where, inspector: @inspector)
+    assert WhereClause.includes_record_result(shape.where, %{"n" => n, "m" => m}) == {:ok, true}
+  end
+
+  test "json arrays have no ordering", %{db_conn: conn} do
+    where = "least(raw, raw) IS NULL"
+
+    assert_raise Postgrex.Error, ~r/comparison function/, fn ->
+      postgres_answer(conn, "raw", "{2}", where)
+    end
+
+    assert {:error, _} = Shape.new("t1", where: where, inspector: @inspector)
+  end
+
+  test "removal uses the stored key when a typed NULL now appends an element", %{db_conn: conn} do
+    where = "a = ARRAY[1] || NULL::int4"
+    refute postgres_answer(conn, "a", "{1}", where)
+    assert postgres_answer(conn, "a", "{1,NULL}", where)
+
+    current = Shape.new!("t1", where: where, inspector: @inspector)
+    sibling = Shape.new!("t1", where: "a = ARRAY[1]", inspector: @inspector)
+    # Before the upgrade, concatenation folded to {1} under the same query text.
+    stored = %{current | where: %{sibling.where | query: current.where.query}}
+
+    filter =
+      Filter.new() |> Filter.add_shape(:stored, stored) |> Filter.add_shape(:sibling, sibling)
+
+    change = %NewRecord{relation: {"public", "t1"}, record: %{"a" => "{1}"}}
+
+    assert Filter.affected_shapes(filter, change) == MapSet.new([:stored, :sibling])
+    Filter.remove_shape(filter, :stored)
+    assert Filter.affected_shapes(filter, change) == MapSet.new([:sibling])
+  end
+
+  test "a constant array cannot add a seventh dimension", %{db_conn: conn} do
+    where = "ARRAY['{{{{{{1}}}}}}'::int4[]] IS NOT NULL"
+
+    assert_raise Postgrex.Error, ~r/number of array dimensions/, fn ->
+      postgres_answer(conn, "a", "{1}", where)
+    end
+
+    assert {:error, _} = Shape.new("t1", where: where, inspector: @inspector)
   end
 
   test "a where clause constant with lower bounds is refused" do

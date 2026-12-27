@@ -5,6 +5,7 @@ defmodule Electric.Shapes.ApiTest do
   alias Electric.Postgres.Lsn
   alias Electric.Replication.LogOffset
   alias Electric.Shapes.Api
+  alias Electric.Shapes.ConsumerRegistry
   alias Electric.Shapes.Shape
 
   import Support.ComponentSetup
@@ -1306,6 +1307,115 @@ defmodule Electric.Shapes.ApiTest do
       assert response.up_to_date
     end
 
+    for offset <- [@start_offset_50, "now"] do
+      @offset offset
+      test "offset=#{offset} reports no transaction processed while the shape's offset is read",
+           ctx do
+        Electric.LsnTracker.set_last_processed_lsn(ctx.stack_id, @start_offset_50.tx_offset)
+
+        read_offset = fn ->
+          # A transaction that changes the shape lands just after its offset was read.
+          Electric.LsnTracker.set_last_processed_lsn(ctx.stack_id, @test_offset.tx_offset)
+          {@test_shape_handle, @start_offset_50}
+        end
+
+        patch_shape_cache(
+          has_shape?: fn @test_shape_handle, _opts -> true end,
+          await_snapshot_start: fn @test_shape_handle, _ -> :started end,
+          resolve_shape_handle: fn @test_shape_handle, @test_shape, _, _ -> read_offset.() end,
+          # A request for "now" is served without its handle.
+          get_or_create_shape_handle: fn @test_shape, _, _ -> read_offset.() end
+        )
+
+        patch_storage(
+          for_shape: fn @test_shape_handle, _opts -> @test_opts end,
+          get_chunk_end_log_offset: fn @start_offset_50, _ -> nil end,
+          get_log_stream: fn @start_offset_50, @start_offset_50, @test_opts -> [] end
+        )
+
+        assert {:ok, request} =
+                 Api.validate(
+                   ctx.api,
+                   %{table: "public.users", offset: "#{@offset}", handle: @test_shape_handle}
+                 )
+
+        assert %{status: 200, offset: @start_offset_50, up_to_date: true} =
+                 response = Api.serve_shape_response(request)
+
+        assert response_body(response) == [
+                 %{
+                   headers: %{
+                     control: "up-to-date",
+                     global_last_seen_lsn: to_string(@start_offset_50.tx_offset)
+                   }
+                 }
+               ]
+      end
+    end
+
+    # The shape's offset is behind the request when the shape is loaded and, for the request that
+    # waits until its timeout, still behind when it parks.
+    for {found, reads_behind} <- [{"on parking", 1}, {"on disk at its timeout", 2}] do
+      @reads_behind reads_behind
+      @tag long_poll_timeout: 100
+      test "an out-of-bounds request that catches up #{found} reports no later transaction",
+           ctx do
+        requested_offset = LogOffset.increment(@test_offset)
+        found_offset = LogOffset.increment(requested_offset)
+
+        behind = fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+          {@test_shape_handle, @test_offset}
+        end
+
+        caught_up = fn @test_shape_handle, @test_shape, _stack_id, _opts ->
+          # The next transaction that changes the shape lands just after its offset was read.
+          Electric.LsnTracker.set_last_processed_lsn(ctx.stack_id, found_offset.tx_offset + 1)
+          {@test_shape_handle, found_offset}
+        end
+
+        expect_shape_cache(
+          List.duplicate({:resolve_shape_handle, behind}, @reads_behind) ++
+            [resolve_shape_handle: caught_up]
+        )
+
+        patch_shape_cache(
+          has_shape?: fn @test_shape_handle, _opts -> true end,
+          await_snapshot_start: fn @test_shape_handle, _ -> :started end
+        )
+
+        patch_storage(
+          for_shape: fn @test_shape_handle, _opts -> @test_opts end,
+          get_chunk_end_log_offset: fn ^requested_offset, _ -> nil end,
+          get_log_stream: fn ^requested_offset, ^found_offset, @test_opts ->
+            [Jason.encode!("test result")]
+          end
+        )
+
+        assert {:ok, request} =
+                 Api.validate(
+                   ctx.api,
+                   %{
+                     table: "public.users",
+                     offset: "#{requested_offset}",
+                     handle: @test_shape_handle
+                   }
+                 )
+
+        assert %{status: 200, offset: ^found_offset, up_to_date: true} =
+                 response = Api.serve_shape_response(request)
+
+        assert response_body(response) == [
+                 "test result",
+                 %{
+                   headers: %{
+                     control: "up-to-date",
+                     global_last_seen_lsn: to_string(found_offset.tx_offset)
+                   }
+                 }
+               ]
+      end
+    end
+
     test "handles shape rotation", ctx do
       patch_shape_cache(
         resolve_shape_handle: fn @test_shape_handle, @test_shape, _stack_id, _opts ->
@@ -2184,6 +2294,8 @@ defmodule Electric.Shapes.ApiTest do
 
     test "uses shape's last offset as global_last_seen_lsn in read-only mode", ctx do
       set_read_only(ctx)
+      # The disk may lack transactions that this node's writer took and has not synced.
+      Electric.LsnTracker.set_last_processed_lsn(ctx.stack_id, @test_offset.tx_offset)
 
       Repatch.patch(Electric.ShapeCache, :resolve_shape_handle, fn @test_shape_handle,
                                                                    @test_shape,
@@ -2229,6 +2341,41 @@ defmodule Electric.Shapes.ApiTest do
       assert request.read_only? == false
       # Falls back to the shape's last offset when LsnTracker is empty
       assert request.global_last_seen_lsn == @start_offset_50.tx_offset
+    end
+
+    test "vouches for a shape whose consumer is dead only up to the end of its log", ctx do
+      ready_stack(ctx)
+      Electric.LsnTracker.set_last_processed_lsn(ctx.stack_id, Lsn.from_integer(100))
+      ConsumerRegistry.registry_table(ctx.stack_id)
+
+      Repatch.patch(Electric.ShapeCache, :resolve_shape_handle, fn @test_shape_handle,
+                                                                   @test_shape,
+                                                                   _stack_id,
+                                                                   _opts ->
+        {@test_shape_handle, @start_offset_50}
+      end)
+
+      last_seen_lsn = fn ->
+        assert {:ok, request} =
+                 Api.validate(ctx.api, %{
+                   table: "public.users",
+                   handle: @test_shape_handle,
+                   offset: "#{@start_offset_50}"
+                 })
+
+        request.global_last_seen_lsn
+      end
+
+      assert last_seen_lsn.() == 100
+
+      # A consumer that dies on a transaction stays registered until its shape is removed.
+      {consumer, monitor} = spawn_monitor(fn -> assert_receive :die, 30_000 end)
+      ConsumerRegistry.register_consumer(consumer, @test_shape_handle, ctx.stack_id)
+      assert last_seen_lsn.() == 100
+
+      send(consumer, :die)
+      assert_receive {:DOWN, ^monitor, :process, ^consumer, :normal}
+      assert last_seen_lsn.() == @start_offset_50.tx_offset
     end
 
     @tag long_poll_timeout: 100
@@ -2779,9 +2926,10 @@ defmodule Electric.Shapes.ApiTest do
       patch_calls(Electric.Shapes,
         get_chunk_end_log_offset: fn _stack_id, @test_shape_handle, _offset, _opts -> nil end,
         get_merged_log_stream: fn _stack_id, @test_shape_handle, opts ->
+          on_disk? = :counters.get(on_disk, 1) == 1
           send(test_pid, {:log_read, read_only?: opts[:read_only?]})
 
-          if opts[:read_only?] and :counters.get(on_disk, 1) == 1,
+          if opts[:read_only?] and on_disk?,
             do:
               {:ok,
                [Jason.encode!(%{key: "log1", value: "foo", headers: %{}, offset: next_offset})]},

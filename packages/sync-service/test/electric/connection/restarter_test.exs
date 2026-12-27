@@ -103,6 +103,7 @@ defmodule Electric.Connection.RestarterTest do
 
       # Act
       Support.TestUtils.set_status_to_active(%{stack_id: ctx.stack_id})
+      await_wait_ended(Restarter.name(ctx.stack_id))
       request_restore(ctx.stack_id)
 
       # Assert
@@ -152,6 +153,7 @@ defmodule Electric.Connection.RestarterTest do
       monitor_ref = Process.monitor(ctx.monitor)
       Process.exit(ctx.monitor, :kill)
       assert_receive {:DOWN, ^monitor_ref, :process, _, :killed}
+      await_wait_ended(Restarter.name(ctx.stack_id))
       request_restore(ctx.stack_id)
 
       # Assert

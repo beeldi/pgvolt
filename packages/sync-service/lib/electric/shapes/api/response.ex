@@ -773,7 +773,11 @@ defmodule Electric.Shapes.Api.Response do
                 error_str =
                   "Error while streaming response: #{RequestValues.inspect_error(reason)}"
 
-                Logger.error(error_str)
+                Logger.error(error_str,
+                  operation: :stream_response,
+                  error_type: RequestValues.tag(reason)
+                )
+
                 conn = Plug.Conn.assign(conn, :error_str, error_str)
                 {:halt, {conn, bytes_sent}}
             end

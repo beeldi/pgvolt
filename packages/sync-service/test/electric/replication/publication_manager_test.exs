@@ -1671,7 +1671,9 @@ defmodule Electric.Replication.PublicationManagerTest do
         [mode: :shared, force: true],
         fn stack_id, handles, _reason ->
           for handle <- handles, do: ShapeStatus.remove_shape(stack_id, handle)
-          :ok = :atomics.put(stalling, 1, 1)
+          # This stub leaves the shape tracked. A later sweep may remove it again
+          # after the read has been released, and must not rearm the stall.
+          :atomics.compare_exchange(stalling, 1, 0, 1)
           send(test_pid, {:removed, handles, fetch_pub_tables(ctx)})
           {:ok, completed_removal(ended_process())}
         end
@@ -1712,7 +1714,7 @@ defmodule Electric.Replication.PublicationManagerTest do
       {added, _} = add_shape_async(ctx, {lookup_relation_oid(ctx.pool, other), other}, nil)
       assert {:ok, :ok} = Task.yield(added, 2_000)
 
-      :ok = :atomics.put(stalling, 1, 0)
+      :ok = :atomics.compare_exchange(stalling, 1, 1, 2)
       {:messages, messages} = Process.info(self(), :messages)
       readers = [reader | for({:catalog_read_stalled, pid} <- messages, do: pid)]
       monitors = for pid <- readers, do: {pid, Process.monitor(pid)}
@@ -1721,7 +1723,9 @@ defmodule Electric.Replication.PublicationManagerTest do
       # The pass the sweep starts finds no read running.
       for {pid, monitor} <- monitors, do: assert_receive({:DOWN, ^monitor, :process, ^pid, _})
 
-      sweep(ctx)
+      # Let the reader's answer clear the removal before a fresh pass sees the table again.
+      assert wait_until(fn -> not MapSet.member?(persisted_removals_owed(ctx), shape_handle) end)
+      sweep_and_wait(ctx)
 
       assert wait_until(fn -> not MapSet.member?(persisted_removals_owed(ctx), shape_handle) end)
       refute shape_on_disk?(ctx.stack_id, shape_handle)
@@ -1742,7 +1746,9 @@ defmodule Electric.Replication.PublicationManagerTest do
         [mode: :shared, force: true],
         fn stack_id, handles, _reason ->
           for handle <- handles, do: ShapeStatus.remove_shape(stack_id, handle)
-          :ok = :atomics.put(stalling, 1, 1)
+          # This stub leaves the shape tracked. A later sweep may remove it again
+          # after the read has been released, and must not rearm the stall.
+          :atomics.compare_exchange(stalling, 1, 0, 1)
           send(test_pid, {:removed, handles, fetch_pub_tables(ctx)})
           {:ok, completed_removal(ended_process())}
         end
@@ -1779,11 +1785,12 @@ defmodule Electric.Replication.PublicationManagerTest do
       refute_receive {:catalog_read_started, _}, 200
       assert Map.has_key?(removals_owed(ctx), shape_handle)
 
-      :ok = :atomics.put(stalling, 1, 0)
+      :ok = :atomics.compare_exchange(stalling, 1, 1, 2)
       monitor = Process.monitor(reader)
       send(reader, :resume)
       assert_receive {:DOWN, ^monitor, :process, ^reader, _}
-      sweep(ctx)
+      assert wait_until(fn -> not MapSet.member?(persisted_removals_owed(ctx), shape_handle) end)
+      sweep_and_wait(ctx)
 
       assert wait_until(fn -> not MapSet.member?(persisted_removals_owed(ctx), shape_handle) end)
       refute shape_on_disk?(ctx.stack_id, shape_handle)
@@ -3349,14 +3356,31 @@ defmodule Electric.Replication.PublicationManagerTest do
           end
         )
 
-        send(verifier, :verify)
+        # Both answers must already be waiting before the failed check can schedule a retry.
+        pid = GenServer.whereis(configurator)
+        refs = :sys.get_state(pid).drains |> Map.keys()
+        assert length(refs) == 2
+
+        :ok = :sys.suspend(pid)
+
+        try do
+          for {worker, message, count} <- [{verifier, :verify, 1}, {drain, :report_drain, 2}] do
+            send(worker, message)
+
+            assert wait_until(fn ->
+                     {:messages, messages} = Process.info(pid, :messages)
+                     length(for {ref, _} <- messages, ref in refs, do: ref) == count
+                   end)
+          end
+        after
+          :ok = :sys.resume(pid)
+        end
+
         assert_receive :check_failed
 
         assert {:exit, {%SnapshotError{type: :publication_admission_pending}, _}} =
                  Task.yield(adder, 10_000)
 
-        # The first drain's answer comes once the shapes waiting have heard of the failed check.
-        send(drain, :report_drain)
         assert wait_until(fn -> :sys.get_state(configurator).drains == %{} end)
 
         served =

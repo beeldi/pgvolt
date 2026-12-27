@@ -241,7 +241,7 @@ defmodule Electric.Plug.RouterWaitForLsnTest do
       db_conn: db_conn
     } do
       {handle, offset} = snapshot(opts)
-      target = wal_flush_lsn(db_conn)
+      target = 18_446_744_073_709_551_615
 
       task =
         live(opts, "table=items&handle=#{handle}&offset=#{offset}&wait_for_lsn=#{target}")
@@ -321,8 +321,8 @@ defmodule Electric.Plug.RouterWaitForLsnTest do
 
   defp wal_flush_lsn(db_conn) do
     %{rows: [[lsn]]} =
-      Postgrex.query!(db_conn, "SELECT (pg_current_wal_flush_lsn() - '0/0')::bigint", [])
+      Postgrex.query!(db_conn, "SELECT (pg_current_wal_flush_lsn() - '0/0')::text", [])
 
-    lsn
+    String.to_integer(lsn)
   end
 end

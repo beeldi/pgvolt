@@ -56,8 +56,9 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb do
     end
   end
 
-  def remove_shape(stack_id, shape_handle) when is_stack_id(stack_id) do
-    if handle_exists?(stack_id, shape_handle) do
+  def remove_shape(stack_id, shape_handle, checkout_timeout \\ 10_000)
+      when is_stack_id(stack_id) do
+    if handle_exists?(stack_id, shape_handle, checkout_timeout) do
       WriteBuffer.remove_shape(stack_id, shape_handle)
     else
       {:error, {:enoshape, shape_handle}}

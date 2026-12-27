@@ -53,9 +53,15 @@ For a secure connection, set the `sslmode` query parameter to `require`.
 
 This fork also connects over a Unix socket: leave the host out and give the socket's directory in the `host` query parameter, as in `postgresql://user:password@/electric?host=/var/run/postgresql`. Leave the password out where Postgres asks for none, as with `peer` authentication. A port goes before the path (`@:5433/electric`) and only selects the socket file. `sslmode`, `ELECTRIC_DATABASE_CA_CERTIFICATE_FILE` and the TCP options do not apply to such a connection.
 
-Only `sslmode`, and the `host` of a URL that has no other host, are read from the query. Any other key is ignored, and each ignored key is named in a warning at startup, without its value.
+Only `sslmode`, `channel_binding`, and the `host` of a URL that has no other host, are read from the query. Any other key is ignored, and each ignored key is named in a warning at startup, without its value.
 
 This fork also accepts `verify-ca` and `verify-full`. Both verify the server's certificate chain against `ELECTRIC_DATABASE_CA_CERTIFICATE_FILE`, or against the system's trusted roots when no file is set. `verify-full` also checks that the certificate matches the hostname. A CA file turns verification on for the other modes too, as it does for `psql`. A failed SSL connection falls back to an unencrypted one only when `sslmode` is unset, `allow` or `prefer` and no CA file is set, and that fallback is always logged.
+
+This fork reads `channel_binding` as `psql` does. It decides whether a password login over TLS is tied to the certificate the server presents, when Postgres offers it:
+
+- `prefer`, the default, ties the login when it can.
+- `require` refuses to connect when the login cannot be tied to the certificate, so also without TLS.
+- `disable` never ties it. Set it when a proxy between Electric and Postgres ends TLS and relays the login. Postgres then sees another certificate than Electric does and refuses the login with `SCRAM channel binding check failed`. Without this check, a server that presents a certificate Electric does not verify can relay the login too, so set `sslmode=verify-full` with it where the proxy's certificate allows.
 
 </EnvVarConfig>
 
@@ -76,7 +82,9 @@ This should point to the same instance as the main database URL, as Electric rel
 
 For a secure connection, set the `sslmode` query parameter to `require`.
 
-Only `sslmode`, and the `host` of a URL that has no other host, are read from the query. Any other key is ignored, and each ignored key is named in a warning at startup, without its value.
+Only `sslmode`, `channel_binding`, and the `host` of a URL that has no other host, are read from the query. Any other key is ignored, and each ignored key is named in a warning at startup, without its value.
+
+`channel_binding` works as it does in `DATABASE_URL`. Each URL sets its own.
 
 This used to be called `ELECTRIC_QUERY_DATABASE_URL`, but that name is deprecated and will be removed in a future release.
 
@@ -1043,7 +1051,7 @@ Debug tracing by printing spans to stdout, without batching.
     defaultValue="false"
     example="true">
 
-Default: `false`. Set to `true` to replace query strings, predicates, bind parameters and subset values in traces with presence and byte-size attributes. String sizes are measured in bytes. The size of a decoded map, list or other non-string value is its Erlang external term size. Request URLs in traces and Sentry omit the query string. Request process labels and debug logs show the query string size. Request exceptions retain their type in traces and Sentry. A printed shape, in a log, crash report or Sentry event, shows its where clause as a byte size. The Sentry request context drops the `Referer`, `X-Forwarded-Uri`, `X-Original-Uri`, `X-Original-Url` and `X-Rewrite-Url` headers, in addition to the ones Sentry already scrubs. Any other header is kept. Logs and crash reports outside the request, snapshot and streaming paths are not redacted, for example those of a failed move-in query or of a catalog write that exhausts its retries. With the option unset, the service uses its existing credential redaction.
+Default: `false`. Set to `true` to replace query strings, predicates, bind parameters and subset values in traces with presence and byte-size attributes. String sizes are measured in bytes. The size of a decoded map, list or other non-string value is its Erlang external term size. Request URLs in traces and Sentry omit the query string. Request process labels and debug logs show the query string size. Request exceptions retain their type in traces and Sentry. A printed shape, in a log, crash report or Sentry event, shows its where clause as a byte size. Traces and the Sentry request context keep only a fixed list of request headers, without `Referer`. A failed move-in query, a shape consumer crash and a failed catalog write log the type of the error, without its message, the arguments of its stack frames or the shape. Logs and crash reports outside the request, snapshot, streaming, shape consumer and catalog write paths are not redacted. With the option unset, the service uses its existing credential redaction, which covers the query string of a URL in any request header.
 
 </EnvVarConfig>
 

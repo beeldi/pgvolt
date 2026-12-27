@@ -42,9 +42,9 @@ defmodule Electric.Shapes.Api.ServeWatchdogTest do
       capture_log(fn ->
         {pid, ref, _} = victim(fn -> ServeWatchdog.arm(watchdog, @shape_handle, 30) end)
 
-        assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 1_000
+        assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
         # The warning is logged just before the reap event.
-        assert_receive {:reaped, ^events_ref, _meta}, 1_000
+        assert_receive {:reaped, ^events_ref, _meta}
       end)
 
     assert log =~ "Terminated stalled shape response serve"
@@ -142,13 +142,13 @@ defmodule Electric.Shapes.Api.ServeWatchdogTest do
 
     ref = Process.monitor(pid)
     assert_receive :armed
-    assert_receive {:holding, ^watchdog}, 1_000
+    assert_receive {:holding, ^watchdog}
 
     send(pid, :finish_write)
     Process.sleep(100)
     send(watchdog, :release)
 
-    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 1_000
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
     refute_received :moved_on, "the handler was killed after it had moved on to its next write"
   end
 
@@ -194,7 +194,7 @@ defmodule Electric.Shapes.Api.ServeWatchdogTest do
     :ok = :atomics.compare_exchange(writes, 1, write, -1)
 
     send(pid, :finish_write)
-    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 1_000
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
     refute_received :moved_on
   end
 
@@ -216,10 +216,9 @@ defmodule Electric.Shapes.Api.ServeWatchdogTest do
     assert %{existing: 2} = AdmissionControl.get_current(stack_id)
 
     capture_log(fn ->
-      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 1_000
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
 
-      assert_receive {:reaped, ^events_ref, %{stack_id: ^stack_id, shape_handle: @shape_handle}},
-                     1_000
+      assert_receive {:reaped, ^events_ref, %{stack_id: ^stack_id, shape_handle: @shape_handle}}
     end)
 
     # AdmissionControl gives the owned permit back once it sees the exit.
@@ -235,8 +234,8 @@ defmodule Electric.Shapes.Api.ServeWatchdogTest do
     capture_log(fn ->
       {pid, ref, _} = victim(fn -> ServeWatchdog.arm(watchdog, @shape_handle, 30) end)
 
-      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 1_000
-      assert_receive {:reaped, ^events_ref, _meta}, 1_000
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+      assert_receive {:reaped, ^events_ref, _meta}
     end)
 
     assert %{existing: 0, initial: 0} = AdmissionControl.get_current(stack_id)

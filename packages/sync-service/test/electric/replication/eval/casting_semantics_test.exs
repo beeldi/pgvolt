@@ -32,6 +32,20 @@ defmodule Electric.Replication.Eval.CastingSemanticsTest do
     end
   end
 
+  describe "a column cast to a float type and then to text" do
+    for {type, cast, stored, text} <- [
+          {:int4, "x::float8::text", "1", "1"},
+          {:float8, "x::text", "1", "1"},
+          {:float8, "x::text", "1e+15", "1e+15"},
+          {:float4, "x::text", "0.1", "0.1"}
+        ] do
+      test "#{cast} of the #{type} #{stored} is #{text}" do
+        assert eval(unquote(cast), %{["x"] => unquote(type)}, %{"x" => unquote(stored)}) ==
+                 unquote(text)
+      end
+    end
+  end
+
   describe "case folding follows the locale, one character at a time" do
     test "a character whose full-case mapping expands is left alone" do
       assert eval("upper('ß') = 'ß'")

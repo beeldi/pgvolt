@@ -47,16 +47,41 @@ defmodule Electric.Replication.PostgresInterop.Casting do
       Regex.match?(~r/\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/, input)
   end
 
-  # Postgres has no negative numeric zero: `-0.00` reads as `0.00`. A float zero with its sign set
-  # is then left only for a negative value too small for a float, which Postgres does not call zero.
-  # Postgres never prints a numeric with a negative zero, so a row's value never takes the scan.
+  # A nonzero numeric that underflows a float must not share zero's index key.
   def parse_numeric(input), do: input |> parse_float8() |> unsign_numeric_zero(input)
 
-  def unsign_numeric_zero(value, input) when value === -0.0 do
-    if nonzero_mantissa?(input), do: value, else: 0.0
+  def unsign_numeric_zero(value, input) when value == 0 do
+    if nonzero_mantissa?(input) do
+      {:ok, decimal} = Electric.Replication.Eval.SublinkKey.numeric(input)
+      decimal
+    else
+      0.0
+    end
   end
 
   def unsign_numeric_zero(value, _input), do: value
+
+  def compare_numeric(left, right), do: Decimal.compare(decimal(left), decimal(right))
+
+  # Only an underflow takes this path. Return to the usual representation
+  # if the result fits, so a computed constant has the same index key as a row.
+  def decimal_arithmetic(op, args) do
+    result =
+      case {op, args} do
+        {~s|"+"|, [x]} -> x
+        {~s|"-"|, [x]} -> Decimal.negate(x)
+        {~s|"@"|, [x]} -> Decimal.abs(x)
+        {~s|"+"|, [x, y]} -> Decimal.add(decimal(x), decimal(y))
+        {~s|"-"|, [x, y]} -> Decimal.sub(decimal(x), decimal(y))
+        {~s|"*"|, [x, y]} -> Decimal.mult(decimal(x), decimal(y))
+      end
+
+    result |> Decimal.to_string() |> parse_numeric()
+  end
+
+  defp decimal(%Decimal{} = value), do: value
+  defp decimal(value) when is_float(value), do: Decimal.from_float(value)
+  defp decimal(value), do: Decimal.new(value)
 
   defp nonzero_mantissa?(<<digit, _::binary>>) when digit in ?1..?9, do: true
   defp nonzero_mantissa?(<<exponent, _::binary>>) when exponent in [?e, ?E], do: false
@@ -66,9 +91,19 @@ defmodule Electric.Replication.PostgresInterop.Casting do
   # `real` is IEEE single precision. Parsing it as a float8 leaves the double's
   # extra mantissa bits, so `0.1::float4` compared equal to `0.1::float8` where
   # Postgres calls them distinct. Round-trip through a 32-bit float to drop them.
-  def parse_float4(input) do
-    <<narrowed::float-32>> = <<parse_float8(input)::float-32>>
+  def parse_float4(input), do: narrow_float4(parse_float8(input))
+
+  def narrow_float4(value) do
+    <<narrowed::float-32>> = <<value::float-32>>
+    if narrowed == 0 and value != 0, do: raise(ArithmeticError)
     narrowed
+  end
+
+  def numeric_literal_text(literal) do
+    decimal = literal |> String.replace("_", "") |> Decimal.new()
+    if decimal.exp < -16_383 or decimal.exp > 131_071, do: raise(ArithmeticError)
+    decimal = if decimal.coef == 0, do: %{decimal | sign: 1}, else: decimal
+    Decimal.to_string(decimal, :normal)
   end
 
   @true_inputs ~w|t tr tru true y ye yes on 1|

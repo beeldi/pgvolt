@@ -760,6 +760,45 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDbTest do
       assert log =~ "dead-lettered"
     end
 
+    @tag :request_value_redaction
+    test "a write that never commits keeps its shape's predicate out of the logs", ctx do
+      Application.put_env(:electric, :telemetry_redact_request_values?, true)
+      on_exit(fn -> Application.delete_env(:electric, :telemetry_redact_request_values?) end)
+
+      shape =
+        Shape.new!("items",
+          where: "value = 'predicate-marker' AND value != $1",
+          params: %{"1" => "param-marker"},
+          inspector: @stub_inspector
+        )
+
+      {:ok, path} = ShapeDb.Connection.db_path(storage_dir: ctx.tmp_dir)
+      {:ok, other} = ShapeDb.Sqlite3.open(path, [])
+
+      :ok =
+        ShapeDb.Connection.execute(other, """
+        CREATE TRIGGER refuse_insert BEFORE INSERT ON shapes
+        BEGIN SELECT RAISE(ABORT, 'refused error-marker'); END
+        """)
+
+      # Two entries take the batch down the path that writes them one by one.
+      {:ok, _hash} = ShapeDb.add_shape(ctx.stack_id, shape, "handle-refused")
+      :ok = WriteBuffer.queue_snapshot_complete(ctx.stack_id, "handle-other")
+      ops_table = WriteBuffer.operations_table_name(ctx.stack_id)
+
+      [[ts]] = :ets.match(ops_table, {:"$1", {:add, "handle-refused", :_, :_, :_, :_}, :_, :_})
+      true = :ets.update_element(ops_table, ts, {4, WriteBuffer.max_flush_attempts() - 1})
+
+      {_result, log} = with_log(fn -> WriteBuffer.flush_sync(ctx.stack_id) end)
+
+      :ok = ShapeDb.Connection.execute(other, "DROP TRIGGER refuse_insert")
+      :ok = ShapeDb.Connection.close(other)
+
+      assert log =~ "isolated entry write failed for add handle-refused: Elixir."
+      assert log =~ ~r/dead-lettered .*: add handle-refused \(last error: "Elixir\.[\w.]+"\)/
+      refute log =~ "marker"
+    end
+
     test "dead-lettering a failed :remove retires its tombstone and pending-count bookkeeping",
          ctx do
       # a removal whose own DELETE keeps raising, one failed flush short of the cap.

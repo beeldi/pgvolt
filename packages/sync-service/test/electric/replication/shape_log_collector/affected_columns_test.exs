@@ -291,7 +291,15 @@ defmodule Electric.Replication.ShapeLogCollector.AffectedColumnsTest do
 
   describe "changed_columns/2" do
     defp read(columns),
-      do: for({name, type_oid, mod} <- columns, do: %{name: name, type_id: {type_oid, mod}})
+      do:
+        for(
+          {name, type_oid, mod} <- columns,
+          do: %{
+            name: name,
+            type_id: {type_oid, mod},
+            pk_position: if(name == "id", do: 0)
+          }
+        )
 
     test "names the columns that changed type, came or went" do
       known = read([{"id", 23, -1}, {"rank", 23, -1}, {"dropped", 25, -1}])
@@ -302,17 +310,14 @@ defmodule Electric.Replication.ShapeLogCollector.AffectedColumnsTest do
     end
 
     # None of these shows in a relation message.
-    test "names the columns whose key position, collation or generation changed" do
+    test "names the columns whose collation or generation changed" do
       known = [
-        %{name: "id", type_id: {23, -1}, pk_position: 0},
-        %{name: "code", type_id: {23, -1}, pk_position: nil},
-        %{name: "name", type_id: {25, -1}, deterministic_collation: true},
-        %{name: "note", type_id: {25, -1}, collation_byte_order: true},
-        %{name: "label_fr", type_id: {25, -1}, generated_from: ["label"]}
+        %{name: "name", type_id: {25, -1}, pk_position: 0, deterministic_collation: true},
+        %{name: "note", type_id: {25, -1}, pk_position: nil, collation_byte_order: true},
+        %{name: "label_fr", type_id: {25, -1}, pk_position: nil, generated_from: ["label"]}
       ]
 
       changes = %{
-        "code" => %{pk_position: 1},
         "name" => %{deterministic_collation: false},
         "note" => %{collation_byte_order: false},
         "label_fr" => %{generated_from: ["other"]}
@@ -320,15 +325,58 @@ defmodule Electric.Replication.ShapeLogCollector.AffectedColumnsTest do
 
       now = Enum.map(known, &Map.merge(&1, Map.get(changes, &1.name, %{})))
 
-      assert ["code", "label_fr", "name", "note"] =
+      assert ["label_fr", "name", "note"] =
                Enum.sort(AffectedColumns.changed_columns(known, now))
     end
 
+    # A shape that reads neither column is keyed by them all the same.
+    test "names the whole key when a column joins, leaves or moves in it" do
+      table = fn key ->
+        for name <- ["id", "code", "name"],
+            do: %{
+              name: name,
+              type_id: {23, -1},
+              pk_position: Enum.find_index(key, &(&1 == name))
+            }
+      end
+
+      for {known_key, key, changed} <- [
+            {["id"], ["id", "code"], ["code", "id"]},
+            {["id", "code"], ["id"], ["code", "id"]},
+            {["id", "code"], ["code", "id"], ["code", "id"]},
+            {["id"], [], ["code", "id", "name"]}
+          ] do
+        assert changed ==
+                 Enum.sort(AffectedColumns.changed_columns(table.(known_key), table.(key)))
+      end
+    end
+
+    # Without a primary key, a row goes by all its columns.
+    test "names every column when one comes to a table without a primary key" do
+      columns = fn names ->
+        for name <- names, do: %{name: name, type_id: {23, -1}, pk_position: nil}
+      end
+
+      assert ["code", "name", "rank"] =
+               Enum.sort(
+                 AffectedColumns.changed_columns(
+                   columns.(["code", "name"]),
+                   columns.(["code", "name", "rank"])
+                 )
+               )
+    end
+
     test "ignores NOT NULL, and what a cache of an older version does not hold" do
-      known = [%{name: "id", type_id: {23, -1}, not_null: false}]
+      known = [%{name: "id", type_id: {23, -1}, pk_position: 0, not_null: false}]
 
       now = [
-        %{name: "id", type_id: {23, -1}, not_null: true, deterministic_collation: false}
+        %{
+          name: "id",
+          type_id: {23, -1},
+          pk_position: 0,
+          not_null: true,
+          deterministic_collation: false
+        }
       ]
 
       assert [] = AffectedColumns.changed_columns(known, now)

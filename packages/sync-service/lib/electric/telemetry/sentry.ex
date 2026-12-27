@@ -28,8 +28,11 @@ defmodule Electric.Telemetry.Sentry do
       :stack_id,
       :shape_handle,
       :pool_role,
-      :is_connection_process?
+      :is_connection_process?,
+      :operation,
+      :error_type
     ]
+    @error_metadata_keys [:operation, :error_type]
     @default_config %{metadata: @logger_metadata_keys, capture_log_messages: true, level: :error}
 
     def add_logger_handler(id, opts) do
@@ -63,7 +66,9 @@ defmodule Electric.Telemetry.Sentry do
             query_params: %{},
             params: %{},
             req_headers:
-              Enum.reject(conn.req_headers, fn {name, _} -> RequestValues.url_header?(name) end)
+              Enum.filter(conn.req_headers, fn {name, _} ->
+                Utils.telemetry_request_header?(name, true)
+              end)
         }
 
         context = Sentry.PlugContext.build_request_interface_data(context_conn, opts)
@@ -80,21 +85,15 @@ defmodule Electric.Telemetry.Sentry do
           | query_string: Utils.redact_query_string(conn.query_string),
             query_params: %Plug.Conn.Unfetched{aspect: :query_params},
             params: %Plug.Conn.Unfetched{aspect: :params},
-            req_headers: Enum.map(conn.req_headers, &redact_url_header/1)
+            req_headers:
+              Enum.map(conn.req_headers, fn {name, value} ->
+                {name, Utils.redact_header_value(name, value)}
+              end)
         }
         |> Sentry.PlugContext.build_request_interface_data(opts)
         |> Sentry.Context.set_request_context()
 
         conn
-      end
-    end
-
-    defp redact_url_header({name, value}) do
-      if RequestValues.url_header?(name) do
-        uri = URI.parse(value)
-        {name, URI.to_string(%{uri | query: Utils.redact_query_string(uri.query)})}
-      else
-        {name, value}
       end
     end
   else
@@ -158,7 +157,10 @@ defmodule Electric.Telemetry.Sentry do
           data: nil,
           headers:
             if(request.headers,
-              do: Map.reject(request.headers, fn {name, _} -> RequestValues.url_header?(name) end)
+              do:
+                Map.filter(request.headers, fn {name, _} ->
+                  Utils.telemetry_request_header?(name, true)
+                end)
             )
       }
     end
@@ -177,13 +179,18 @@ defmodule Electric.Telemetry.Sentry do
             original_exception: nil,
             message:
               if(event.message, do: %Sentry.Interfaces.Message{formatted: "Request error"}),
-            extra: %{},
+            extra: error_metadata(event.extra),
             breadcrumbs: []
         }
       else
         event
       end
     end
+
+    defp error_metadata(%{logger_metadata: %{} = metadata}),
+      do: %{logger_metadata: Map.take(metadata, @error_metadata_keys)}
+
+    defp error_metadata(_extra), do: %{}
 
     defp redact_stacktrace(%{stacktrace: %{frames: frames} = stacktrace} = item)
          when is_list(frames) do

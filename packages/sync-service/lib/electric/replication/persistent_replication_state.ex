@@ -1,6 +1,7 @@
 defmodule Electric.Replication.PersistentReplicationState do
   require Logger
   alias Electric.PersistentKV
+  alias Electric.Postgres.Inspector
   alias Electric.Replication.Changes
 
   @type opts() :: [
@@ -13,9 +14,16 @@ defmodule Electric.Replication.PersistentReplicationState do
     id_to_table_info: %{}
   }
 
+  @typedoc """
+  `uncompared_columns` is there while a relation is handled: per table, the columns its shapes were
+  built with, until they have been compared with the current ones.
+  """
   @type tracked_relations :: %{
-          table_to_id: %{{String.t(), String.t()} => Changes.relation_id()},
-          id_to_table_info: %{Changes.relation_id() => Changes.Relation.t()}
+          required(:table_to_id) => %{{String.t(), String.t()} => Changes.relation_id()},
+          required(:id_to_table_info) => %{Changes.relation_id() => Changes.Relation.t()},
+          optional(:uncompared_columns) => %{
+            Changes.relation_id() => {{String.t(), String.t()}, [Inspector.column_info(), ...]}
+          }
         }
 
   @spec set_tracked_relations(tracked_relations, opts()) :: :ok

@@ -650,9 +650,10 @@ defmodule Electric.ShapeCache.ShapeStatus do
     )
   end
 
-  @spec remove_shape(stack_id(), shape_handle()) :: :ok | {:error, term()}
-  def remove_shape(stack_id, shape_handle) when is_stack_id(stack_id) do
-    result = ShapeDb.remove_shape(stack_id, shape_handle)
+  @spec remove_shape(stack_id(), shape_handle(), timeout()) :: :ok | {:error, term()}
+  def remove_shape(stack_id, shape_handle, checkout_timeout \\ 10_000)
+      when is_stack_id(stack_id) do
+    result = ShapeDb.remove_shape(stack_id, shape_handle, checkout_timeout)
 
     if result == :ok or result == {:error, {:enoshape, shape_handle}} do
       metadata = :ets.take(shape_meta_table(stack_id), shape_handle)

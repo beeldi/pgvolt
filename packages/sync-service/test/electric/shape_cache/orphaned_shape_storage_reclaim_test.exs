@@ -164,6 +164,10 @@ defmodule Electric.ShapeCache.OrphanedShapeStorageReclaimTest do
     File.rm_rf!(trash_dir)
     File.mkdir_p!(trash_dir)
 
+    assert TestUtils.wait_until(fn ->
+             is_nil(Electric.Shapes.Consumer.whereis(stack_id, shape_handle))
+           end)
+
     refute ShapeStatus.has_shape_handle?(stack_id, shape_handle)
 
     assert File.dir?(shape_dir(stack_id, shape_handle)),

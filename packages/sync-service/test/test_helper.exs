@@ -49,12 +49,13 @@ prewarmed_modules =
     []
   else
     [
-      # IMPORTANT: When adding a new Repatch.patch(..., mode: :shared, ...) in any
+      # IMPORTANT: When adding a new Repatch.patch (local or shared) in any
       # test file, add the target module to this list. Omitting it causes rare async
       # test failures because Repatch recompiles modules on first patch, which
       # destroys Erlang trace patterns, invalidates ETS table references, and breaks
       # anonymous function closures in concurrent tests. Pre-warming here triggers
       # the recompilation once at startup so subsequent patches only update ETS hooks.
+      File,
       Postgrex,
       Plug.Conn,
       # Patched locally, and run by every async test that deletes a shape.
@@ -63,11 +64,13 @@ prewarmed_modules =
       Electric.Telemetry.OpenTelemetry,
       Electric.Telemetry.Sampler,
       Electric.Connection.Manager,
+      Electric.Connection.Manager.ConnectionResolver,
       Electric.Connection.Restarter,
       Electric.Postgres.Configuration,
       Electric.Postgres.Inspector,
       Electric.Postgres.ReplicationClient.SlotIncarnation,
       Electric.Postgres.SnapshotQuery,
+      Electric.Replication.Eval.Parser,
       Electric.Replication.PersistentReplicationState,
       Electric.Replication.PublicationManager,
       Electric.Replication.PublicationManager.Configurator,
@@ -90,11 +93,15 @@ prewarmed_modules =
       # Patched by async tests too, and read by every async test that stores a shape log.
       Electric.ShapeCache.PureFileStorage.LogFile,
       Electric.ShapeCache.Storage,
+      Electric.Shapes.Api,
       Electric.Shapes.Consumer.Effects,
+      Electric.Shapes.Consumer.Materializer,
       Electric.Shapes.Consumer.Snapshotter,
       Electric.Shapes.ConsumerRegistry,
       Electric.Shapes.DynamicConsumerSupervisor,
+      Electric.Shapes.Filter,
       Electric.Shapes.Filter.WhereCondition,
+      Electric.Shapes.Querying,
       Electric.Shapes.Shape,
       Electric.Shapes.Supervisor,
       Electric.Timeline,

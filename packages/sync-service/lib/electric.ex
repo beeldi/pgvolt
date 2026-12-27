@@ -16,6 +16,14 @@ defmodule Electric do
         "Connection SSL configuration. See https://www.postgresql.org/docs/current/libpq-ssl.html#LIBPQ-SSL-SSLMODE-STATEMENTS",
       type_spec: quote(do: :disable | :allow | :prefer | :require | :"verify-ca" | :"verify-full")
     ],
+    channel_binding: [
+      type: {:in, [:disable, :prefer, :require]},
+      required: false,
+      doc:
+        "Whether a SCRAM login over TLS is bound to the server's certificate. Postgrex prefers it when this is left out. " <>
+          "See https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNECT-CHANNEL-BINDING",
+      type_spec: quote(do: :disable | :prefer | :require)
+    ],
     ipv6: [
       type: :boolean,
       required: false,
