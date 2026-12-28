@@ -471,23 +471,13 @@ defmodule Electric.Telemetry.OpenTelemetry do
 
     {message, stacktrace} =
       if RequestValues.enabled?() do
-        # Stacktrace entries can carry the arguments passed to a function.
-        stacktrace = Enum.map(stacktrace || [], &stacktrace_entry_without_args/1)
-        {type, stacktrace}
+        {type, RequestValues.stacktrace_without_args(stacktrace || [])}
       else
         {Exception.format(kind, error), stacktrace}
       end
 
     add_exception_event(type, message, stacktrace, attributes)
   end
-
-  defp stacktrace_entry_without_args({module, fun, args, location}) when is_list(args),
-    do: {module, fun, length(args), location}
-
-  defp stacktrace_entry_without_args({fun, args, location}) when is_list(args),
-    do: {fun, length(args), location}
-
-  defp stacktrace_entry_without_args(entry), do: entry
 
   defp add_exception_event(type, message, stacktrace, attributes) do
     semantic_attributes = [

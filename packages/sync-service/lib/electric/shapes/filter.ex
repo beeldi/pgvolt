@@ -25,6 +25,7 @@ defmodule Electric.Shapes.Filter do
   alias Electric.Shapes.Filter
   alias Electric.Shapes.Filter.Indexes.SubqueryIndex
   alias Electric.Shapes.Filter.RefScan
+  alias Electric.Shapes.Filter.TextCast
   alias Electric.Shapes.Filter.WhereCondition
   alias Electric.Shapes.Shape
   alias Electric.Telemetry.OpenTelemetry
@@ -322,23 +323,34 @@ defmodule Electric.Shapes.Filter do
   # and the column types are read instead, and a clause that names one of these is parsed in full
   # here, as its removal would parse it, to see whether that gives its tree back. Matching words
   # is coarse: a clause that only names one is parsed when it did not need to be.
-  @reparsed_words_pattern ~c"collate|greatest|least|interval|ago|json|bytea"
-  @reparsed_types [:interval, :json, :jsonb, :bytea]
+  # A numeric literal can fold into a text key without any numeric column in used_refs, and a folded
+  # slice, constructor or concatenation can change the key even on a scalar column. A column or a
+  # string cast to text and an array of strings cannot, and a restore that parses every clause
+  # holding one is slow, so `TextCast` leaves them out before the second look.
+  @reparsed_texts ~w(collate greatest least interval ago json bytea float4 real numeric ::text [ ||) ++
+                    Enum.flat_map(0..9, &["#{&1}e-", ".#{&1}", "#{&1}."])
+  @reparsed_types [:interval, :json, :jsonb, :bytea, :float4, :numeric]
 
   defp reads_the_same?(query, used_refs) do
     not Enum.any?(used_refs, fn {_ref, type} -> reparsed_type?(type) end) and
-      :re.run(query, reparsed_words_re(), [{:capture, :none}]) == :nomatch
+      (names_nothing_reparsed?(query) or
+         names_nothing_reparsed?(TextCast.drop(query, used_refs)))
   end
 
-  defp reparsed_words_re do
-    case :persistent_term.get({__MODULE__, :reparsed_words_re}, nil) do
-      nil ->
-        {:ok, mp} = :re.compile(@reparsed_words_pattern, [:caseless])
-        :persistent_term.put({__MODULE__, :reparsed_words_re}, mp)
-        mp
+  # Every clause of a restore pays for this look: one search for all the texts, not a regex, which
+  # tries each word at each letter that can start one.
+  defp names_nothing_reparsed?(query),
+    do: :binary.match(String.downcase(query, :ascii), reparsed_texts()) == :nomatch
 
-      mp ->
-        mp
+  defp reparsed_texts do
+    case :persistent_term.get({__MODULE__, :reparsed_texts}, nil) do
+      nil ->
+        pattern = :binary.compile_pattern(@reparsed_texts)
+        :persistent_term.put({__MODULE__, :reparsed_texts}, pattern)
+        pattern
+
+      pattern ->
+        pattern
     end
   end
 
@@ -355,6 +367,12 @@ defmodule Electric.Shapes.Filter do
   # A tree's locations point into the text it was parsed from, and a shape keeps its query
   # normalised, not as the text it was created with. The trees compare with `===`: the index keys
   # `1` and `1.0` apart.
+  defp without_locations(%Parser.Const{meta: %{param_ref: _} = meta} = node) do
+    # A parameter becomes a typed literal in the stored query.
+    rest = Map.delete(meta, :param_ref)
+    without_locations(%{node | meta: if(map_size(rest) == 0, do: nil, else: rest)})
+  end
+
   defp without_locations(node) when is_map(node) do
     :maps.map(
       fn

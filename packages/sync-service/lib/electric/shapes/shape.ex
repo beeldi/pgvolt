@@ -604,8 +604,12 @@ defmodule Electric.Shapes.Shape do
 
   defp make_opts_from_select(select, opts) do
     with {:ok, {columns, from, where}} <- Parser.extract_parts_from_select(select) do
+      # Read a column once. The dependency keeps every position in the select list.
       {:ok,
-       opts |> Map.put(:columns, columns) |> Map.put(:where, where) |> Map.put(:relation, from)}
+       opts
+       |> Map.put(:columns, Enum.uniq(columns))
+       |> Map.put(:where, where)
+       |> Map.put(:relation, from)}
     end
   end
 
@@ -675,7 +679,6 @@ defmodule Electric.Shapes.Shape do
 
         type =
           shape.explicitly_selected_columns
-          |> Enum.uniq()
           |> Enum.map(&Map.fetch!(types, [&1]))
           |> case do
             [type] -> type

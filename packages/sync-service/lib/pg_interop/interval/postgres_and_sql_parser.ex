@@ -112,10 +112,10 @@ defmodule PgInterop.Interval.PostgresAndSQLParser do
     end
   end
 
-  # Postgres takes one `ago`, as the last word: the rest is parsed as plain parts, so a second
+  # Postgres takes one trailing `ago`, also directly after a clock field. A second
   # `ago` is invalid input rather than a second negation, and the input is scanned once.
   defp parse_collapsed(str) do
-    case Regex.run(~r/\A(?<parts>.*\S)\s+ago\s*\z/is, str, capture: ["parts"]) do
+    case Regex.run(~r/\A(?<parts>.*\S\s+|.*:\d+(?:\.\d+)?)ago\s*\z/is, str, capture: ["parts"]) do
       [parts] ->
         with {:ok, interval} <- parse_parts(parts), do: {:ok, Interval.scale(interval, -1)}
 

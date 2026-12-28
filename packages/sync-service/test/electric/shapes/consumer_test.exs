@@ -359,7 +359,7 @@ defmodule Electric.Shapes.ConsumerTest do
       lsn = Lsn.from_string("0/10")
       last_log_offset = LogOffset.new(lsn, 0)
 
-      expect_shape_status(remove_shape: {fn _, @shape_handle1 -> :ok end, at_least: 1})
+      expect_shape_status(remove_shape: {fn _, @shape_handle1, _ -> :ok end, at_least: 1})
 
       txn =
         complete_txn_fragment(xid, lsn, [
@@ -395,7 +395,7 @@ defmodule Electric.Shapes.ConsumerTest do
       lsn = Lsn.from_string("0/10")
       last_log_offset = LogOffset.new(lsn, 0)
 
-      expect_shape_status(remove_shape: {fn _, @shape_handle1 -> :ok end, at_least: 1})
+      expect_shape_status(remove_shape: {fn _, @shape_handle1, _ -> :ok end, at_least: 1})
 
       txn =
         complete_txn_fragment(xid, lsn, [
@@ -452,7 +452,7 @@ defmodule Electric.Shapes.ConsumerTest do
       ref2 = Process.monitor(Consumer.whereis(ctx.stack_id, @shape_handle2))
 
       patch_shape_status(
-        remove_shape: fn _, shape_handle ->
+        remove_shape: fn _, shape_handle, _ ->
           raise "Unexpected call to remove_shape: #{shape_handle}"
         end
       )
@@ -491,7 +491,7 @@ defmodule Electric.Shapes.ConsumerTest do
         clean: fn ^cleaned_oid, _ -> true end
       )
 
-      expect_shape_status(remove_shape: {fn _, @shape_handle1 -> :ok end, at_least: 1})
+      expect_shape_status(remove_shape: {fn _, @shape_handle1, _ -> :ok end, at_least: 1})
 
       assert :ok = ShapeLogCollector.handle_event(rel, ctx.stack_id)
 
@@ -531,7 +531,7 @@ defmodule Electric.Shapes.ConsumerTest do
         clean: fn ^cleaned_oid, _ -> true end
       )
 
-      expect_shape_status(remove_shape: {fn _, @shape_handle1 -> :ok end, at_least: 1})
+      expect_shape_status(remove_shape: {fn _, @shape_handle1, _ -> :ok end, at_least: 1})
 
       assert :ok = ShapeLogCollector.handle_event(rel_changed, ctx.stack_id)
 
@@ -574,7 +574,7 @@ defmodule Electric.Shapes.ConsumerTest do
         clean: fn cleaned_oid1, _ -> assert cleaned_oid1 == cleaned_oid end
       )
 
-      expect_shape_status(remove_shape: {fn _, @shape_handle1 -> :ok end, at_least: 1})
+      expect_shape_status(remove_shape: {fn _, @shape_handle1, _ -> :ok end, at_least: 1})
 
       assert :ok = ShapeLogCollector.handle_event(rel_changed, ctx.stack_id)
 
@@ -587,7 +587,7 @@ defmodule Electric.Shapes.ConsumerTest do
       ref1 = Process.monitor(Consumer.whereis(ctx.stack_id, @shape_handle1))
       ref2 = Process.monitor(Consumer.whereis(ctx.stack_id, @shape_handle2))
 
-      expect_shape_status(remove_shape: {fn _, @shape_handle1 -> :ok end, at_least: 1})
+      expect_shape_status(remove_shape: {fn _, @shape_handle1, _ -> :ok end, at_least: 1})
 
       GenServer.cast(Consumer.whereis(ctx.stack_id, @shape_handle1), :unexpected_cast)
 
@@ -605,7 +605,7 @@ defmodule Electric.Shapes.ConsumerTest do
          ctx do
       ref1 = Process.monitor(Consumer.whereis(ctx.stack_id, @shape_handle1))
       ref2 = Process.monitor(Consumer.whereis(ctx.stack_id, @shape_handle2))
-      expect_shape_status(remove_shape: {fn _, @shape_handle3 -> :ok end, at_least: 1})
+      expect_shape_status(remove_shape: {fn _, @shape_handle3, _ -> :ok end, at_least: 1})
       ref3 = start_consumer_failing_to_register(ctx, snapshot_started?: false)
 
       assert_receive {:DOWN, ^ref3, :process, _, {:shutdown, :cleanup}}
@@ -628,7 +628,7 @@ defmodule Electric.Shapes.ConsumerTest do
       ref1 = Process.monitor(Consumer.whereis(ctx.stack_id, @shape_handle1))
       ref2 = Process.monitor(Consumer.whereis(ctx.stack_id, @shape_handle2))
 
-      expect_shape_status(remove_shape: {fn _, @shape_handle1 -> :ok end, at_least: 1})
+      expect_shape_status(remove_shape: {fn _, @shape_handle1, _ -> :ok end, at_least: 1})
 
       GenServer.cast(
         Consumer.whereis(ctx.stack_id, @shape_handle1),
@@ -649,7 +649,7 @@ defmodule Electric.Shapes.ConsumerTest do
       # as done and serve a snapshot that never completes). The shared setup has this consumer
       # confirm its snapshot, so it has seen the snapshot start.
 
-      expect_shape_status(remove_shape: {fn _, @shape_handle1 -> :ok end, at_least: 1})
+      expect_shape_status(remove_shape: {fn _, @shape_handle1, _ -> :ok end, at_least: 1})
 
       GenServer.cast(
         Consumer.whereis(ctx.stack_id, @shape_handle1),
@@ -2399,9 +2399,8 @@ defmodule Electric.Shapes.ConsumerTest do
               send(test_pid, {:catalog_read, self(), timeout})
 
               case unquote(read) do
-                # The connection stays held until the read's deadline.
+                # Report the deadline failure without racing the consumer stop timeout.
                 :busy ->
-                  Process.sleep(timeout)
                   exit({:timeout, {NimblePool, :checkout, [label]}})
 
                 # Another instance sharing the storage holds the file for a commit.
@@ -4130,7 +4129,8 @@ defmodule Electric.Shapes.ConsumerTest do
         collector_calls = :atomics.new(1, [])
 
         Repatch.patch(ShapeCache.ShapeStatus, :remove_shape, [mode: :shared], fn stack_id,
-                                                                                 handle ->
+                                                                                 handle,
+                                                                                 timeout ->
           if self() == collector and handle == shape_handle2 do
             attempt = :atomics.add_get(collector_calls, 1, 1)
 
@@ -4139,12 +4139,14 @@ defmodule Electric.Shapes.ConsumerTest do
               # deadline, as a storm of shape requests can hold it.
               exit({:timeout, {NimblePool, :checkout, [:shape_db]}})
             else
-              result = Repatch.real(ShapeCache.ShapeStatus.remove_shape(stack_id, handle))
+              result =
+                Repatch.real(ShapeCache.ShapeStatus.remove_shape(stack_id, handle, timeout))
+
               send(parent, {:collector_remove_shape, attempt, result})
               result
             end
           else
-            Repatch.real(ShapeCache.ShapeStatus.remove_shape(stack_id, handle))
+            Repatch.real(ShapeCache.ShapeStatus.remove_shape(stack_id, handle, timeout))
           end
         end)
 
@@ -4654,7 +4656,7 @@ defmodule Electric.Shapes.ConsumerTest do
       consumer_pid = GenServer.whereis(consumer_name)
       ref = Process.monitor(consumer_pid)
 
-      expect_shape_status(remove_shape: fn _, ^shape_handle -> :ok end)
+      expect_shape_status(remove_shape: fn _, ^shape_handle, _ -> :ok end)
       ShapeCache.clean_shape(shape_handle, ctx.stack_id)
 
       # Wait for consumer to shut down, flushing any other messages first
@@ -4685,7 +4687,7 @@ defmodule Electric.Shapes.ConsumerTest do
       # The consumer must stay alive and never remove the shape, so fail
       # loudly if remove_shape is called.
       patch_shape_status(
-        remove_shape: fn _, handle ->
+        remove_shape: fn _, handle, _ ->
           raise "Unexpected remove_shape for #{handle}"
         end
       )
@@ -4811,23 +4813,23 @@ defmodule Electric.Shapes.ConsumerTest do
   end
 
   defp assert_consumer_shutdown(stack_id, shape_handle, fun, timeout \\ 5000) do
-    monitors =
-      for name <- [
-            Shapes.Consumer.name(stack_id, shape_handle),
-            Shapes.Consumer.Snapshotter.name(stack_id, shape_handle)
-          ],
-          pid = GenServer.whereis(name) do
-        ref = Process.monitor(pid)
-        {ref, pid}
-      end
+    # The snapshotter may finish independently as soon as the snapshot exists.
+    # Let that exit complete before observing the shutdown caused by the truncate.
+    if snapshotter = GenServer.whereis(Shapes.Consumer.Snapshotter.name(stack_id, shape_handle)) do
+      ref = Process.monitor(snapshotter)
 
-    fun.()
-
-    for {ref, pid} <- monitors do
-      assert_receive {:DOWN, ^ref, :process, ^pid, reason}
-                     when reason in [:shutdown, {:shutdown, :cleanup}],
+      assert_receive {:DOWN, ^ref, :process, ^snapshotter, reason}
+                     when reason in [:normal, :noproc],
                      timeout
     end
+
+    pid = Shapes.Consumer.whereis(stack_id, shape_handle)
+    ref = Process.monitor(pid)
+    fun.()
+
+    assert_receive {:DOWN, ^ref, :process, ^pid, reason}
+                   when reason in [:shutdown, {:shutdown, :cleanup}],
+                   timeout
   end
 
   defp enable_storage_tracer_for(consumer_pid) do

@@ -10,6 +10,7 @@ defmodule Electric.ShapeCache.ShapeCleaner do
   alias Electric.ShapeCache.Storage
   alias Electric.ShapeCache.ShapeCleaner.CleanupTaskSupervisor
   alias Electric.Telemetry.OpenTelemetry
+  alias Electric.Telemetry.RequestValues
 
   require Logger
 
@@ -18,6 +19,8 @@ defmodule Electric.ShapeCache.ShapeCleaner do
 
   @shutdown_cleanup {:shutdown, :cleanup}
   @shutdown_suspend {:shutdown, :suspend}
+
+  @checkout_timeout 10_000
 
   defguard is_cleanup_reason(reason)
            when reason == @shutdown_cleanup or
@@ -34,7 +37,7 @@ defmodule Electric.ShapeCache.ShapeCleaner do
   @spec remove_shapes(stack_id(), [shape_handle()], term()) :: :ok | {:error, term()}
   def remove_shapes(stack_id, shape_handles, reason \\ @shutdown_cleanup)
       when is_list(shape_handles) do
-    do_remove_shapes(stack_id, shape_handles, reason, & &1.())
+    do_remove_shapes(stack_id, shape_handles, reason, & &1.(@checkout_timeout))
   end
 
   defp do_remove_shapes(stack_id, shape_handles, reason, call_shape_db, await_teardown? \\ false) do
@@ -130,7 +133,7 @@ defmodule Electric.ShapeCache.ShapeCleaner do
       activate_mocked_functions_from_test_process()
 
       affected_shapes =
-        wait_for_shape_db(fn ->
+        wait_for_shape_db(fn _checkout_timeout ->
           ShapeStatus.list_shape_handles_for_relations(stack_id, relations)
         end)
 
@@ -227,7 +230,7 @@ defmodule Electric.ShapeCache.ShapeCleaner do
 
   def handle_writer_termination(stack_id, shape_handle, reason) do
     reason_message =
-      case reason do
+      case RequestValues.exit_reason(reason) do
         {error, stacktrace} when is_tuple(error) and is_list(stacktrace) ->
           Exception.format(:error, error, stacktrace)
 
@@ -251,16 +254,18 @@ defmodule Electric.ShapeCache.ShapeCleaner do
       [count: length(shape_handles)],
       stack_id,
       fn ->
-        Enum.flat_map(shape_handles, fn shape_handle ->
-          case remove_shape_immediate(
-                 stack_id,
-                 shape_handle,
-                 reason,
-                 call_shape_db,
-                 await_teardown?
-               ) do
-            :ok -> [shape_handle]
-            {:error, :data_removed} -> []
+        Enum.reduce(shape_handles, [], fn shape_handle, removed ->
+          try do
+            remove_shape_immediate(stack_id, shape_handle, reason, call_shape_db, await_teardown?)
+          catch
+            kind, error ->
+              # The shapes before this one are gone and nothing removes them again, so their
+              # readers and the publication hear of it here, not from the caller.
+              if removed != [], do: remove_shapes_deferred(stack_id, removed, false)
+              :erlang.raise(kind, error, __STACKTRACE__)
+          else
+            :ok -> [shape_handle | removed]
+            {:error, :data_removed} -> removed
           end
         end)
       end
@@ -270,7 +275,7 @@ defmodule Electric.ShapeCache.ShapeCleaner do
   defp remove_shape_immediate(stack_id, shape_handle, reason, call_shape_db, await_teardown?) do
     OpenTelemetry.start_interval(:"remove_shape.shape_status_remove.duration_us")
     Electric.Shapes.Api.Params.invalidate_handle(stack_id, shape_handle)
-    result = call_shape_db.(fn -> ShapeStatus.remove_shape(stack_id, shape_handle) end)
+    result = call_shape_db.(&ShapeStatus.remove_shape(stack_id, shape_handle, &1))
 
     case result do
       result
@@ -326,7 +331,7 @@ defmodule Electric.ShapeCache.ShapeCleaner do
   # connection is not busy but stuck, and the collector exits to re-stream from the slot, as it
   # does for a gather that stalls.
   defp wait_for_shape_db(fun, deadline \\ :infinity) do
-    fun.()
+    fun.(checkout_timeout(deadline))
   catch
     :exit, {:timeout, {NimblePool, :checkout, _args}} = reason ->
       keep_waiting_for_shape_db!(deadline, reason)
@@ -338,6 +343,13 @@ defmodule Electric.ShapeCache.ShapeCleaner do
 
       keep_waiting_for_shape_db!(deadline, {error, __STACKTRACE__})
       wait_for_shape_db(fun, deadline)
+  end
+
+  defp checkout_timeout(:infinity), do: @checkout_timeout
+
+  # Past the deadline a removal still goes on for as long as the connection is free.
+  defp checkout_timeout(deadline) do
+    (deadline - System.monotonic_time(:millisecond)) |> max(100) |> min(@checkout_timeout)
   end
 
   defp keep_waiting_for_shape_db!(deadline, reason) do

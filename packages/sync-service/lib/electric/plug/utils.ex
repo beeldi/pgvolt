@@ -6,6 +6,8 @@ defmodule Electric.Plug.Utils do
 
   alias Electric.Telemetry.RequestValues
 
+  import Electric.Replication.PostgresInterop.Casting, only: [is_pg_int8: 1]
+
   @redacted_query_value "[REDACTED]"
   @sensitive_query_param_names MapSet.new(
                                  ~w(secret api_secret token access_token api_key password)
@@ -471,22 +473,23 @@ defmodule Electric.Plug.Utils do
   end
 
   defp telemetry_body_params(params, true) when is_map(params) do
-    case Map.get(params, "subset", params) do
-      subset when is_map(subset) ->
-        Enum.reduce([@telemetry_body_subset_params_key | @telemetry_body_subset_keys], %{}, fn
-          key, attrs ->
-            case Map.fetch(subset, key) do
-              {:ok, value} ->
-                Map.merge(attrs, RequestValues.summary("http.body_param.subset.#{key}", value))
+    # A body can hold some subset fields at its top level and others under "subset".
+    subset =
+      case params do
+        %{"subset" => nested} when is_map(nested) -> Map.merge(params, nested)
+        _ -> params
+      end
 
-              :error ->
-                attrs
-            end
-        end)
+    Enum.reduce([@telemetry_body_subset_params_key | @telemetry_body_subset_keys], %{}, fn
+      key, attrs ->
+        case Map.fetch(subset, key) do
+          {:ok, value} ->
+            Map.merge(attrs, RequestValues.summary("http.body_param.subset.#{key}", value))
 
-      _ ->
-        %{}
-    end
+          :error ->
+            attrs
+        end
+    end)
   end
 
   defp telemetry_body_params(params, false) when is_map(params) do
@@ -534,8 +537,16 @@ defmodule Electric.Plug.Utils do
     {:ok, truncate_telemetry_string(value)}
   end
 
-  defp scalar_attr_value(value) when is_boolean(value) or is_number(value), do: {:ok, value}
+  defp scalar_attr_value(value) when is_number(value), do: {:ok, telemetry_number(value)}
+  defp scalar_attr_value(value) when is_boolean(value), do: {:ok, value}
   defp scalar_attr_value(_value), do: :skip
+
+  # The exporter turns an integer that does not fit an int64 into another number.
+  @doc false
+  def telemetry_number(value) when is_integer(value) and not is_pg_int8(value),
+    do: value |> Integer.to_string() |> truncate_telemetry_string()
+
+  def telemetry_number(value), do: value
 
   @doc false
   def truncate_telemetry_string(value, max_graphemes \\ @max_telemetry_string_graphemes) do
@@ -584,14 +595,17 @@ defmodule Electric.Plug.Utils do
     header_attrs(
       "http.request.header.",
       Enum.filter(headers, fn {name, _value} ->
-        telemetry_request_header?(name) and
-          not (redact_values? and RequestValues.url_header?(name))
+        telemetry_request_header?(name, redact_values?)
       end)
     )
   end
 
-  defp telemetry_request_header?(name) when is_binary(name) do
-    MapSet.member?(@telemetry_request_header_names, String.downcase(name))
+  @doc false
+  def telemetry_request_header?(name, redact_values?) when is_binary(name) do
+    name = String.downcase(name)
+
+    MapSet.member?(@telemetry_request_header_names, name) and
+      not (redact_values? and name == "referer")
   end
 
   defp telemetry_query_param?(name) when is_binary(name) do
@@ -602,8 +616,21 @@ defmodule Electric.Plug.Utils do
     Map.new(headers, fn {name, value} -> {prefix <> name, redact_header_value(name, value)} end)
   end
 
-  defp redact_header_value(name, value) do
-    if sensitive_header?(name), do: @redacted_header_value, else: value
+  @doc false
+  def redact_header_value(name, value) do
+    if sensitive_header?(name), do: @redacted_header_value, else: redact_url_query(value)
+  end
+
+  # Any header can hold a URL, and the text a client sends in one need not parse as such.
+  defp redact_url_query(value) do
+    case :binary.split(value, "?") do
+      [base, rest] ->
+        [query | fragment] = :binary.split(rest, "#")
+        Enum.join([base <> "?" <> redact_query_string(query) | fragment], "#")
+
+      [_] ->
+        value
+    end
   end
 
   defp sensitive_header?(name) when is_binary(name) do

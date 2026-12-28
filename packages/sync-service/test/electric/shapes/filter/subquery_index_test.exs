@@ -600,6 +600,50 @@ defmodule Electric.Shapes.Filter.Indexes.SubqueryIndexTest do
 
     @tag :performance
     @tag timeout: @perf_timeout
+    test "routing a date[] key does not scan every member", ctx do
+      {:ok, %{db_conn: conn}} = with_shared_db(ctx)
+      epoch = ~D[2000-01-01]
+
+      measure = fn n ->
+        text = scalar(conn, "SELECT ARRAY[date '2000-01-01' + $1::int]::text", [div(n, 2)])
+
+        expected =
+          scalar(
+            conn,
+            """
+            SELECT i FROM generate_series(1, $1::int) AS i
+            WHERE ARRAY[date '2000-01-01' + i] = $2::text::date[]
+            """,
+            [n, text]
+          )
+
+        filter = Filter.new()
+        table = Filter.subquery_index(filter)
+        condition_id = make_ref()
+        WhereCondition.init(filter, condition_id)
+
+        for i <- 1..n do
+          register_node_shape(filter, table, condition_id, i, type: {:array, :date})
+          seed(table, i, [[Date.add(epoch, i)]])
+        end
+
+        route = fn ->
+          SubqueryIndex.affected_shapes(filter, condition_id, @field, %{@field => text})
+        end
+
+        assert route.() == MapSet.new([expected])
+        reductions(route)
+      end
+
+      small = measure.(@perf_small)
+      large = measure.(@perf_large)
+
+      assert abs(large - small) < @flatness_tolerance,
+             "routing grew with member rows: #{small} -> #{large} reductions"
+    end
+
+    @tag :performance
+    @tag timeout: @perf_timeout
     test "routing a numeric[] key is O(log n) in the number of member rows" do
       # A numeric[] key holds a Decimal per element, a struct inside a list.
       measure = fn n ->

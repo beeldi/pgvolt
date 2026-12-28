@@ -478,7 +478,13 @@ describe(`Wake detection`, () => {
 
     // The first live attempt is answered 503 with Retry-After: 60, longer than
     // the watchdog timeout. `nextAttempt` answers every later one.
-    function startStream(nextAttempt: () => Promise<Response>) {
+    function startStream(
+      nextAttempt: () => Promise<Response>,
+      firstAttempt = () =>
+        Promise.resolve(
+          new Response(null, { status: 503, headers: { 'retry-after': `60` } })
+        )
+    ) {
       vi.useFakeTimers()
       // No jitter, so the wait is exactly the 60 seconds the server asked for.
       vi.spyOn(Math, `random`).mockReturnValue(0)
@@ -494,9 +500,7 @@ describe(`Wake detection`, () => {
         }
         liveSignals.push(init!.signal!)
         if (liveSignals.length > 1) return nextAttempt()
-        return Promise.resolve(
-          new Response(null, { status: 503, headers: { 'retry-after': `60` } })
-        )
+        return firstAttempt()
       }
 
       const stream = new ShapeStream({
@@ -510,6 +514,35 @@ describe(`Wake detection`, () => {
       const unsub = stream.subscribe(() => {})
       return { liveSignals, unsub }
     }
+
+    it(`counts error headers and body chunks as progress before Retry-After`, async () => {
+      const { liveSignals, unsub } = startStream(
+        () => new Promise<Response>(() => {}),
+        async () => {
+          await new Promise((resolve) => setTimeout(resolve, 30_000))
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              setTimeout(
+                () => controller.enqueue(new TextEncoder().encode(`busy`)),
+                30_000
+              )
+              setTimeout(() => controller.close(), 60_000)
+            },
+          })
+          return new Response(body, {
+            status: 429,
+            headers: { 'retry-after': `60` },
+          })
+        }
+      )
+
+      await vi.advanceTimersByTimeAsync(149_999)
+      expect(liveSignals).toHaveLength(1)
+      expect(liveSignals[0]!.aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(liveSignals).toHaveLength(2)
+      unsub()
+    })
 
     it(`should wait out a Retry-After longer than the watchdog timeout`, async () => {
       const { liveSignals, unsub } = startStream(

@@ -114,6 +114,15 @@ defmodule Electric.Replication.Eval.Parser do
     @spec apply_to(%__MODULE__{}, [term()]) :: term()
     def apply_to(func, args)
 
+    def apply_to(%__MODULE__{type: :numeric, name: op, map_over_array_in_pos: nil} = func, args)
+        when op in [~s|"+"|, ~s|"-"|, ~s|"*"|, ~s|"@"|] do
+      if Enum.any?(args, &is_struct(&1, Decimal)) do
+        Casting.decimal_arithmetic(op, args)
+      else
+        numeric_arithmetic(func, args)
+      end
+    end
+
     def apply_to(%__MODULE__{map_over_array_in_pos: nil} = func, args),
       do: invoke(func.implementation, args)
 
@@ -139,6 +148,35 @@ defmodule Electric.Replication.Eval.Parser do
 
         array ->
           Electric.Utils.deep_map(array, mapper)
+      end
+    end
+
+    defp numeric_arithmetic(func, args) do
+      case invoke(func.implementation, args) do
+        value when value === -0.0 ->
+          if Enum.any?(args, &(&1 === 0.0 or &1 === 0)), do: 0.0, else: value
+
+        value ->
+          value
+      end
+    end
+
+    # Stored comparisons, including ANY and ALL, carry the Kernel function itself.
+    # A Decimal must compare by value even when the other operand is a number.
+    @numeric_orders %{
+      &Kernel.==/2 => [:eq],
+      &Kernel.!=/2 => [:lt, :gt],
+      &Kernel.</2 => [:lt],
+      &Kernel.<=/2 => [:lt, :eq],
+      &Kernel.>/2 => [:gt],
+      &Kernel.>=/2 => [:gt, :eq]
+    }
+
+    defp invoke(fun, [left, right] = args)
+         when is_function(fun, 2) and (is_struct(left, Decimal) or is_struct(right, Decimal)) do
+      case @numeric_orders do
+        %{^fun => orders} -> Casting.compare_numeric(left, right) in orders
+        _ -> apply(fun, args)
       end
     end
 
@@ -1052,6 +1090,20 @@ defmodule Electric.Replication.Eval.Parser do
     end
   end
 
+  # Numeric text includes the scale of the literal, lost when read as a float.
+  defp node_to_ast(
+         %PgQuery.TypeCast{
+           arg: %PgQuery.Node{node: {:a_const, %{val: {:fval, %{fval: literal}}}}}
+         },
+         %{arg: %Const{type: :numeric} = arg, type_name: :text},
+         _,
+         _
+       ) do
+    {:ok, %{arg | type: :text, value: Casting.numeric_literal_text(literal)}}
+  rescue
+    _ -> {:error, {arg.location, "numeric literal is out of range"}}
+  end
+
   defp node_to_ast(
          %PgQuery.TypeCast{},
          %{arg: arg, type_name: type},
@@ -1118,7 +1170,13 @@ defmodule Electric.Replication.Eval.Parser do
         :IS_LEAST -> "least"
       end
 
-    handle_function_call(func_name, args, location, env)
+    case handle_function_call(func_name, args, location, env) do
+      {:ok, %Func{type: {:array, :json}}} ->
+        {:error, {location, "Cannot order values of type json[]"}}
+
+      result ->
+        result
+    end
   end
 
   # Next block of overloads matches on `A_Expr`, which is any operator call, as well as special syntax calls (e.g. `BETWEEN` or `ANY`).
@@ -1251,6 +1309,9 @@ defmodule Electric.Replication.Eval.Parser do
         {:error,
          {location,
           "left side of `IN (SELECT ...)` has type #{readable(testexpr.type)} but subquery returns #{readable(Map.fetch!(refs, sublink_key))}"}}
+
+      json_array_key?(testexpr.type) ->
+        {:error, {location, "Cannot compare values of type json[]"}}
 
       nondeterministic_sublink?(testexpr, sublink_key, env) ->
         {:error, {location, nondeterministic_error("`IN (SELECT ...)`")}}
@@ -1576,6 +1637,28 @@ defmodule Electric.Replication.Eval.Parser do
       "a row can only be compared with a row of the same length, using =, <>, <, <=, > or >="}}
   end
 
+  # An untyped literal beside an array is an array too, including NULL.
+  # An explicitly typed scalar selects array_append or array_prepend instead.
+  defp find_operator_func(
+         ["||"] = name,
+         [%UnknownConst{}, %{type: {:array, _} = type}] = args,
+         location,
+         env
+       ) do
+    with {:ok, typed} <- cast_unknowns(args, [type, type], env),
+         do: find_operator_func(name, typed, location, env)
+  end
+
+  defp find_operator_func(
+         ["||"] = name,
+         [%{type: {:array, _} = type}, %UnknownConst{}] = args,
+         location,
+         env
+       ) do
+    with {:ok, typed} <- cast_unknowns(args, [type, type], env),
+         do: find_operator_func(name, typed, location, env)
+  end
+
   defp find_operator_func(name, args, location, %Env{} = env) do
     # Operators cannot have arity other than 1 or 2
     arity = if(match?([_, _], args), do: 2, else: 1)
@@ -1661,6 +1744,10 @@ defmodule Electric.Replication.Eval.Parser do
   defp nondeterministic_error(operation),
     do:
       ~s|#{operation} needs a deterministic collation because Postgres compares with the column's collation. To compare bytes, add COLLATE "C" to the column|
+
+  # jsonb[] and bytea[] keys arrive in Postgres output format. json[] has no equality.
+  defp json_array_key?({:row, types}), do: {:array, :json} in types
+  defp json_array_key?(type), do: type == {:array, :json}
 
   defp nondeterministic_sublink?(_testexpr, _sublink_key, %{validate_live?: false}), do: false
 
@@ -2180,6 +2267,10 @@ defmodule Electric.Replication.Eval.Parser do
     end
   end
 
+  defp validate_cast_precision(value, type, loc, %{validate_live?: true})
+       when type in [:float4, {:array, :float4}],
+       do: check_exact_integers(%Const{value: value, location: loc})
+
   defp validate_cast_precision(value, :numeric, loc, env) when is_binary(value),
     do: validate_numeric_precision(value, loc, env)
 
@@ -2208,6 +2299,13 @@ defmodule Electric.Replication.Eval.Parser do
   end
 
   defp validate_cast_precision(_value, _type, _loc, _env), do: :ok
+
+  defp validate_folded_cast(%Func{type: type, implementation: impl}, [arg], %{
+         validate_live?: true
+       })
+       when type in [:float4, {:array, :float4}] do
+    if impl == (&Casting.narrow_float4/1), do: check_exact_integers(arg), else: :ok
+  end
 
   defp validate_folded_cast(
          %Func{type: :numeric, implementation: impl},
@@ -2332,6 +2430,10 @@ defmodule Electric.Replication.Eval.Parser do
        when is_map_key(@element_typed_array_comparisons, name),
        do: {Env.KnownFunctions, Map.fetch!(@element_typed_array_comparisons, name), [type]}
 
+  defp implementation(%{name: name, returns: {:array, :jsonb}})
+       when name in ["greatest", "least"],
+       do: {Env.KnownFunctions, :jsonb_array_extreme, [name]}
+
   defp implementation(concrete), do: concrete.implementation
 
   defp do_maybe_reduce(%Func{} = fun), do: maybe_reduce(fun)
@@ -2341,8 +2443,14 @@ defmodule Electric.Replication.Eval.Parser do
 
   defp do_maybe_reduce(%Array{elements: elements} = array) do
     if Enum.all?(elements, &is_struct(&1, Const)) do
-      {:ok,
-       %Const{type: array.type, value: Enum.map(elements, & &1.value), location: array.location}}
+      values = Enum.map(elements, & &1.value)
+      # A variadic argument is a list of arrays, not another SQL dimension.
+      if not match?({:array, {:array, _}}, array.type) and
+           (PgInterop.Array.get_array_dim(values) || 0) > 6 do
+        {:error, {array.location, "number of array dimensions exceeds the maximum allowed (6)"}}
+      else
+        {:ok, %Const{type: array.type, value: values, location: array.location}}
+      end
     else
       {:ok, array}
     end

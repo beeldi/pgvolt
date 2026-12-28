@@ -1097,15 +1097,21 @@ defmodule Electric.Shapes.ShapeTest do
                 ["id", "w", "x", "y"], ["id", "w", "x", "y"], [:selects_all_columns], :default,
                 :full}
 
-      # Repeated columns in a subquery's SELECT list are refused rather than silently collapsed.
-      for repeated <- [
-            "(y, w) IN (SELECT a, a FROM rel)",
-            "y IN (SELECT a, a FROM rel)",
-            "(y, x, w) IN (SELECT a, z, a FROM rel)"
+      # Each position has a type even when the dependency reads a column only once.
+      for {repeated, columns, types} <- [
+            {"(y, w) IN (SELECT a, a FROM rel)", ["a", "a"], [:text, :text]},
+            {"(y, x, w) IN (SELECT a, z, a FROM rel)", ["a", "z", "a"], [:text, :int4, :text]}
           ] do
-        assert {:error, {:columns, _}} =
+        assert {:ok, %Shape{where: where, shape_dependencies: [dependency]}} =
                  Shape.new("item", inspector: inspector, where: repeated)
+
+        assert dependency.explicitly_selected_columns == columns
+        assert dependency.selected_columns == Enum.uniq(columns)
+        assert where.used_refs[["$sublink", "0"]] == {:array, {:row, types}}
       end
+
+      assert {:error, {:where, _}} =
+               Shape.new("item", inspector: inspector, where: "y IN (SELECT a, a FROM rel)")
     end
   end
 

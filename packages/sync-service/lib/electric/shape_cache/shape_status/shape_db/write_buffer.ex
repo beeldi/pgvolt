@@ -53,6 +53,7 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.WriteBuffer do
   alias Electric.ShapeCache.ShapeStatus.ShapeDb.Connection
   alias Electric.ShapeCache.ShapeStatus.ShapeDb.Query
   alias Electric.Telemetry.OpenTelemetry
+  alias Electric.Telemetry.RequestValues
 
   import Electric, only: [is_stack_id: 1]
 
@@ -714,7 +715,7 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.WriteBuffer do
     Logger.error(
       "ShapeDb.WriteBuffer dead-lettered a write operation after #{@max_flush_attempts} " <>
         "failed flush attempts and dropped it so the queue can drain: " <>
-        "#{inspect(op)} (last error: #{inspect(reason)})"
+        "#{describe_op(op)} (last error: #{inspect(reason)})"
     )
   end
 
@@ -769,10 +770,10 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.WriteBuffer do
         {:error, :lock_contention}
       else
         Logger.error(
-          "WriteBuffer batch write failed: #{Exception.format(:error, e, __STACKTRACE__)}"
+          "WriteBuffer batch write failed: #{RequestValues.format_error(:error, e, __STACKTRACE__)}"
         )
 
-        {:error, Exception.message(e)}
+        {:error, RequestValues.error_message(e)}
       end
   catch
     :exit, {:timeout, {NimblePool, :checkout, _args}} ->
@@ -809,7 +810,7 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.WriteBuffer do
                   :ok = Connection.execute(conn.conn, "RELEASE SAVEPOINT wb_entry")
 
                   Logger.error(
-                    "WriteBuffer isolated entry write failed for #{inspect(op)}: #{Exception.message(e)}"
+                    "WriteBuffer isolated entry write failed for #{describe_op(op)}: #{RequestValues.error_message(e)}"
                   )
 
                   failed_handles =
@@ -817,7 +818,8 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.WriteBuffer do
                       do: MapSet.put(failed_handles, handle),
                       else: failed_handles
 
-                  {committed, [{entry, Exception.message(e)} | failed], deferred, failed_handles}
+                  {committed, [{entry, RequestValues.error_message(e)} | failed], deferred,
+                   failed_handles}
               end
             end
           end)
@@ -835,10 +837,10 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.WriteBuffer do
         {:error, :lock_contention}
       else
         Logger.error(
-          "WriteBuffer isolated batch write failed: #{Exception.format(:error, e, __STACKTRACE__)}"
+          "WriteBuffer isolated batch write failed: #{RequestValues.format_error(:error, e, __STACKTRACE__)}"
         )
 
-        {:error, Exception.message(e)}
+        {:error, RequestValues.error_message(e)}
       end
   catch
     :exit, {:timeout, {NimblePool, :checkout, _args}} ->
@@ -880,4 +882,11 @@ defmodule Electric.ShapeCache.ShapeStatus.ShapeDb.WriteBuffer do
   defp op_handle({:remove, handle}), do: handle
   defp op_handle({:snapshot_complete, handle}), do: handle
   defp op_handle(_op), do: nil
+
+  # An `:add` holds the shape, predicate included.
+  defp describe_op(op) do
+    if RequestValues.enabled?(),
+      do: "#{RequestValues.tag(op)} #{op_handle(op)}",
+      else: inspect(op)
+  end
 end

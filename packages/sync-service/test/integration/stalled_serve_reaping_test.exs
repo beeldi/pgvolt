@@ -191,7 +191,11 @@ defmodule Electric.Integration.StalledServeReapingTest do
   describe "slow but draining client" do
     setup [:with_unique_db, :with_basic_tables, :with_sql_execute]
     setup :with_complete_stack
-    setup :with_electric_client
+
+    @trickle_poll_timeout 30_000
+    setup ctx do
+      with_electric_client(ctx, router_opts: [long_poll_timeout: @trickle_poll_timeout])
+    end
 
     @tag timeout: 60_000
     test "a serve to a client draining at a trickle is never reaped", ctx do
@@ -235,6 +239,8 @@ defmodule Electric.Integration.StalledServeReapingTest do
 
       # Drain slowly for up to ~6x the stall timeout: read a piece, pause. A
       # recv timeout means the (chunk-bounded) response completed under us.
+      assert {:ok, "HTTP/1.1 200"} = :gen_tcp.recv(sock, 12, @trickle_poll_timeout)
+
       deadline = System.monotonic_time(:millisecond) + 6 * @stalled_serve_timeout
       drained = drain_slowly(sock, deadline, 0)
 

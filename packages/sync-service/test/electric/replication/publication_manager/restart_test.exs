@@ -188,17 +188,7 @@ defmodule Electric.Replication.PublicationManager.RestartTest do
         assert {_, filters} = RelationTracker.fetch_current_filters!(stack_id: ctx.stack_id)
         assert MapSet.size(filters) == 0
 
-        revision = System.unique_integer([:positive, :monotonic])
-
-        Configurator.configure_publication(
-          ctx.stack_id,
-          {revision, MapSet.new([{ctx.oid, ctx.relation}])}
-        )
-
-        assert wait_until(fn ->
-                 :sys.get_state(Configurator.name(ctx.stack_id)).checked_filter_revision >=
-                   revision
-               end)
+        check_table(ctx)
       end
 
       assert %{drains: drains} = :sys.get_state(Configurator.name(ctx.stack_id))
@@ -208,6 +198,15 @@ defmodule Electric.Replication.PublicationManager.RestartTest do
 
       release.()
       refute shape_on_disk?(ctx.stack_id, handle)
+
+      # A flush makes the deletion durable. The configurator must still observe
+      # it before the replacement can wait on the writer instead of the removal.
+      check_table(ctx)
+
+      assert wait_until(fn ->
+               pending = RelationTracker.removals_owed(stack_id: ctx.stack_id)
+               not Map.has_key?(pending, handle)
+             end)
 
       shape =
         generate_shape(
@@ -239,7 +238,7 @@ defmodule Electric.Replication.PublicationManager.RestartTest do
     activate_mocks_for_descendant_procs(ShapeCleaner)
 
     Repatch.patch(ShapeStatus, :remove_shape, [mode: :shared], fn
-      stack_id, ^handle ->
+      stack_id, ^handle, timeout ->
         case :atomics.add_get(attempts, 1, 1) do
           1 ->
             :ok = WriteBuffer.remove_shape(stack_id, handle)
@@ -250,14 +249,14 @@ defmodule Electric.Replication.PublicationManager.RestartTest do
           2 ->
             send(parent, {:retrying_cleanup, self()})
             receive(do: (:finish_cleanup -> :ok))
-            Repatch.real(ShapeStatus.remove_shape(stack_id, handle))
+            Repatch.real(ShapeStatus.remove_shape(stack_id, handle, timeout))
 
           _ ->
-            Repatch.real(ShapeStatus.remove_shape(stack_id, handle))
+            Repatch.real(ShapeStatus.remove_shape(stack_id, handle, timeout))
         end
 
-      stack_id, other ->
-        Repatch.real(ShapeStatus.remove_shape(stack_id, other))
+      stack_id, other, timeout ->
+        Repatch.real(ShapeStatus.remove_shape(stack_id, other, timeout))
     end)
 
     Repatch.patch(Consumer, :stop, [mode: :shared], fn stack_id, shape_handle, reason ->
@@ -295,6 +294,19 @@ defmodule Electric.Replication.PublicationManager.RestartTest do
     )
   end
 
+  defp check_table(ctx) do
+    revision = System.unique_integer([:positive, :monotonic])
+
+    Configurator.configure_publication(
+      ctx.stack_id,
+      {revision, MapSet.new([{ctx.oid, ctx.relation}])}
+    )
+
+    assert wait_until(fn ->
+             :sys.get_state(Configurator.name(ctx.stack_id)).checked_filter_revision >= revision
+           end)
+  end
+
   defp pause_removal_writes(ctx, handle) do
     parent = self()
     blocked = :atomics.new(2, [])
@@ -320,11 +332,13 @@ defmodule Electric.Replication.PublicationManager.RestartTest do
         Repatch.real(WriteBuffer.handle_call(message, from, state))
     end)
 
-    Repatch.patch(ShapeStatus, :remove_shape, [mode: :shared], fn stack_id, shape_handle ->
+    Repatch.patch(ShapeStatus, :remove_shape, [mode: :shared], fn stack_id,
+                                                                  shape_handle,
+                                                                  timeout ->
       if shape_handle == handle and :atomics.compare_exchange(blocked, 2, 0, 1) == :ok do
         Repatch.allow(parent, WriteBuffer.name(stack_id))
         :ok = WriteBuffer.pause_flush(stack_id)
-        :ok = Repatch.real(ShapeStatus.remove_shape(stack_id, shape_handle))
+        :ok = Repatch.real(ShapeStatus.remove_shape(stack_id, shape_handle, timeout))
 
         unless ctx.restart_workers? do
           Repatch.allow(parent, Configurator.name(stack_id))
@@ -340,7 +354,7 @@ defmodule Electric.Replication.PublicationManager.RestartTest do
         send(parent, {:removal_queued, handle})
         :ok
       else
-        Repatch.real(ShapeStatus.remove_shape(stack_id, shape_handle))
+        Repatch.real(ShapeStatus.remove_shape(stack_id, shape_handle, timeout))
       end
     end)
 

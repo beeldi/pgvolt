@@ -20,8 +20,8 @@ defmodule Electric.Integration.SubqueryEqualValuesTest do
 
   @moduletag :tmp_dir
   @moduletag with_sql: [
-               ~s|CREATE TABLE divisions (id text PRIMARY KEY, "firmId" int NOT NULL, rate float8, term interval, rates float8[], terms interval[], label char(5), labels char(5)[], meta jsonb, metas jsonb[])|,
-               ~s|CREATE TABLE employees (id text PRIMARY KEY, "firmId" int NOT NULL, "divisionRate" float8, "divisionTerm" interval, "divisionRates" float8[], "divisionTerms" interval[], "divisionCode" char(3), "divisionCodes" char(3)[], "divisionMeta" jsonb, "divisionMetas" jsonb[])|
+               ~s|CREATE TABLE divisions (id text PRIMARY KEY, "firmId" int NOT NULL, rate float8, term interval, rates float8[], terms interval[], label char(5), labels char(5)[], meta jsonb, metas jsonb[], payloads bytea[])|,
+               ~s|CREATE TABLE employees (id text PRIMARY KEY, "firmId" int NOT NULL, "divisionRate" float8, "divisionTerm" interval, "divisionRates" float8[], "divisionTerms" interval[], "divisionCode" char(3), "divisionCodes" char(3)[], "divisionMeta" jsonb, "divisionMetas" jsonb[], payloads bytea[])|
              ]
 
   setup [:with_unique_db, :with_sql_execute, :with_complete_stack, :with_electric_client]
@@ -41,6 +41,7 @@ defmodule Electric.Integration.SubqueryEqualValuesTest do
      [~s|{"codes": [2.00], "rate": 1}|, ~s|{"rate": 1.00, "codes": [2.0]}|]},
     {"jsonb at scale 34", "divisionMeta", "meta", ~s|{"rate": 1.#{String.duplicate("0", 34)}}|,
      [~s|{"rate": 1}|, ~s|{"rate": 1.0}|]},
+    {"bytea[]", "payloads", "payloads", ~S|{"\\x61"}|, ["{a}", ~S|{"\\141"}|]},
     {"jsonb[]", "divisionMetas", "metas", ~S|{"{\"rate\": 1.0}","2"}|,
      [~S|{"{\"rate\": 1}","2.0"}|, ~S|{"{\"rate\": 1.00}","2.00"}|]}
   ]

@@ -8,14 +8,14 @@ import {
   upToDateResponse,
 } from './support/mock-fetch-harness'
 
-function visibilityAdapter() {
+function visibilityAdapter(initial: RuntimeVisibilityState = `visible`) {
   let notify: ((state: RuntimeVisibilityState) => void) | undefined
   const unsubscribe = vi.fn()
   return {
     unsubscribe,
     change: (state: RuntimeVisibilityState) => notify?.(state),
     adapter: {
-      getCurrentState: () => `visible` as const,
+      getCurrentState: () => initial,
       subscribe: (callback: (state: RuntimeVisibilityState) => void) => {
         notify = callback
         return unsubscribe
@@ -37,7 +37,11 @@ describe(`visibility listener of a ShapeStream`, () => {
 
   function streamWith(
     harness: MockFetchHarness,
-    options: { subscribe?: boolean; signal?: AbortSignal },
+    options: {
+      subscribe?: boolean
+      signal?: AbortSignal
+      onError?: () => Promise<void>
+    },
     visibility: ReturnType<typeof visibilityAdapter>
   ) {
     return new ShapeStream({
@@ -87,6 +91,41 @@ describe(`visibility listener of a ShapeStream`, () => {
 
     await vi.waitFor(() => expect(visibility.unsubscribe).toHaveBeenCalled())
   })
+
+  it(`detaches on abort while hidden with no request running`, async () => {
+    const visibility = visibilityAdapter(`hidden`)
+    const harness = new MockFetchHarness()
+    const stream = streamWith(harness, { signal: aborter.signal }, visibility)
+    stream.subscribe(() => {})
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(stream.isPaused()).toBe(true)
+    expect(harness.requests).toHaveLength(0)
+    aborter.abort()
+    expect(visibility.unsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it.each([`handler`, `subscriber`])(
+    `detaches when an error %s throws`,
+    async (source) => {
+      const visibility = visibilityAdapter()
+      const harness = new MockFetchHarness().enqueue(errorResponse(400))
+      const fail = () => {
+        throw new Error(`callback failed`)
+      }
+      const stream = streamWith(
+        harness,
+        {
+          signal: aborter.signal,
+          onError: source === `handler` ? async () => fail() : undefined,
+        },
+        visibility
+      )
+      stream.subscribe(() => {}, fail)
+      await vi.waitFor(() =>
+        expect(visibility.unsubscribe).toHaveBeenCalledOnce()
+      )
+    }
+  )
 
   it(`is kept while a live stream is paused by a hidden page, and resumes it`, async () => {
     const visibility = visibilityAdapter()

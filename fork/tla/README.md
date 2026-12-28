@@ -34,7 +34,9 @@ every ordering. It samples, so its controls must fail under the same line too.
 A change to a modelled lifecycle starts from its folder: rerun the configs on the old code, update the model and
 its README with the change. The regression tests, not the model, prove each bug.
 
-| folder               | lifecycle                                                              |
-| -------------------- | ---------------------------------------------------------------------- |
-| `replication-flush/` | replication acknowledgement, collector restarts and the flush boundary |
-| `subquery-moves/`    | dependency views, move-query snapshots and the shape log               |
+| folder               | lifecycle                                                                 |
+| -------------------- | ------------------------------------------------------------------------- |
+| `relation-columns/`  | the columns a relation is compared with, across failed reads and restarts |
+| `replication-flush/` | replication acknowledgement, collector restarts and the flush boundary    |
+| `shape-delivery/`    | a commit's delivery to consumers that suspend, exit or are removed        |
+| `subquery-moves/`    | dependency views, move-query snapshots and the shape log                  |

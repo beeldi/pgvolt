@@ -328,9 +328,20 @@ export function createFetchWithBackoff(
           return result
         }
 
-        const err = await FetchError.fromResponse(result, url.toString())
-
-        throw err
+        // The watchdog cannot see the headers or body until fromResponse
+        // finishes reading them. Give each chunk a fresh inactivity window.
+        const signal = options?.signal
+        const watcher = signal && retryWaitWatchers.get(signal)
+        watcher?.resume()
+        const response =
+          watcher && signal && !result.bodyUsed
+            ? observeResponseBodyChunks(
+                result,
+                () => retryWaitWatchers.get(signal)?.resume(),
+                signal
+              )
+            : result
+        throw await FetchError.fromResponse(response, url.toString())
       } catch (e) {
         onFailedAttempt?.(options?.signal ?? undefined)
         if (options?.signal?.aborted) {

@@ -1,6 +1,7 @@
 defmodule Electric.Shapes.ConsumerRegistryTest do
   use ExUnit.Case, async: true
 
+  alias Electric.ShapeCache.ShapeCleaner
   alias Electric.Shapes.ConsumerRegistry
 
   import Support.ComponentSetup
@@ -174,6 +175,88 @@ defmodule Electric.Shapes.ConsumerRegistryTest do
       assert_receive {:broadcast, "handle-1", {:txn, %{lsn: 1}}}
       assert_receive {:broadcast, "handle-2", {:txn, %{lsn: 1}}}
       assert_receive {:broadcast, "handle-3", {:txn, %{lsn: 1}}}
+    end
+
+    # Every consumer is looked up before the first is monitored, and starting one takes a while.
+    test "redelivers to a consumer that suspended between its lookup and its monitor", ctx do
+      %{stack_id: stack_id} = ctx
+      parent = self()
+
+      suspending =
+        start_supervised!(
+          {TestSubscriber, {stack_id, "handle-1", fn _msg, state -> {:reply, :ok, state} end}},
+          restart: :temporary
+        )
+
+      Repatch.patch(
+        Electric.ShapeCache,
+        :start_consumer_for_handle,
+        [force: true],
+        fn handle, ^stack_id, _opts ->
+          if handle == "handle-2" do
+            ConsumerRegistry.remove_consumer("handle-1", stack_id)
+            GenServer.stop(suspending, ShapeCleaner.consumer_suspend_reason())
+          end
+
+          TestSubscriber.start_link(stack_id, handle, fn message, state ->
+            send(parent, {:broadcast, handle, message})
+            {:reply, :ok, state}
+          end)
+        end
+      )
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {undeliverable, %{"handle-1" => _, "handle-2" => _}} =
+                   ConsumerRegistry.publish(
+                     %{"handle-1" => {:txn, %{lsn: 1}}, "handle-2" => {:txn, %{lsn: 1}}},
+                     ctx.registry_state
+                   )
+
+          assert undeliverable == %{}
+        end)
+
+      refute log =~ "crashed or missing"
+      assert_receive {:broadcast, "handle-1", {:txn, %{lsn: 1}}}
+      assert_receive {:broadcast, "handle-2", {:txn, %{lsn: 1}}}
+    end
+
+    test "retries on the consumer already started in place of the one that suspended", ctx do
+      %{stack_id: stack_id} = ctx
+      parent = self()
+
+      suspend_and_start_the_next = fn _message, state ->
+        ConsumerRegistry.remove_consumer("handle-1", stack_id)
+
+        {:ok, next} =
+          GenServer.start(
+            TestSubscriber,
+            fn message, state ->
+              send(parent, {:broadcast, "handle-1", message})
+              {:reply, :ok, state}
+            end,
+            name: ConsumerRegistry.name(stack_id, "handle-1")
+          )
+
+        send(parent, {:next, next})
+        {:stop, ShapeCleaner.consumer_suspend_reason(), state}
+      end
+
+      start_supervised!(
+        {TestSubscriber, {stack_id, "handle-1", suspend_and_start_the_next}},
+        restart: :temporary
+      )
+
+      {undeliverable, delivered} =
+        ConsumerRegistry.publish(%{"handle-1" => {:txn, %{lsn: 1}}}, ctx.registry_state)
+
+      assert_receive {:next, next}
+      on_exit(fn -> Process.exit(next, :kill) end)
+
+      assert {undeliverable, delivered} == {%{}, %{"handle-1" => next}}
+      assert ConsumerRegistry.whereis(stack_id, "handle-1") == next
+      assert_receive {:broadcast, "handle-1", {:txn, %{lsn: 1}}}
+      refute_received {:start_consumer, "handle-1"}
     end
   end
 

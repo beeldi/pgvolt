@@ -8,6 +8,8 @@ defmodule Electric.Plug.SubsetTelemetryTest do
   import Support.DbStructureSetup
 
   alias Electric.Plug.Router
+  alias Electric.ShapeCache.ShapeStatus
+  alias Electric.Shapes.Consumer
   alias Electric.Shapes.Consumer.State
   alias Electric.Shapes.Shape
   alias Electric.Telemetry.OpenTelemetry
@@ -193,6 +195,36 @@ defmodule Electric.Plug.SubsetTelemetryTest do
   end
 
   @tag :request_value_redaction
+  test "a failed move-in query keeps request values out of the logs", ctx do
+    error = %Postgrex.Error{message: "database error quoting event-marker"}
+    stacktrace = [{Postgrex, :query!, ["SELECT event-marker"], [file: ~c"postgrex.ex", line: 1]}]
+
+    {handle, reason, logged} = crash_consumer(ctx, {:query_move_in_error, error, stacktrace})
+
+    assert reason ==
+             {Postgrex.Error, [{Postgrex, :query!, 1, [file: ~c"postgrex.ex", line: 1]}]}
+
+    assert logged =~ "Error querying move in for #{handle}: Elixir.Postgrex.Error"
+  end
+
+  @tag :request_value_redaction
+  test "a consumer that exits with another process keeps request values out of the logs", ctx do
+    error = %Postgrex.Error{message: "database error quoting event-marker"}
+
+    {_handle, reason, logged} = crash_consumer(ctx, {:EXIT, self(), {error, []}})
+
+    assert reason == {Postgrex.Error, []}
+    assert logged =~ "Caught EXIT: {Postgrex.Error, []}"
+  end
+
+  @tag :request_value_redaction
+  test "a consumer that crashes keeps the arguments of its stack frames out of the logs", ctx do
+    {_handle, reason, _logged} = crash_consumer(ctx, {:pg_snapshot_known, "event-marker"})
+
+    assert {:function_clause, [{_module, :handle_event, 2, _location} | _]} = reason
+  end
+
+  @tag :request_value_redaction
   test "snapshot and consumer telemetry summarize the shape predicate" do
     Application.put_env(:electric, :telemetry_redact_request_values?, true)
     on_exit(fn -> Application.delete_env(:electric, :telemetry_redact_request_values?) end)
@@ -285,6 +317,11 @@ defmodule Electric.Plug.SubsetTelemetryTest do
     for {method, query, body, prefix, params_key} <- [
           {"POST", base_query, subset, "http.body_param.subset.", "params"},
           {"POST", base_query, %{"subset" => subset}, "http.body_param.subset.", "params"},
+          {"POST", base_query,
+           subset
+           |> Map.take(~w(limit offset))
+           |> Map.put("subset", Map.drop(subset, ~w(limit offset))), "http.body_param.subset.",
+           "params"},
           {"GET",
            base_query <>
              "&" <>
@@ -338,6 +375,74 @@ defmodule Electric.Plug.SubsetTelemetryTest do
       refute inspect(attrs) =~ "subset-marker"
       refute inspect(attrs) =~ "query-credential"
       refute inspect(attrs) =~ "value DESC"
+    end
+  end
+
+  defp crash_consumer(ctx, message) do
+    Application.put_env(:electric, :telemetry_redact_request_values?, true)
+    on_exit(fn -> Application.delete_env(:electric, :telemetry_redact_request_values?) end)
+
+    query =
+      URI.encode_query(%{
+        "table" => "items",
+        "offset" => "-1",
+        "where" => "value != 'predicate-marker' AND value != $1",
+        "params[1]" => "param-marker"
+      })
+
+    response = Router.call(conn("GET", "/v1/shape?" <> query), ctx.opts)
+    assert [handle] = Plug.Conn.get_resp_header(response, "electric-handle")
+
+    consumer = Consumer.whereis(ctx.stack_id, handle)
+    ref = Process.monitor(consumer)
+
+    {reason, events} =
+      capture_log_events(fn ->
+        send(consumer, message)
+        assert_receive {:DOWN, ^ref, :process, ^consumer, reason}
+        :ok = wait_until_shape_removed(ctx.stack_id, handle)
+        reason
+      end)
+
+    logged = inspect(events, limit: :infinity, printable_limit: :infinity)
+
+    assert logged =~ "terminating"
+    assert logged =~ "due to abnormal shutdown"
+    refute logged =~ "marker"
+
+    {handle, reason, logged}
+  end
+
+  # Whole events, as a logger handler such as Sentry's receives them, not only their text.
+  defp capture_log_events(fun) do
+    id = :"log_events_#{System.unique_integer([:positive])}"
+    :ok = :logger.add_handler(id, __MODULE__, %{level: :notice, config: %{pid: self()}})
+
+    result =
+      try do
+        fun.()
+      after
+        :logger.remove_handler(id)
+      end
+
+    {result, drain_log_events([])}
+  end
+
+  def log(event, %{config: %{pid: pid}}), do: send(pid, {:log_event, event})
+
+  defp drain_log_events(events) do
+    receive do
+      {:log_event, event} -> drain_log_events([event | events])
+    after
+      0 -> Enum.reverse(events)
+    end
+  end
+
+  defp wait_until_shape_removed(stack_id, handle, attempts \\ 500) do
+    cond do
+      not ShapeStatus.has_shape_handle?(stack_id, handle) -> :ok
+      attempts == 0 -> {:error, :still_present}
+      true -> Process.sleep(10) && wait_until_shape_removed(stack_id, handle, attempts - 1)
     end
   end
 end

@@ -21,10 +21,6 @@ if Code.ensure_loaded?(Ecto) do
       {"", :lists.reverse(acc)}
     end
 
-    defp decode_array(<<"{}", rest::bitstring>>, acc, state) do
-      decode_array(rest, [[] | acc], state)
-    end
-
     defp decode_array(<<"{", rest::bitstring>>, acc, state) do
       {rest, array} = decode_array(rest, [], enter_dimension(state))
       decode_array(rest, [array | acc], state)

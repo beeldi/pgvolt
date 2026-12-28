@@ -231,7 +231,7 @@ defmodule Electric.Plug.ServeShapePlugTest do
              }
     end
 
-    @tag long_poll_timeout: 100
+    @tag long_poll_timeout: 1_000
     test "tells the client to refetch when offset is out of bounds after a timeout", ctx do
       out_of_bounds_offset = LogOffset.increment(@test_offset)
 
@@ -2416,8 +2416,10 @@ defmodule Electric.Plug.ServeShapePlugTest do
 
         assert conn.status == 200
 
+        stack_id = ctx.stack_id
+
         assert_receive {:serve_shape_telemetry, [:electric, :plug, :serve_shape], measurements,
-                        metadata},
+                        %{stack_id: ^stack_id} = metadata},
                        @receive_timeout
 
         # Request was fully drained before telemetry fired — bytes must reflect
@@ -2454,8 +2456,10 @@ defmodule Electric.Plug.ServeShapePlugTest do
       try do
         call_plug_expecting_crash(ctx)
 
+        stack_id = ctx.stack_id
+
         assert_receive {:serve_shape_telemetry, [:electric, :plug, :serve_shape], measurements,
-                        metadata},
+                        %{stack_id: ^stack_id} = metadata},
                        @receive_timeout
 
         # Error path: handle_errors sends 500, try body returns the sent conn,

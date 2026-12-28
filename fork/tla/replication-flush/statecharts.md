@@ -64,7 +64,7 @@ stateDiagram-v2
     direction TB
     classDef mayBreak fill:#fde2e2,stroke:#c0392b,stroke-width:2px
     state "Running: receives, appends, commits" as Running
-    state "Crashed mid-delivery: invalidated at publish" as Crashed
+    state "Crashed mid-delivery: invalidated at publish, flush pinned" as Crashed
     state "Exited as for a teardown (shutdown, killed, noproc): kept, flush pinned" as Held
     state "Removed: stopped, unregistered, pins dropped" as Removed
     state "Restored from storage by the restart" as Restored

@@ -194,15 +194,6 @@ export class ParserArrayShapeError extends Error {
   }
 }
 
-export class ParserArrayBoundsError extends Error {
-  constructor(literal: string) {
-    super(
-      `Postgres array literal "${literal}" has an explicit lower bound, which cannot be represented as a zero-indexed array`
-    )
-    this.name = `ParserArrayBoundsError`
-  }
-}
-
 export class ParserArrayDepthError extends Error {
   constructor(maxDimensions: number) {
     super(

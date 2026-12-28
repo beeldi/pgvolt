@@ -4,6 +4,8 @@ if Electric.telemetry_enabled?() and Code.ensure_loaded?(Sentry.LoggerHandler) d
     # test avoid name collisions but not the add/remove race across processes.
     use ExUnit.Case, async: false
 
+    alias Electric.Shapes.Api
+    alias Electric.Shapes.Api.Response
     alias Electric.Telemetry.Sentry, as: ElectricSentry
 
     setup do
@@ -30,9 +32,16 @@ if Electric.telemetry_enabled?() and Code.ensure_loaded?(Sentry.LoggerHandler) d
           "x-original-url",
           "http://www.example.com/?where=forwarded-marker"
         )
+        |> Plug.Conn.put_req_header("x-envoy-original-path", "/?where=forwarded-marker")
+        |> Plug.Conn.put_req_header("user-agent", "curl")
 
       Electric.Plug.Router.call(conn, Electric.Plug.Router.init(stack_id: "test-stack"))
       context = Sentry.Context.get_all().request
+
+      event = Sentry.Event.create_event(message: "boom")
+      scrubbed = ElectricSentry.scrub_request_credentials(event)
+      assert %{"user-agent" => "curl"} = scrubbed.request.headers
+      refute inspect(scrubbed, limit: :infinity) =~ "marker"
 
       assert %{
                url: "http://www.example.com/",
@@ -63,7 +72,12 @@ if Electric.telemetry_enabled?() and Code.ensure_loaded?(Sentry.LoggerHandler) d
           method: "POST",
           url: "http://www.example.com/?where=query-marker",
           query_string: "where=query-marker",
-          data: %{"where" => "body-marker"}
+          data: %{"where" => "body-marker"},
+          headers: %{
+            "Accept" => "*/*",
+            "content-location" => "/?where=query-marker",
+            "referer" => "/?where=query-marker"
+          }
         },
         original_exception: exception,
         exception: [
@@ -73,6 +87,7 @@ if Electric.telemetry_enabled?() and Code.ensure_loaded?(Sentry.LoggerHandler) d
 
       scrubbed = ElectricSentry.scrub_request_credentials(event)
       assert [%{type: "Postgrex.Error", value: "Postgrex.Error"}] = scrubbed.exception
+      assert scrubbed.request.headers == %{"Accept" => "*/*"}
       assert %{url: "http://www.example.com/", query_string: nil, data: nil} = scrubbed.request
       refute inspect(scrubbed) =~ "body-marker"
       refute inspect(scrubbed) =~ "query-marker"
@@ -104,6 +119,10 @@ if Electric.telemetry_enabled?() and Code.ensure_loaded?(Sentry.LoggerHandler) d
           "x-original-url",
           "http://www.example.com/v1/shape?table=items&secret=forwarded-credential"
         )
+        |> Plug.Conn.put_req_header(
+          "x-envoy-original-path",
+          "/v1/shape?table=items&secret=forwarded-credential"
+        )
 
       Electric.Plug.Router.call(conn, Electric.Plug.Router.init(stack_id: "test-stack"))
       context = Sentry.Context.get_all().request
@@ -113,7 +132,8 @@ if Electric.telemetry_enabled?() and Code.ensure_loaded?(Sentry.LoggerHandler) d
                query_string: "table=items&api_secret=[REDACTED]&secret=[REDACTED]",
                headers: %{
                  "x-original-url" =>
-                   "http://www.example.com/v1/shape?table=items&secret=[REDACTED]"
+                   "http://www.example.com/v1/shape?table=items&secret=[REDACTED]",
+                 "x-envoy-original-path" => "/v1/shape?table=items&secret=[REDACTED]"
                }
              } = context
 
@@ -169,6 +189,62 @@ if Electric.telemetry_enabled?() and Code.ensure_loaded?(Sentry.LoggerHandler) d
         {:ok, handler} = :logger.get_handler_config(default_id)
         assert handler.module == Sentry.LoggerHandler
       end
+    end
+
+    defmodule FailingAdapter do
+      defdelegate send_chunked(state, status, headers), to: Plug.Adapters.Test.Conn
+      defdelegate get_http_protocol(state), to: Plug.Adapters.Test.Conn
+      def chunk(_state, _data), do: {:error, :econnreset}
+    end
+
+    @tag :request_value_redaction
+    test "a streaming write error keeps its operation and type in the redacted event",
+         %{handler_id: id} do
+      Application.put_env(:electric, :telemetry_redact_request_values?, true)
+      test_pid = self()
+      before_send = Sentry.Config.before_send()
+      test_mode? = Sentry.Config.test_mode?()
+
+      # Without a DSN, Sentry only builds events in test mode. This callback then drops them.
+      Sentry.put_config(:test_mode, true)
+
+      Sentry.put_config(:before_send, fn event ->
+        send(test_pid, {:event, ElectricSentry.scrub_request_credentials(event)})
+        nil
+      end)
+
+      on_exit(fn ->
+        Application.delete_env(:electric, :telemetry_redact_request_values?)
+        Sentry.put_config(:test_mode, test_mode?)
+        Sentry.put_config(:before_send, before_send)
+      end)
+
+      :ok = ElectricSentry.add_logger_handler(id)
+
+      conn = Plug.Test.conn(:get, "/v1/shape?where=query-marker")
+      ElectricSentry.put_request_context(conn, [])
+      {_, state} = conn.adapter
+
+      response = %Response{
+        api: %Api{stack_id: "test-stack"},
+        chunked: true,
+        finalized?: true,
+        body: ["chunk"]
+      }
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          Response.send(%{conn | adapter: {FailingAdapter, state}}, response)
+        end)
+
+      assert log =~ "Error while streaming response: econnreset"
+      assert_receive {:event, event}
+      assert event.message.formatted == "Request error"
+
+      assert event.extra.logger_metadata == %{
+               operation: :stream_response,
+               error_type: :econnreset
+             }
     end
 
     describe "scrub_request_credentials/1" do

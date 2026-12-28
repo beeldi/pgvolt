@@ -3,6 +3,7 @@ defmodule Electric.Replication.Eval.Env.KnownFunctions do
 
   alias PgInterop.Interval
   alias Electric.Replication.PostgresInterop.Casting
+  alias Electric.Replication.PostgresInterop.FloatText
   alias Electric.Replication.Eval.Env.BasicTypes
   alias Electric.Shapes.Filter.Indexes.IndexValue
   alias PgInterop.Array, as: PgArray
@@ -12,14 +13,20 @@ defmodule Electric.Replication.Eval.Env.KnownFunctions do
   def greatest(values), do: pick_extreme(values, :greatest)
   def least(values), do: pick_extreme(values, :least)
 
-  defp pick_extreme(values, direction) do
+  def jsonb_array_extreme(values, name) do
+    pick_extreme(values, if(name == "greatest", do: :greatest, else: :least), fn a, b ->
+      PgArray.compare(a, b, &PgInterop.Jsonb.compare/2)
+    end)
+  end
+
+  defp pick_extreme(values, direction, comparator \\ &compare/2) do
     case Enum.reject(values, &is_nil/1) do
       [] ->
         nil
 
       [head | tail] ->
         Enum.reduce(tail, head, fn value, acc ->
-          case compare(value, acc) do
+          case comparator.(value, acc) do
             :gt when direction == :greatest -> value
             :lt when direction == :least -> value
             _ -> acc
@@ -31,6 +38,9 @@ defmodule Electric.Replication.Eval.Env.KnownFunctions do
   defp compare(%Date{} = left, %Date{} = right), do: Date.compare(left, right)
   defp compare(%Time{} = left, %Time{} = right), do: Time.compare(left, right)
 
+  defp compare(left, right) when is_struct(left, Decimal) or is_struct(right, Decimal),
+    do: Casting.compare_numeric(left, right)
+
   defp compare(%NaiveDateTime{} = left, %NaiveDateTime{} = right),
     do: NaiveDateTime.compare(left, right)
 
@@ -38,7 +48,8 @@ defmodule Electric.Replication.Eval.Env.KnownFunctions do
   defp compare(%Interval{} = left, %Interval{} = right), do: Interval.compare(left, right)
 
   defp compare(left, right)
-       when is_struct(left, PgArray.Bounded) or is_struct(right, PgArray.Bounded),
+       when is_list(left) or is_list(right) or is_struct(left, PgArray.Bounded) or
+              is_struct(right, PgArray.Bounded),
        do: PgArray.compare(left, right, &compare/2)
 
   defp compare(left, right) do
@@ -96,8 +107,8 @@ defmodule Electric.Replication.Eval.Env.KnownFunctions do
   defpostgres("int2out(int2) -> text", delegate: &Integer.to_string/1)
   defpostgres("int4out(int4) -> text", delegate: &Integer.to_string/1)
   defpostgres("int8out(int8) -> text", delegate: &Integer.to_string/1)
-  defpostgres("float4out(float4) -> text", delegate: &Float.to_string/1)
-  defpostgres("float8out(float8) -> text", delegate: &Float.to_string/1)
+  defpostgres("float4out(float4) -> text", delegate: &FloatText.float4/1)
+  defpostgres("float8out(float8) -> text", delegate: &FloatText.float8/1)
   defpostgres("numericout(numeric) -> text", delegate: &Float.to_string/1)
   defpostgres("dateout(date) -> text", delegate: &Date.to_iso8601/1)
   defpostgres("timeout(time) -> text", delegate: &Time.to_iso8601/1)

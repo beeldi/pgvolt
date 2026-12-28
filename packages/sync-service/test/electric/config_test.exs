@@ -834,6 +834,46 @@ defmodule Electric.ConfigTest do
     end
   end
 
+  describe "parse_postgresql_uri/1 channel_binding" do
+    @url_keys [:hostname, :port, :database, :username, :password]
+
+    test "reads libpq's values into options a stack accepts, without a warning" do
+      for {value, mode} <- [{"disable", :disable}, {"prefer", :prefer}, {"require", :require}] do
+        uri = "postgres://user:pass@localhost/db?sslmode=require&channel_binding=#{value}"
+
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            assert {:ok, opts} = Electric.Config.parse_postgresql_uri(uri)
+            assert [sslmode: :require, channel_binding: ^mode] = Keyword.drop(opts, @url_keys)
+            assert {:ok, _} = NimbleOptions.validate(opts, Electric.connection_opts_schema())
+          end)
+
+        refute log =~ "Ignoring unsupported options"
+      end
+    end
+
+    test "leaves the option out when the URL does" do
+      uri = "postgres://user@localhost/db?sslmode=require"
+      assert {:ok, opts} = Electric.Config.parse_postgresql_uri(uri)
+      refute Keyword.has_key?(opts, :channel_binding)
+    end
+
+    test "keeps the option for a Unix socket, over which `require` cannot be met" do
+      uri = "postgres://user@/db?host=/tmp/sockets&sslmode=disable&channel_binding=require"
+      assert {:ok, opts} = Electric.Config.parse_postgresql_uri(uri)
+      assert [channel_binding: :require] = Keyword.drop(opts, @url_keys)
+    end
+
+    test "rejects an unknown value, with and without a host" do
+      for authority <- ["localhost/db?", "/db?host=/tmp/sockets&"], value <- ["", "off"] do
+        uri = "postgres://user@#{authority}channel_binding=#{value}"
+
+        assert Electric.Config.parse_postgresql_uri(uri) ==
+                 {:error, "invalid \"channel_binding\" value: #{inspect(value)}"}
+      end
+    end
+  end
+
   defmodule RaisingPlug do
     @behaviour Plug
     def init(opts), do: opts

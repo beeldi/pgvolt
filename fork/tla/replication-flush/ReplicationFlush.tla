@@ -190,7 +190,7 @@ PublishProof ==
 
 \* replication/shape_log_collector.ex finalize_completed_gathers/1, then
 \* shape_log_collector/flush_tracker.ex handle_txn_fragment/4 pins the commit on each shape
-\* it reached that has not reported a flush past it.
+\* it reached that has not reported a flush past it, the ones that did not get it included.
 FinishGather ==
     LET f == collector.done + 1 IN
     /\ collector.up /\ f <= collector.routed /\ Gathered(f) /\ ~CrashedHeld(f)
@@ -198,7 +198,7 @@ FinishGather ==
     /\ collector' = [collector EXCEPT !.done = f]
     /\ shape' = [s \in Shapes |->
          IF Commit(f) /\ shape[s].registered /\ Participates(s, f)
-             /\ shape[s].writer # "crashed" /\ shape[s].reported < f
+             /\ shape[s].reported < f
          THEN [shape[s] EXCEPT !.pins = @ \cup {f}]
          ELSE shape[s]]
     /\ UNCHANGED <<client, journal, slot, proof, failed>>

@@ -65,7 +65,6 @@ defmodule Electric.Replication.ShapeLogCollector.AffectedColumns do
   # What the rows and keys of a shape depend on beside the type of a column. A type modifier or a
   # NOT NULL alone does not start a shape over.
   @compared_fields [
-    :pk_position,
     :generated_from,
     :deterministic_collation,
     :collation_byte_order
@@ -73,7 +72,7 @@ defmodule Electric.Replication.ShapeLogCollector.AffectedColumns do
 
   @doc """
   The names of the columns that differ between two readings of a table by the inspector, or that
-  only one of them has.
+  only one of them has, and of every column of the key if it is not the same.
 
   They differ by type, place in the primary key, collation or the columns they are generated from.
   A relation message carries the type only.
@@ -94,7 +93,16 @@ defmodule Electric.Replication.ShapeLogCollector.AffectedColumns do
           redefined?(known[name], column),
           do: name
 
-    Enum.uniq(retyped ++ redefined)
+    Enum.uniq(retyped ++ redefined ++ rekeyed(known_columns, columns))
+  end
+
+  # A row goes by its whole key, so a column that joins or leaves the key renames the rows of every
+  # shape on the table, also of those that do not read that column.
+  defp rekeyed(known_columns, columns) do
+    known_key = Inspector.get_pk_cols(known_columns)
+    key = Inspector.get_pk_cols(columns)
+
+    if known_key == key, do: [], else: known_key ++ key
   end
 
   # A cache written before the inspector read a field has no value to compare for it.

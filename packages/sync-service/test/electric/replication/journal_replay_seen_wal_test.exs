@@ -26,7 +26,7 @@ defmodule Electric.Replication.JournalReplaySeenWalTest do
 
   @moduletag :tmp_dir
 
-  @assert_receive_db_timeout 2000
+  @assert_receive_db_timeout ExUnit.configuration()[:assert_receive_timeout]
   @shape_handle "journal-replay-shape"
   @replay_txn_count 6
 

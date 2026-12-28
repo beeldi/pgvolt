@@ -30,6 +30,7 @@ defmodule Electric.Shapes.Consumer do
   alias Electric.Shapes.Shape
   alias Electric.SnapshotError
   alias Electric.Telemetry.OpenTelemetry
+  alias Electric.Telemetry.RequestValues
   alias Electric.Utils
 
   require Logger
@@ -496,7 +497,7 @@ defmodule Electric.Shapes.Consumer do
 
   def handle_info({:query_move_in_error, error, stacktrace}, state) do
     Logger.error(
-      "Error querying move in for #{state.shape_handle}: #{Exception.format(:error, error, stacktrace)}"
+      "Error querying move in for #{state.shape_handle}: #{RequestValues.format_error(:error, error, stacktrace)}"
     )
 
     reraise(error, stacktrace)
@@ -548,7 +549,7 @@ defmodule Electric.Shapes.Consumer do
   # otherwise we respect the OTP exit protocol. Since nothing is linked to the consumer
   # we shouldn't see this...
   def handle_info({:EXIT, _pid, reason}, state) do
-    Logger.error("Caught EXIT: #{inspect(reason)}")
+    Logger.error("Caught EXIT: #{inspect(RequestValues.exit_reason(reason))}")
     {:stop, reason, state}
   end
 
@@ -627,10 +628,23 @@ defmodule Electric.Shapes.Consumer do
   defp deferring_flush_notifications?(%State{event_handler: event_handler}),
     do: is_struct(event_handler, EventHandler.Subqueries.Buffering)
 
+  # OTP reports a crash with the last message and the whole state, which holds the parsed predicate.
+  @impl GenServer
+  def format_status(status) do
+    if RequestValues.enabled?(), do: Map.new(status, &redact_status/1), else: status
+  end
+
+  defp redact_status({:state, state}),
+    do: {:state, Map.take(state, [:stack_id, :shape_handle, :latest_offset])}
+
+  defp redact_status({:message, message}), do: {:message, RequestValues.tag(message)}
+  defp redact_status({:reason, reason}), do: {:reason, RequestValues.exit_reason(reason)}
+  defp redact_status({:log, _events}), do: {:log, []}
+
   @impl GenServer
   def terminate(reason, state) do
     Logger.debug(fn ->
-      case reason do
+      case RequestValues.exit_reason(reason) do
         {error, stacktrace} when is_tuple(error) and is_list(stacktrace) ->
           "Shapes.Consumer terminating with reason: #{Exception.format(:error, error, stacktrace)}"
 
@@ -647,6 +661,11 @@ defmodule Electric.Shapes.Consumer do
     ShapeCleaner.handle_writer_termination(state.stack_id, state.shape_handle, reason)
 
     State.reply_to_snapshot_waiters(state, {:error, "Shape terminated before snapshot was ready"})
+
+    # OTP logs the crash with the arguments of its stack frames, and passes them to the monitors,
+    # unless this callback exits with a reason of its own.
+    redacted_reason = RequestValues.exit_reason(reason)
+    if redacted_reason != reason, do: exit(redacted_reason)
   end
 
   # Any relation that gets let through by the `ShapeLogCollector` (as coupled with `Shapes.Dispatcher`)

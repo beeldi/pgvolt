@@ -81,12 +81,13 @@ defmodule Electric.Plug.RouterSlotPurgeTest do
 
     SlotIncarnation.settle(kv, stack_id, prepared, :created)
 
-    # The waiting instance reads the shared record once a second. A shape request waits for the
-    # stack up to its readiness timeout before it answers 503.
+    check_purge(stack_id)
+
     assert Support.TestUtils.wait_until(fn ->
              StatusMonitor.service_status(stack_id) == :starting
            end)
 
+    opts = Router.init(build_router_opts(ctx, stack_ready_timeout: 0))
     assert %{status: 503} = response = Router.call(conn("GET", @snapshot_path), opts)
     assert [retry_after] = Plug.Conn.get_resp_header(response, "retry-after")
     assert String.to_integer(retry_after) in 5..10
@@ -256,6 +257,15 @@ defmodule Electric.Plug.RouterSlotPurgeTest do
     :ok = :sys.suspend(kv.pid)
 
     try do
+      owner = GenServer.whereis(ShapeStatusOwner.name(stack_id))
+      send(owner, :check_purge)
+      %{purge_check: {reader, _}} = :sys.get_state(owner)
+
+      assert Support.TestUtils.wait_until(fn ->
+               {:messages, messages} = Process.info(kv.pid, :messages)
+               Enum.any?(messages, &match?({:"$gen_call", {^reader, _}, _}, &1))
+             end)
+
       task =
         Task.async(fn ->
           {StatusMonitor.wait_until(stack_id, :active, timeout: 100),

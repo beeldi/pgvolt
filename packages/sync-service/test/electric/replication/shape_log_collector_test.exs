@@ -1170,12 +1170,12 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
           ^root_id, _ -> {:ok, %{parent: nil, children: [{"public", "test_table_1"}]}}
         end,
         load_column_info: fn ^root_id, _ ->
-          id = %{name: "id", type_id: {20, -1}}
+          id = %{name: "id", type_id: {20, -1}, pk_position: 0}
 
           case Agent.get_and_update(reads, &{&1, if(&1 == :failing, do: :current, else: &1)}) do
             :cached -> {:ok, [id]}
             :failing -> {:error, :connection_not_available}
-            :current -> {:ok, [id, %{name: "extra", type_id: {25, -1}}]}
+            :current -> {:ok, [id, %{name: "extra", type_id: {25, -1}, pk_position: nil}]}
           end
         end
       )
@@ -1233,7 +1233,7 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
         end,
         load_column_info: fn ^root_id, _ ->
           type_oid = if cleaned?.(root_id), do: 25, else: 20
-          {:ok, [%{name: "id", type_id: {type_oid, -1}}]}
+          {:ok, [%{name: "id", type_id: {type_oid, -1}, pk_position: 0}]}
         end
       )
 
@@ -1258,40 +1258,57 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
     end
 
     # The first message a table gets already has the new type, so only the cached columns tell it
-    # from the type the shapes were built with. They are gone from the cache by the redelivery.
-    test "a retried first relation still ends the shapes whose column changed since they were built",
+    # from the type the shapes were built with. They are gone from the cache by the redelivery, and
+    # from what a restart restores of it.
+    for {redelivery, restart?} <- [{"retried", false}, {"redelivered after a restart", true}] do
+      test "a first relation #{redelivery} still ends the shapes whose column changed since they were built",
+           ctx do
+        relation = stub_altered_table(failing_reads: 1)
+
+        assert {:error, :connection_not_available} =
+                 ShapeLogCollector.handle_event(relation, ctx.stack_id)
+
+        if unquote(restart?), do: restart_collector(ctx)
+
+        assert :ok = ShapeLogCollector.handle_event(relation, ctx.stack_id)
+
+        Support.TransactionConsumer.assert_consume(ctx.consumers, [
+          %{relation | affected_columns: ["id"]}
+        ])
+      end
+    end
+
+    test "a first relation whose routing failed still ends the shapes whose column changed since they were built",
          ctx do
-      id = @shape.root_table_id
-      {:ok, cleans} = Agent.start_link(fn -> 0 end)
+      relation = stub_altered_table(failing_reads: 0)
 
-      stub_inspector([force: true],
-        clean: fn ^id, _ -> Agent.update(cleans, &(&1 + 1)) end,
-        load_column_info: fn ^id, _ ->
-          type_oid = if Agent.get(cleans, & &1) == 0, do: 23, else: 20
-          {:ok, [%{name: "id", type_id: {type_oid, -1}}]}
-        end,
-        load_relation_info: fn ^id, _ ->
-          if Agent.get(cleans, & &1) == 1,
-            do: {:error, :connection_not_available},
-            else: {:ok, %{relation_id: id, parent: nil, children: nil}}
-        end
-      )
+      Repatch.patch(Electric.Shapes.Filter, :affected_shapes, [mode: :shared], fn _, _ ->
+        raise "routing failed"
+      end)
 
-      relation = %Relation{
-        id: id,
-        table: "test_table",
-        schema: "public",
-        columns: [%Changes.Column{name: "id", type_oid: 20}]
-      }
+      assert {{%RuntimeError{message: "routing failed"}, _}, _} =
+               catch_exit(ShapeLogCollector.handle_event(relation, ctx.stack_id))
 
-      assert {:error, :connection_not_available} =
-               ShapeLogCollector.handle_event(relation, ctx.stack_id)
-
+      Repatch.restore(Electric.Shapes.Filter, :affected_shapes, 2, mode: :shared)
+      restart_collector(ctx)
       assert :ok = ShapeLogCollector.handle_event(relation, ctx.stack_id)
 
       Support.TransactionConsumer.assert_consume(ctx.consumers, [
         %{relation | affected_columns: ["id"]}
       ])
+    end
+
+    test "columns compared once end no shape after a restart", ctx do
+      relation = stub_altered_table(failing_reads: 0)
+      assert :ok = ShapeLogCollector.handle_event(relation, ctx.stack_id)
+
+      Support.TransactionConsumer.assert_consume(ctx.consumers, [
+        %{relation | affected_columns: ["id"]}
+      ])
+
+      restart_collector(ctx)
+      assert :ok = ShapeLogCollector.handle_event(relation, ctx.stack_id)
+      Support.TransactionConsumer.refute_consume(ctx.consumers)
     end
 
     test "does not persist changed relation before routing completes", ctx do
@@ -1334,6 +1351,53 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
                id_to_table_info: %{^id => ^relation},
                table_to_id: %{{"public", "test_table"} => ^id}
              } = PersistentReplicationState.get_tracked_relations(persistence_opts)
+    end
+  end
+
+  # The table was altered since its shapes were built: the cache holds the old column until it is
+  # cleaned, and what is read afterwards is the new one.
+  defp stub_altered_table(failing_reads: failing_reads) do
+    id = @shape.root_table_id
+    {:ok, cleans} = Agent.start_link(fn -> 0 end)
+    {:ok, failures} = Agent.start_link(fn -> failing_reads end)
+
+    stub_inspector([force: true],
+      clean: fn ^id, _ -> Agent.update(cleans, &(&1 + 1)) end,
+      load_column_info: fn ^id, _ ->
+        type_oid = if Agent.get(cleans, & &1) == 0, do: 23, else: 20
+        {:ok, [%{name: "id", type_id: {type_oid, -1}, pk_position: 0}]}
+      end,
+      load_relation_info: fn ^id, _ ->
+        if Agent.get_and_update(failures, &{&1, max(&1 - 1, 0)}) > 0,
+          do: {:error, :connection_not_available},
+          else: {:ok, %{relation_id: id, parent: nil, children: nil}}
+      end
+    )
+
+    %Relation{
+      id: id,
+      table: "test_table",
+      schema: "public",
+      columns: [%Changes.Column{name: "id", type_oid: 20}]
+    }
+  end
+
+  defp restart_collector(ctx) do
+    stop_supervised!(ShapeLogCollector.Supervisor)
+
+    start_supervised!(
+      {ShapeLogCollector.Supervisor,
+       stack_id: ctx.stack_id,
+       inspector: {Mock.Inspector, elem(@inspector, 1)},
+       persistent_kv: ctx.persistent_kv}
+    )
+
+    :ok = ShapeLogCollector.mark_as_ready(ctx.stack_id)
+
+    for {id, consumer} <- ctx.consumers do
+      handle = "#{@shape_handle}-#{id}"
+      Electric.Shapes.ConsumerRegistry.register_consumer(consumer, handle, ctx.stack_id)
+      :ok = ShapeLogCollector.add_shape(ctx.stack_id, handle, @shape, :create)
     end
   end
 
@@ -2246,21 +2310,53 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
         %{consumer_healthy: consumer_healthy, consumer_doomed: consumer_doomed}
       end
 
-      test "crashed writer DOWN unpins the boundary and schedules removal without traffic", ctx do
+      test "crashed writer DOWN schedules the removal, which unpins the boundary without traffic",
+           ctx do
         stub_shape_cleaner(ctx)
         attach_writer_down_telemetry(ctx)
 
         seed_pinned_flush_entry(ctx)
 
         # The doomed consumer crashes out-of-band (terminate/2 never runs) while its
-        # shape's table stays quiet. The writer monitor's DOWN unpins the entry
-        # immediately and schedules the shape's removal — no traffic needed.
+        # shape's table stays quiet. The writer monitor's DOWN schedules the shape's
+        # removal, which is what releases the boundary.
         Support.TransactionConsumer.crash(ctx.consumer_doomed, {:error, :simulated_disk_failure})
 
         assert_receive {:remove_shapes_async, ["shape-doomed"]}
-        assert_receive {:flush_boundary_updated, 42}
-
         assert_receive {:writer_down_telemetry, %{count: 1}, %{reason_class: :crash}}
+        refute_receive {:flush_boundary_updated, _}
+
+        :ok = ShapeLogCollector.remove_shape(ctx.stack_id, "shape-doomed")
+        assert_receive {:flush_boundary_updated, 42}
+      end
+
+      # A subquery shape's consumer stops with a cleanup reason on the transaction that
+      # invalidates its materializer: it only asks for its removal, and is served until then.
+      test "holds the boundary for a shape that asked for its removal until the removal lands",
+           ctx do
+        stub_shape_cleaner(ctx)
+        attach_writer_down_telemetry(ctx)
+
+        seed_pinned_flush_entry(ctx)
+
+        assert :ok =
+                 50
+                 |> commit_with_doomed_exit({:shutdown, :cleanup})
+                 |> ShapeLogCollector.handle_event(ctx.stack_id)
+
+        assert_receive {:writer_down_telemetry, %{count: 1}, %{reason_class: :cleanup}}
+
+        ShapeLogCollector.notify_flushed(
+          ctx.stack_id,
+          "shape-healthy",
+          LogOffset.new(Lsn.from_integer(50), 2),
+          ctx.consumer_healthy
+        )
+
+        refute_receive {:flush_boundary_updated, _}
+
+        :ok = ShapeLogCollector.remove_shape(ctx.stack_id, "shape-doomed")
+        assert_receive {:flush_boundary_updated, 50}
       end
 
       test "consumer killed without cleanup is self-healed by the stall check", ctx do
@@ -2610,7 +2706,7 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
       end
 
       test "monitor follows the writer when a commit is redelivered to a fresh pid", ctx do
-        stub_shape_cleaner(ctx)
+        stub_removal_chain(ctx)
         attach_writer_down_telemetry(ctx)
 
         seed_pinned_flush_entry(ctx)
@@ -2654,7 +2750,7 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
         refute_receive {:writer_down_telemetry, _, _}
         refute_receive {:remove_shapes_async, _}
 
-        # The monitor followed the fresh pid: its crash unpins and invalidates.
+        # The monitor followed the fresh pid: its crash invalidates the shape, which unpins it.
         Support.TransactionConsumer.crash(consumer_fresh, {:error, :simulated_disk_failure})
         assert_receive {:writer_down_telemetry, %{count: 1}, %{reason_class: :crash}}
         assert_receive {:remove_shapes_async, ["shape-doomed"]}
@@ -2763,7 +2859,7 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
       end
 
       test "a writer hung on a broadcast is killed, invalidated, and unpinned", ctx do
-        stub_shape_cleaner(ctx)
+        stub_removal_chain(ctx)
         attach_writer_down_telemetry(ctx)
 
         previous = Application.get_env(:electric, :broadcast_reply_grace)
@@ -2774,7 +2870,7 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
 
         # The doomed consumer wedges alive inside the next commit's broadcast and
         # never replies. The registry's kill escalation must read as a crash for
-        # its tracked entry — immediate invalidation and unpin — not as a
+        # its tracked entry — immediate invalidation, which unpins it — not as a
         # supervisor teardown that leaves the entry pinned until the stall check
         # reaps it a full grace period later.
         lsn = Lsn.from_integer(50)
@@ -2798,20 +2894,19 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
 
         assert_receive {:writer_down_telemetry, %{count: 1}, %{reason_class: :crash}}
         assert_receive {:remove_shapes_async, ["shape-doomed"]}
-        assert_receive {:flush_boundary_updated, 42}
         assert_receive {:flush_boundary_updated, 50}
       end
 
       test "writer crashing during publish is classified as a crash for its tracked entry", ctx do
-        stub_shape_cleaner(ctx)
+        stub_removal_chain(ctx)
         attach_writer_down_telemetry(ctx)
 
         seed_pinned_flush_entry(ctx)
 
         # The doomed consumer exits with a real crash reason while handling the
         # next commit: the publish-time exit observation must classify it exactly
-        # like a monitor DOWN — immediate unpin plus invalidation, with the
-        # writer monitor's own queued DOWN flushed rather than double-handled.
+        # like a monitor DOWN — immediate invalidation, with the writer
+        # monitor's own queued DOWN flushed rather than double-handled.
         lsn = Lsn.from_integer(50)
 
         txn =
@@ -2831,7 +2926,6 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
 
         assert_receive {:writer_down_telemetry, %{count: 1}, %{reason_class: :crash}}
         assert_receive {:remove_shapes_async, ["shape-doomed"]}
-        assert_receive {:flush_boundary_updated, 42}
         assert_receive {:flush_boundary_updated, 50}
       end
 
@@ -2873,20 +2967,7 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
 
       for {label, reason} <- [normal: :normal, crash: {:error, :simulated_disk_failure}] do
         test "untracked shape, consumer exits #{label} mid-broadcast: removed first", ctx do
-          stack_id = ctx.stack_id
-          parent = self()
-
-          # The synchronous removal is the one the registry already uses for a consumer
-          # that stays suspended: it returns once the shape is out of ShapeStatus.
-          patch_calls(Electric.ShapeCache.ShapeCleaner, [],
-            remove_shapes_waiting: fn ^stack_id, handles, wait_ms ->
-              send(parent, {:remove_shapes, handles})
-              send(parent, {:removal_wait, wait_ms})
-              :ok
-            end,
-            remove_shapes_async: fn ^stack_id, _handles -> :ok end
-          )
-
+          stub_removal_chain(ctx)
           txn = commit_with_doomed_exit(50, unquote(Macro.escape(reason)))
 
           ExUnit.CaptureLog.capture_log(fn ->
@@ -3010,8 +3091,10 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
     parent = self()
 
     patch_calls(Electric.ShapeCache.ShapeCleaner, [],
-      remove_shapes_waiting: fn ^stack_id, handles, _wait_ms ->
+      remove_shapes_waiting: fn ^stack_id, handles, wait_ms ->
         send(parent, {:remove_shapes, handles})
+        send(parent, {:removal_wait, wait_ms})
+        spawn(fn -> Enum.each(handles, &ShapeLogCollector.remove_shape(stack_id, &1)) end)
         :ok
       end,
       remove_shapes_async: fn ^stack_id, handles ->
@@ -3181,6 +3264,51 @@ defmodule Electric.Replication.ShapeLogCollectorTest do
 
       assert message =~ "Async scatter gather stalled"
       assert message =~ "router worker(s) [0]"
+    end
+
+    # Removing a crashed shape can hold the collector for as long as the ShapeDb connection is
+    # busy, up to the same timeout.
+    test "takes the acks that arrived while it was busy before it calls the head stalled", ctx do
+      register_as_replication_client(ctx.stack_id)
+      collector = ctx.stack_id |> ShapeLogCollector.name() |> GenServer.whereis()
+      monitor = Process.monitor(collector)
+      %{workers: workers} = :sys.get_state(collector)
+      workers = Tuple.to_list(workers)
+
+      for {drain?, lsn} <- [{false, 42}, {true, 50}] do
+        Enum.each(workers, &(:ok = :sys.suspend(&1)))
+        lsn = Lsn.from_integer(lsn)
+
+        txn =
+          complete_txn_fragment(100, lsn, [
+            %Changes.NewRecord{
+              relation: {"public", "test_table"},
+              record: %{"id" => "1"},
+              log_offset: LogOffset.new(lsn, 0)
+            }
+          ])
+
+        ShapeLogCollector.handle_event_async(txn, ctx.stack_id)
+        %{pending_gathers: pending} = :sys.get_state(collector)
+        refute :queue.is_empty(pending)
+
+        # The check, or the drain a removal starts with, is queued ahead of the acks.
+        :ok = :sys.suspend(collector)
+        if drain?, do: ShapeLogCollector.remove_shape(ctx.stack_id, "no-such-shape")
+        if not drain?, do: trigger_stall_check(ctx.stack_id)
+
+        Enum.each(workers, &(:ok = :sys.resume(&1)))
+        assert_receive {Support.TransactionConsumer, {:healthy, _}, [_]}
+        assert_receive {Support.TransactionConsumer, {:doomed, _}, [_]}
+        Enum.each(workers, &:sys.get_state/1)
+        Process.sleep(150)
+        :ok = :sys.resume(collector)
+
+        assert %{pending_gathers: pending} = :sys.get_state(collector)
+        assert :queue.is_empty(pending)
+      end
+
+      refute_received {:DOWN, ^monitor, :process, _pid, _reason}
     end
   end
 

@@ -295,12 +295,16 @@ defmodule Electric.Shapes.Filter.Indexes.SubqueryIndex do
   # A match spec reads a map in its pattern as a pattern, and an ordered_set can only narrow a
   # select to a key range when the key is bound, so a `Decimal` key (a numeric subquery value)
   # would make `members_for/4` scan the whole table. Node-member rows hold it as a tuple, and an
-  # array with lower bounds (a struct, so a map too) the same way, down to its elements.
+  # array with lower bounds the same way. Other structs, including dates inside arrays,
+  # need a fully bound key too.
   defp node_member_value(%Decimal{sign: sign, coef: coef, exp: exp}),
     do: {Decimal, sign, coef, exp}
 
   defp node_member_value(%PgInterop.Array.Bounded{} = array),
     do: {PgInterop.Array.Bounded, array.lower_bounds, node_member_value(array.elements)}
+
+  defp node_member_value(%_{} = value),
+    do: {:struct, :erlang.term_to_binary(value, [:deterministic])}
 
   defp node_member_value(value) when is_list(value), do: Enum.map(value, &node_member_value/1)
 

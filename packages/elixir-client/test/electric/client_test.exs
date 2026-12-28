@@ -2735,14 +2735,11 @@ defmodule Electric.ClientTest do
       assert Map.has_key?(params2, "cache-buster")
     end
 
-    test "self-heals after max stale retries by clearing expired entry and retrying without expired_handle",
+    test "self-heals after max stale retries without sending expired_handle",
          ctx do
       # If a proxy strips the cache-buster query param from its cache key, the
       # CDN keeps serving the same stale response no matter how many retries
-      # we attempt. Once stale retries are exhausted, the client should clear
-      # the expired entry from its local cache and retry once without the
-      # `expired_handle` parameter — since the server never reuses handles,
-      # this lets the request bypass stale detection on subsequent responses.
+      # we attempt. Only the healing poll should omit `expired_handle`.
       alias Electric.Client.ShapeKey
       alias Electric.Client.ExpiredShapesCache
 
@@ -2796,9 +2793,7 @@ defmodule Electric.ClientTest do
       assert insert, "Expected client to recover via self-healing, got messages: #{inspect(msgs)}"
       assert insert.value["id"] == "fresh"
 
-      # Expired entry should have been cleared during self-healing.
-      assert ExpiredShapesCache.get_expired_handle(shape_key) == nil,
-             "Expected expired entry to be cleared after self-healing"
+      assert ExpiredShapesCache.get_expired_handle(shape_key) == "stuck-stale-handle"
 
       # The first @max_stale_retries+1 requests should include expired_handle;
       # the self-healing request must drop it.
@@ -2891,6 +2886,63 @@ defmodule Electric.ClientTest do
       assert Enum.any?(msgs, &match?(%ControlMessage{control: :must_refetch}, &1)),
              "Expected a synthetic must-refetch ControlMessage in stream output. " <>
                "Got: #{inspect(msgs)}"
+    end
+
+    test "self-healing keeps other polls from accepting the stale handle", ctx do
+      alias Electric.Client.{ExpiredShapesCache, Poll, ShapeKey, ShapeState}
+
+      client = Client.for_shape(ctx.client, ctx.shape)
+      key = ShapeKey.canonical(client.endpoint, client.params)
+      ExpiredShapesCache.mark_expired(key, "expired")
+
+      Bypass.expect(ctx.bypass, fn conn ->
+        bypass_resp(conn, "[]", shape_handle: "expired", last_offset: "1_0", schema: "{}")
+      end)
+
+      assert {:stale_retry, %{self_healed_handle: "expired"}} =
+               Poll.request_once(client, %{ShapeState.new() | stale_cache_retry_count: 3})
+
+      assert {:stale_retry, _} = Poll.request_once(client, ShapeState.new())
+    end
+
+    test "a 409 during self-healing does not make the expired handle fresh", ctx do
+      alias Electric.Client.{Poll, ShapeState}
+
+      client = Client.for_shape(ctx.client, ctx.shape)
+
+      state = %{
+        ShapeState.new()
+        | shape_handle: "current",
+          self_healed_handle: "expired",
+          self_heal_attempted?: true
+      }
+
+      Bypass.expect(ctx.bypass, fn conn ->
+        if conn.query_params["handle"] == "current" do
+          bypass_resp(conn, "[]", status: 409, shape_handle: "next")
+        else
+          bypass_resp(conn, "[]", shape_handle: "expired", last_offset: "1_0", schema: "{}")
+        end
+      end)
+
+      assert {:must_refetch, _, state} = Poll.request_once(client, state)
+      assert {:stale_retry, _} = Poll.request_once(client, state)
+    end
+
+    test "direct polling returns the terminal error after bounded stale retries", ctx do
+      alias Electric.Client.{ExpiredShapesCache, ShapeKey, ShapeState}
+
+      key = ShapeKey.canonical(ctx.client.endpoint, ShapeDefinition.params(ctx.shape))
+      ExpiredShapesCache.mark_expired(key, "expired")
+
+      Bypass.expect(ctx.bypass, fn conn ->
+        bypass_resp(conn, "[]", shape_handle: "expired", last_offset: "1_0", schema: "{}")
+      end)
+
+      assert {:error, %Client.Error{message: message}} =
+               Client.poll(ctx.client, ctx.shape, ShapeState.new())
+
+      assert message =~ "one self-heal attempt"
     end
 
     test "raises when CDN is permanently broken (stale retries + self-heal both fail)", ctx do

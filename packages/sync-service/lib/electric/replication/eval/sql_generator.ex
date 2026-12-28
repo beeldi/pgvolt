@@ -306,6 +306,8 @@ defmodule Electric.Replication.Eval.SqlGenerator do
   defp to_sql_prec(%Const{value: value}) when is_integer(value) or is_float(value),
     do: {"#{value}", @prec_atom}
 
+  defp to_sql_prec(%Const{value: %Decimal{} = value}), do: {Decimal.to_string(value), @prec_atom}
+
   # Constant-folded arrays (parser evaluates e.g. ARRAY[1, 2] to %Const{value: [1, 2]})
   defp to_sql_prec(%Const{value: value}) when is_list(value) do
     elements = Enum.map_join(value, ", ", &const_list_element_to_sql/1)
@@ -387,6 +389,7 @@ defmodule Electric.Replication.Eval.SqlGenerator do
   defp const_list_element_to_sql(false), do: "false"
 
   defp const_list_element_to_sql(value) when is_binary(value), do: string_literal(value)
+  defp const_list_element_to_sql(%Decimal{} = value), do: Decimal.to_string(value)
 
   defp const_list_element_to_sql(value) when is_integer(value) or is_float(value),
     do: "#{value}"
